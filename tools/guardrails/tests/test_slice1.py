@@ -1,6 +1,8 @@
 import os
 import pathlib
 import subprocess
+import stat
+import shutil
 import tempfile
 import unittest
 
@@ -59,7 +61,7 @@ class SliceOneTests(unittest.TestCase):
         home = pathlib.Path(self.temp.name) / "home"
         home.mkdir()
         config = home / ".gitconfig"
-        config.write_text('[alias]\n  status = !false\n')
+        config.write_text('[tvlink]\n  selftest = contaminated\n')
         env = dict(os.environ, HOME=str(home), GIT_CONFIG_GLOBAL=str(config))
         proc = subprocess.run(
             ["python3", str(ROOT / "tools/guardrails/check.py"), "selftest"],
@@ -83,7 +85,8 @@ class SliceOneTests(unittest.TestCase):
     def test_setup_partial_bootstrap_shims(self):
         tools = self.repo / "tools"
         (tools / "guardrails").mkdir(parents=True)
-        (tools / "guardrails/check.py").write_text("#!/usr/bin/env python3\nraise SystemExit(0)\n")
+        shutil.copy2(ROOT / "tools/guardrails/check.py", tools / "guardrails/check.py")
+        shutil.copy2(ROOT / "tools/guardrails/index.py", tools / "guardrails/index.py")
         (self.repo / "tools/githooks").mkdir(parents=True)
         (self.repo / "tools/githooks/setup").write_bytes((ROOT / "tools/githooks/setup").read_bytes())
         git(self.repo, "config", "tvlink.bootstrap", "1")
@@ -93,9 +96,15 @@ class SliceOneTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         hookdir = self.repo / ".git/hooks"
-        self.assertTrue(os.access(hookdir / "pre-commit", os.X_OK))
+        self.assertTrue(os.access(hookdir / "pre-commit", os.X_OK), f"hooks={list(hookdir.iterdir())}; stderr={proc.stderr}")
         self.assertFalse((hookdir / "commit-msg").exists())
         self.assertFalse((hookdir / "pre-push").exists())
+        self.assertEqual(stat.S_IMODE((self.repo / ".git/info/tvlink-enrollment.json").stat().st_mode), 0o600)
+        again = subprocess.run(
+            ["python3", str(ROOT / "tools/githooks/setup"), "--repo", str(self.repo)],
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.assertEqual(again.returncode, 0, again.stderr)
 
     def test_setup_registered_red_commit_keeps_hooks_enabled(self):
         tools = self.repo / "tools"
@@ -111,7 +120,7 @@ class SliceOneTests(unittest.TestCase):
         env = dict(os.environ, TVLINK_REPO=str(self.repo), TVLINK_REGISTERED_RED="1")
         proc = subprocess.run([str(hookdir / "pre-commit")], cwd=self.repo, env=env)
         self.assertEqual(proc.returncode, 0)
-        self.assertTrue(os.access(hookdir / "pre-commit", os.X_OK))
+        self.assertTrue(os.access(hookdir / "pre-commit", os.X_OK), f"hooks={list(hookdir.iterdir())}; stderr={proc.stderr}")
 
 
 if __name__ == "__main__":

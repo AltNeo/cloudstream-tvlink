@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Install only the checkout hooks whose checker modes are available."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+HOOK_MODES = {"pre-commit": "staged", "commit-msg": "message", "pre-push": "pre-push"}
+
+
+def git(repo, *args, check=True):
+    env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    proc = subprocess.run(["git", "-C", os.fspath(repo), *args], env=env, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if check and proc.returncode:
+        raise RuntimeError(proc.stderr.strip() or "git command failed")
+    return proc
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2])
+    args = parser.parse_args(argv)
+    try:
+        repo = Path(git(args.repo, "rev-parse", "--show-toplevel").stdout.strip())
+        configured = git(repo, "config", "--path", "--get", "core.hooksPath", check=False)
+        if configured.returncode == 0:
+            raise RuntimeError("conflict: core.hooksPath is already configured")
+        bootstrap = git(repo, "config", "--bool", "--get", "tvlink.bootstrap", check=False)
+        bootstrap_enabled = bootstrap.returncode == 0 and bootstrap.stdout.strip() == "true"
+        checker = repo / "tools/guardrails/check.py"
+        if not checker.is_file():
+            raise RuntimeError("guardrails checker is missing")
+        listed = subprocess.run([sys.executable, str(checker), "modes"], cwd=repo,
+                                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if listed.returncode:
+            raise RuntimeError("checker mode inventory failed")
+        modes = set(listed.stdout.split())
+        missing = set(HOOK_MODES.values()) - modes
+        if missing and not bootstrap_enabled:
+            raise RuntimeError("normal setup requires checker modes: " + ", ".join(sorted(missing)))
+        hook_dir = Path(git(repo, "rev-parse", "--git-path", "hooks").stdout.strip())
+        if not hook_dir.is_absolute():
+            hook_dir = repo / hook_dir
+        selected = {hook: mode for hook, mode in HOOK_MODES.items() if mode in modes}
+        expected = {}
+        for hook, mode in selected.items():
+            expected[hook] = ("#!/bin/sh\n"
+                              "set -eu\n"
+                              "repo=$(git rev-parse --show-toplevel)\n"
+                              f"exec python3 \"$repo/tools/guardrails/check.py\" {mode}\n")
+        for hook, content in expected.items():
+            target = hook_dir / hook
+            if target.exists() and target.read_text() != content:
+                raise RuntimeError(f"conflict: existing {hook} hook differs")
+        hook_dir.mkdir(parents=True, exist_ok=True)
+        for hook, content in expected.items():
+            target = hook_dir / hook
+            if not target.exists():
+                target.write_text(content)
+            target.chmod(0o755)
+        info = Path(git(repo, "rev-parse", "--git-path", "info").stdout.strip())
+        if not info.is_absolute():
+            info = repo / info
+        info.mkdir(parents=True, exist_ok=True)
+        enrollment = info / "tvlink-enrollment.json"
+        if not enrollment.exists():
+            enrollment.write_text(json.dumps({"private_terms": [], "public_ident_names": []}, indent=2) + "\n")
+        enrollment.chmod(0o600)
+    except (OSError, RuntimeError) as exc:
+        print(f"setup: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
