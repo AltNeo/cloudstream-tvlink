@@ -150,7 +150,17 @@ def find_upstream_collisions(repo, baseline_tree, fork_tree, upstream_tree):
     baseline = _tree_entries(repo, baseline_tree)
     fork = _tree_entries(repo, fork_tree)
     upstream = _tree_entries(repo, upstream_tree)
-    return tuple("P_COLLISION" for path in sorted((set(fork) - set(baseline)) & set(upstream)))
+    added_fork_paths = set(fork) - set(baseline)
+    upstream_paths = set(upstream)
+    conflicts = {
+        fork_path
+        for fork_path in added_fork_paths
+        for upstream_path in upstream_paths
+        if fork_path == upstream_path
+        or fork_path.startswith(upstream_path + b"/")
+        or upstream_path.startswith(fork_path + b"/")
+    }
+    return tuple("P_COLLISION" for _ in sorted(conflicts))
 
 
 def resolve_unique_merge_base(repo, candidate, upstream):

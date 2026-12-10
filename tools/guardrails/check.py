@@ -69,6 +69,32 @@ def _git_identity(root, variable):
     return os.fsdecode(match.group(1)), os.fsdecode(match.group(2))
 
 
+def _canonical_upstream_tree(root):
+    from budget import BudgetError, resolve_unique_merge_base
+
+    remote = run_git(root, "config", "--get", "remote.upstream.url", check=False)
+    if remote.returncode != 0:
+        raise BudgetError("E_BASE")
+    url = remote.stdout.decode("utf-8", "replace").strip().rstrip("/")
+    if url.casefold() not in (
+        "https://github.com/recloudstream/cloudstream.git",
+        "https://github.com/recloudstream/cloudstream",
+    ):
+        raise BudgetError("E_BASE")
+    upstream = run_git(root, "rev-parse", "--verify", "--quiet", "refs/remotes/upstream/master", check=False)
+    head = run_git(root, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
+    if upstream.returncode or head.returncode:
+        raise BudgetError("E_BASE")
+    base = resolve_unique_merge_base(root, head.stdout.strip().decode(), upstream.stdout.strip().decode())
+    tree = run_git(root, "rev-parse", "--verify", "--quiet", base + "^{tree}", check=False)
+    if tree.returncode:
+        raise BudgetError("E_BASE")
+    upstream_tree = run_git(root, "rev-parse", "--verify", "--quiet", upstream.stdout.strip().decode() + "^{tree}", check=False)
+    if upstream_tree.returncode:
+        raise BudgetError("E_BASE")
+    return base, tree.stdout.strip().decode("ascii"), upstream_tree.stdout.strip().decode("ascii")
+
+
 def _head_entries(root):
     head = run_git(root, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
     if head.returncode == 1:
@@ -137,6 +163,27 @@ def main(argv=None):
             )
 
             root = os.fsdecode(run_git(".", "rev-parse", "--show-toplevel").stdout).strip()
+            if args.mode == "staged":
+                from budget import (
+                    BudgetError, evaluate_upstream_hooks, find_upstream_collisions,
+                    validate_fork_inventory,
+                )
+                bootstrap = run_git(root, "config", "--bool", "--get", "tvlink.bootstrap", check=False)
+                bootstrap_enabled = bootstrap.returncode == 0 and bootstrap.stdout.strip() == b"true"
+                try:
+                    _, baseline_tree, upstream_tree = _canonical_upstream_tree(root)
+                except BudgetError:
+                    if not bootstrap_enabled:
+                        raise
+                else:
+                    index_tree = run_git(root, "write-tree").stdout.strip().decode("ascii")
+                    hook_report = evaluate_upstream_hooks(root, baseline_tree, index_tree)
+                    fork_findings = validate_fork_inventory(root, baseline_tree, index_tree)
+                    collisions = find_upstream_collisions(root, baseline_tree, index_tree, upstream_tree)
+                    for finding, count in Counter((*hook_report.findings, *fork_findings, *collisions)).items():
+                        print(f"{finding} count={count}", file=sys.stderr)
+                    if hook_report.findings or fork_findings or collisions:
+                        return 1
             enrollment = _read_enrollment(root)
             local_terms = None
             if enrollment is not None:
@@ -207,6 +254,12 @@ def main(argv=None):
         return 2
     except EnrollmentError:
         print("E_TERMS count=1", file=sys.stderr)
+        return 2
+    except RuntimeError as exc:
+        code = str(exc)
+        if not re.fullmatch(r"E_[A-Z_]+", code):
+            code = "E_GIT"
+        print(f"{code} count=1", file=sys.stderr)
         return 2
     except (RuntimeError, OSError):
         print("E_GIT count=1", file=sys.stderr)
