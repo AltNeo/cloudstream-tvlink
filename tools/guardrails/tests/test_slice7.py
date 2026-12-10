@@ -216,6 +216,23 @@ class SliceSevenPrePushTests(unittest.TestCase):
         self.assertIn("value masked", explanation)
         self.assertNotIn(private_ip, explanation)
 
+    def test_prepush_malformed_sync_is_policy_finding(self):
+        from tools.guardrails.prepush import RefUpdate, audit_push_updates
+
+        tree = self.git("rev-parse", "HEAD^{tree}").stdout.decode().strip()
+        unrelated = self.git("commit-tree", tree, "-p", self.root_sha,
+                             input=b"unrelated fixture\n").stdout.decode().strip()
+        env = dict(self.env, GIT_AUTHOR_NAME="Fixture Builder", GIT_COMMITTER_NAME="Fixture Builder",
+                   GIT_AUTHOR_EMAIL="123+fixture@users.noreply.github.com",
+                   GIT_COMMITTER_EMAIL="123+fixture@users.noreply.github.com")
+        merge = subprocess.run(
+            ["git", "commit-tree", tree, "-p", self.root_sha, "-p", unrelated],
+            cwd=self.root, env=env, input=b"chore: sync upstream 1234567\n",
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+        ).stdout.decode().strip()
+        update = RefUpdate("refs/heads/topic", merge, "refs/heads/tvlink/topic", "0" * 40)
+        self.assertIn("P_MERGE", audit_push_updates(self.root, (update,), self.enrollment(), self.root_sha))
+
 
 if __name__ == "__main__":
     unittest.main()
