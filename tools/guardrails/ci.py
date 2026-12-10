@@ -18,6 +18,12 @@ class CiError(RuntimeError):
     pass
 
 
+def evaluate_candidate_policy(repo, base_sha, head_sha, merge_sha, upstream_sha,
+                              pull, comments, timeline, owner_login, public_names,
+                              selfscan_boundary=None):
+    raise NotImplementedError("TVLINK-RED:ci_trusted_policy_orchestration")
+
+
 class GitHubClient:
     def __init__(self, repository, read_token, write_token=None):
         if not isinstance(repository, str) or not re.fullmatch(r"[^/]+/[^/]+", repository):
