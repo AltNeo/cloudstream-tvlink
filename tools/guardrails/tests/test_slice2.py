@@ -328,6 +328,73 @@ class SliceTwoPrivacyTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertEqual(result.stderr.strip(), "P_PATH count=1")
 
+    def test_privacy_raw_line_counts_ignore_nuls_and_attributes(self):
+        from tools.guardrails.privacy import raw_line_delta
+
+        before = b"prefix\x00\nsafe line\nremoved line\n"
+        after = b"prefix\x00\nsafe line\nadded line\n"
+        self.assertEqual(raw_line_delta(before, after), (1, 1))
+        self.assertEqual(raw_line_delta(after, before), (1, 1))
+
+    def test_privacy_plain_removal_of_forbidden_path_passes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = self._new_fixture_repo(temporary)
+            path = root / ".env.local"
+            path.write_text("fixture config\n")
+            git("add", ".env.local")
+            git("commit", "-qm", "chore: fixture baseline")
+            git("rm", ".env.local")
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/guardrails/check.py"), "staged"],
+                cwd=root, env=env, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_privacy_forbidden_paths_cover_required_names(self):
+        from tools.guardrails.privacy import scan_path
+
+        forbidden = (
+            "credentials-prod.json", "keystore.properties", "signing.properties",
+            ".netrc", "fixture.log", "fixture.pem", "fixture.key", "fixture.p8",
+            "fixture.jar", "fixture.aar", ".gitmodules", "id_ed25519",
+        )
+        for path in forbidden:
+            with self.subTest(path=path):
+                self.assertEqual(scan_path(path, True), ("P_PATH",))
+        self.assertEqual(scan_path("id_generator.kt", True), ())
+        self.assertEqual(scan_path("ScreenshotHelper.kt", True), ())
+
+    def test_privacy_scans_changed_path_values(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = self._new_fixture_repo(temporary)
+            private_ip = ".".join(("10", "18", "5", "7"))
+            name = f"endpoint-{private_ip}.md"
+            (root / name).write_text("benign content\n")
+            git("add", name)
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/guardrails/check.py"), "staged"],
+                cwd=root, env=env, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr.strip(), "P_IP count=1")
+            self.assertNotIn(private_ip, result.stderr)
+
+    def test_privacy_rejects_opaque_binary_blobs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = self._new_fixture_repo(temporary)
+            png_header = bytes((137, 80, 78, 71, 13, 10, 26, 10))
+            (root / "picture.bin").write_bytes(png_header + bytes((0, 1, 2, 3)))
+            git("add", "picture.bin")
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/guardrails/check.py"), "staged"],
+                cwd=root, env=env, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr.strip(), "P_PATH count=1")
+
     def test_privacy_home_path_anchored(self):
         home_path = "/" + "home" + "/fixture/.config/settings"
         absolute = self.scan("src/main/Example.kt", f"config={home_path}")
