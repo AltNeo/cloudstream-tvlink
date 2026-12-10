@@ -13,6 +13,14 @@ class CiError(RuntimeError):
     pass
 
 
+def verify_merge_envelope(repo, merge_sha, base_sha, head_sha):
+    raise NotImplementedError("TVLINK-RED:ci_merge_envelope")
+
+
+def validate_pr_text(title, body):
+    raise NotImplementedError("TVLINK-RED:ci_pr_text_privacy")
+
+
 def _git(repo, *args):
     try:
         result = subprocess.run(
