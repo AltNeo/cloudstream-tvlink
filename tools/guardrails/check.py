@@ -60,10 +60,10 @@ def _introduced_segments(root, path, blob, head_paths):
     if path not in head_paths:
         return (blob,)
     text = blob.decode("utf-8", "replace")
-    lines = text.splitlines()
+    lines = text.split("\n")
     pathspec = ":(top,literal)" + os.fsdecode(path)
     patch = run_git(
-        root, "diff", "--cached", "--no-renames", "--no-ext-diff",
+        root, "diff", "--cached", "--no-renames", "--no-ext-diff", "--text",
         "--no-textconv", "--unified=0", "--", pathspec,
     ).stdout
     ranges = _added_ranges(patch, len(lines))
