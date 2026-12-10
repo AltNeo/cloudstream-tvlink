@@ -120,6 +120,8 @@ class SliceSixHistoryTests(unittest.TestCase):
 
     def test_commit_entrypoint_scans_recorded_delta_and_identity(self):
         self.enroll_checker()
+        self.git("update-ref", "refs/remotes/upstream/master", self.fixture.empty_commit)
+        self.git("config", "remote.upstream.url", "https://github.com/recloudstream/cloudstream.git")
         private_ip = ".".join(("10", "181", "192", "203"))
         tree = self.blob_tree("tools/commit-fixture.txt", f"private endpoint {private_ip}\n".encode())
         commit = self.commit(tree, self.fixture.empty_commit, message=b"chore: fixture commit\n")
