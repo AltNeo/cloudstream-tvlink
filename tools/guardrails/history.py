@@ -131,4 +131,51 @@ def check_commit(repo, commit, configured_terms, public_names=(), trusted_bot_na
 
 
 def scan_commit_delta(repo, commit, configured_terms):
-    raise NotImplementedError("TVLINK-RED:history_cleanup_delta_passes_range_fails_introducer")
+    try:
+        from privacy import _raw_lf_lines, raw_line_changes
+    except ImportError:
+        from .privacy import _raw_lf_lines, raw_line_changes
+    parents = _git(repo, "rev-list", "--parents", "-n", "1", commit).stdout.split()
+    parent = parents[1].decode("ascii") if len(parents) > 1 else None
+    baseline_tree = _git(repo, "rev-parse", parent + "^{tree}").stdout.strip().decode("ascii") if parent else _git(repo, "hash-object", "-t", "tree", "--stdin", input=b"").stdout.strip().decode("ascii")
+    candidate_tree = _git(repo, "rev-parse", commit + "^{tree}").stdout.strip().decode("ascii")
+    before, after = _tree_entries(repo, baseline_tree), _tree_entries(repo, candidate_tree)
+    terms = effective_local_terms(configured_terms)
+    findings = Counter()
+    for path in sorted(set(before) | set(after)):
+        previous, candidate = before.get(path), after.get(path)
+        if previous == candidate or candidate is None:
+            continue
+        path_text = os.fsdecode(path)
+        findings.update(scan_path(path_text, previous is None))
+        findings.update(scan_local_terms(path, terms))
+        mode, kind, oid = candidate
+        if mode in ("120000", "160000") or kind != "blob":
+            findings["P_PATH"] += 1
+            continue
+        blob = _git(repo, "cat-file", "blob", oid).stdout
+        findings.update(scan_blob_signatures(blob))
+        if is_opaque_binary(blob):
+            findings["P_PATH"] += 1
+            continue
+        if previous is None or previous[0] not in ("100644", "100755") or previous[1] != "blob":
+            segments = (blob,)
+        else:
+            old_blob = _git(repo, "cat-file", "blob", previous[2]).stdout
+            added_lines, _, ranges = raw_line_changes(old_blob, blob)
+            if not added_lines:
+                continue
+            lines = _raw_lf_lines(blob)
+            expanded = []
+            for first, last in ranges:
+                first = max(0, first - 2)
+                last = min(len(lines), last + 2)
+                if expanded and first <= expanded[-1][1]:
+                    expanded[-1] = (expanded[-1][0], max(expanded[-1][1], last))
+                else:
+                    expanded.append((first, last))
+            segments = tuple(b"\n".join(lines[first:last]) for first, last in expanded)
+        for segment in segments:
+            findings.update(scan_text(path_text, segment).findings)
+            findings.update(scan_local_terms(segment, terms))
+    return tuple(sorted(findings))
