@@ -119,7 +119,8 @@ class SliceEightPolicyTests(unittest.TestCase):
         event_path = Path(self.temporary.name) / "event.json"
         event_path.write_text(__import__("json").dumps(event), encoding="utf-8")
         result = run_policy(self.repo, str(event_path), client=Client(), upstream_sha=base,
-                            merge_sha=merge, fetch_objects=False, selfscan_boundary=base)
+                            merge_sha=merge, fetch_objects=False, selfscan_boundary=base,
+                            owner_login=owner)
         self.assertEqual(result, {"policy_state": "success", "opus_state": "success", "head": head})
 
 
