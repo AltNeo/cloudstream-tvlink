@@ -106,9 +106,14 @@ def validate_enrollment(repo, value):
         parsed_url = urlsplit(fork_url) if isinstance(fork_url, str) else None
     except ValueError as exc:
         raise PushPolicyError("E_ENROLLMENT") from exc
+    scp_url = isinstance(fork_url, str) and re.fullmatch(
+        r"(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+:[A-Za-z0-9._/-]+",
+        fork_url,
+    )
+    scheme_url = parsed_url and parsed_url.scheme.casefold() in ("https", "ssh") and parsed_url.hostname and parsed_url.path
     if not isinstance(fork_url, str) or not (
-        parsed_url.scheme.casefold() in ("https", "ssh") and parsed_url.hostname and parsed_url.path
-        and parsed_url.username is None and parsed_url.password is None and not parsed_url.query and not parsed_url.fragment
+        scp_url or scheme_url and parsed_url.username is None and parsed_url.password is None
+        and not parsed_url.query and not parsed_url.fragment
     ):
         raise PushPolicyError("E_ENROLLMENT")
     if value["protected_ref"] != "refs/heads/lan-mobile-control":
