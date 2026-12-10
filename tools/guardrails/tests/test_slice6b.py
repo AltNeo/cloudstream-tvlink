@@ -8,6 +8,13 @@ from tools.guardrails.tests.test_slice6 import SliceSixHistoryTests
 
 
 class SliceSixBSyncTests(SliceSixHistoryTests):
+    def tree_from_files(self, files):
+        self.git("read-tree", "--empty")
+        for path, content in files.items():
+            oid = self.git("hash-object", "-w", "--stdin", input=content).stdout.decode().strip()
+            self.git("update-index", "--add", "--cacheinfo", f"100644,{oid},{path}")
+        return self.git("write-tree").stdout.decode().strip()
+
     def test_merge_non_upstream_parent_rejected(self):
         from tools.guardrails.sync import SyncError, validate_sync_shape
 
@@ -65,7 +72,7 @@ class SliceSixBSyncTests(SliceSixHistoryTests):
         info = self.root / ".git" / "info"
         info.mkdir(parents=True, exist_ok=True)
         (info / "tvlink-enrollment.json").write_text(json.dumps({
-            "private_terms": ["fixture-unique-term"],
+            "private_terms": ["private-unique-marker"],
             "public_ident_names": ["Fixture Builder"],
         }), encoding="utf-8")
         self.git("config", "user.name", "Fixture Builder")
@@ -105,6 +112,67 @@ class SliceSixBSyncTests(SliceSixHistoryTests):
         self.assertEqual(result.returncode, 1)
         self.assertIn(b"P_IP", result.stderr)
         self.assertNotIn(private_ip.encode(), result.stderr)
+
+    def test_range_clean_sync_with_large_upstream_delta_passes(self):
+        self.enroll_checker()
+        self.git("config", "remote.upstream.url", "https://github.com/recloudstream/cloudstream.git")
+        base_tree = self.tree_from_files({"tools/base.txt": b"common base\n"})
+        base = self.commit(base_tree, self.fixture.empty_commit, message=b"docs: common base\n")
+        fork_tree = self.tree_from_files({"tools/base.txt": b"common base\n", "tools/fork.txt": b"fork data\n"})
+        fork = self.commit(fork_tree, base, message=b"chore: fork fixture\n")
+        incoming = {"tools/base.txt": b"common base\n"}
+        incoming.update({f"tools/incoming-{n}.txt": f"upstream-{n}\n".encode() for n in range(13)})
+        upstream_tree = self.tree_from_files(incoming)
+        upstream = self.commit(upstream_tree, base, message=b"upstream large fixture\n")
+        self.git("update-ref", "refs/remotes/upstream/master", upstream)
+        recorded_tree = self.tree_from_files({**incoming, "tools/fork.txt": b"fork data\n"})
+        merge = self.fixture.commit_tree(
+            recorded_tree, fork, upstream,
+            message=("chore: sync upstream " + upstream[:12] + "\n").encode(),
+        )
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parents[3] / "tools/guardrails/check.py"),
+             "range", base, merge],
+            cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_range_malformed_sync_reports_policy_exit(self):
+        self.enroll_checker()
+        self.git("config", "remote.upstream.url", "https://github.com/recloudstream/cloudstream.git")
+        base = self.commit(self.fixture.empty_tree, self.fixture.empty_commit, message=b"docs: base\n")
+        self.git("update-ref", "refs/remotes/upstream/master", base)
+        tree = self.blob_tree("tools/fork.txt", b"fork\n")
+        fork = self.commit(tree, base, message=b"chore: fork\n")
+        other = self.commit(tree, self.fixture.empty_commit, message=b"other root\n")
+        malformed = self.fixture.commit_tree(tree, fork, other, message=b"merge: invalid sync\n")
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parents[3] / "tools/guardrails/check.py"),
+             "range", base, malformed],
+            cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"P_MERGE", result.stderr)
+
+    def test_range_rejects_octopus_merge(self):
+        self.enroll_checker()
+        self.git("config", "remote.upstream.url", "https://github.com/recloudstream/cloudstream.git")
+        base = self.commit(self.fixture.empty_tree, self.fixture.empty_commit, message=b"docs: octopus base\n")
+        self.git("update-ref", "refs/remotes/upstream/master", base)
+        tree = self.blob_tree("tools/octopus.txt", b"fixture octopus\n")
+        fork = self.commit(tree, base, message=b"chore: fork fixture\n")
+        second = self.commit(tree, self.fixture.empty_commit, message=b"other fixture parent\n")
+        third = self.commit(tree, base, message=b"third fixture parent\n")
+        octopus = self.fixture.commit_tree(
+            tree, fork, second, third, message=b"chore: octopus fixture merge\n",
+        )
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parents[3] / "tools/guardrails/check.py"),
+             "range", base, octopus],
+            cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"P_MERGE count=1", result.stderr)
 
 
 if __name__ == "__main__":
