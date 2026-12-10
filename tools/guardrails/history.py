@@ -1,17 +1,130 @@
 """History traversal and full legacy audit for T00a."""
 
+import os
+import re
+from collections import Counter
+import subprocess
+
+try:
+    from budget import BudgetError, _git, _tree_entries, raw_blob_delta
+    from privacy import effective_local_terms, is_opaque_binary, scan_blob_signatures, scan_local_terms, scan_path, scan_text, validate_git_ident
+except ImportError:
+    from .budget import BudgetError, _git, _tree_entries, raw_blob_delta
+    from .privacy import effective_local_terms, is_opaque_binary, scan_blob_signatures, scan_local_terms, scan_path, scan_text, validate_git_ident
+
 
 class HistoryError(RuntimeError):
     pass
 
 
 def range_commits(repo, boundary, head, upstream):
-    raise NotImplementedError("TVLINK-RED:range_excludes_upstream_commits")
+    if _git(repo, "merge-base", "--is-ancestor", boundary, head, check=False).returncode:
+        raise HistoryError("E_BASE")
+    if _git(repo, "cat-file", "-e", upstream, check=False).returncode:
+        raise HistoryError("E_BASE")
+    result = _git(repo, "rev-list", "--reverse", "--topo-order", head, "^" + boundary, "^" + upstream)
+    return tuple(line.decode("ascii") for line in result.stdout.splitlines())
 
 
 def validate_message_shape(message, changed_paths, added_lines, deleted_lines):
-    raise NotImplementedError("TVLINK-RED:message_prefix_and_size")
+    text = message.decode("utf-8", "replace") if isinstance(message, bytes) else str(message)
+    subject = text.splitlines()[0] if text.splitlines() else ""
+    findings = []
+    if not re.fullmatch(r"(?:feat|fix|chore|docs|test|refactor|build|ci|perf)(?:\([a-z0-9-]+\))?: .+", subject):
+        findings.append("P_MESSAGE")
+    if len(set(changed_paths)) > 12 or added_lines + deleted_lines > 350:
+        findings.append("P_BUDGET")
+    return tuple(findings)
 
 
 def scan_legacy_history(repo, boundary, head, upstream, configured_terms, public_names=(), trusted_bot_names=(), trusted_bot_emails=()):
-    raise NotImplementedError("TVLINK-RED:legacy_scan_privacy_only")
+    terms = effective_local_terms(configured_terms)
+    result = _git(repo, "rev-list", "--topo-order", head, "^" + upstream)
+    commits = [line.decode("ascii") for line in result.stdout.splitlines()]
+    if result.returncode or boundary not in commits:
+        raise HistoryError("E_BASE")
+    findings = Counter()
+    for commit in commits:
+        fmt = "%B%x00%an%x00%ae%x00%cn%x00%ce"
+        fields = _git(repo, "show", "-s", "--format=" + fmt, commit).stdout.rstrip(b"\n").split(b"\0")
+        if len(fields) != 5:
+            raise HistoryError("E_GIT")
+        message, author_name, author_email, committer_name, committer_email = fields
+        findings.update(scan_text("commit-message", message).findings)
+        findings.update(scan_local_terms(message, terms))
+        for name, email in ((author_name, author_email), (committer_name, committer_email)):
+            findings.update(validate_git_ident(os.fsdecode(name), os.fsdecode(email), public_names, trusted_bot_names, trusted_bot_emails))
+            ident = name + b" <" + email + b">"
+            findings.update(scan_text("commit-ident", ident).findings)
+            findings.update(scan_local_terms(ident, terms))
+        tree = _git(repo, "rev-parse", commit + "^{tree}").stdout.strip().decode("ascii")
+        for path, (mode, kind, oid) in _tree_entries(repo, tree).items():
+            path_text = os.fsdecode(path)
+            findings.update(scan_path(path_text, False))
+            findings.update(scan_local_terms(path, terms))
+            if mode in ("120000", "160000") or kind != "blob":
+                findings["P_PATH"] += 1
+                continue
+            blob = _git(repo, "cat-file", "blob", oid).stdout
+            findings.update(scan_blob_signatures(blob))
+            if is_opaque_binary(blob):
+                findings["P_PATH"] += 1
+                continue
+            findings.update(scan_text(path_text, blob, include_signatures=False).findings)
+            findings.update(scan_local_terms(blob, terms))
+    return tuple(sorted(findings))
+
+
+def _commit_delta(repo, commit):
+    parents = _git(repo, "rev-list", "--parents", "-n", "1", commit).stdout.split()
+    parent = parents[1].decode("ascii") if len(parents) > 1 else None
+    candidate_tree = _git(repo, "rev-parse", commit + "^{tree}").stdout.strip().decode("ascii")
+    if parent:
+        baseline_tree = _git(repo, "rev-parse", parent + "^{tree}").stdout.strip().decode("ascii")
+    else:
+        baseline_tree = _git(repo, "hash-object", "-t", "tree", "--stdin", input=b"").stdout.strip().decode("ascii")
+    before, after = _tree_entries(repo, baseline_tree), _tree_entries(repo, candidate_tree)
+    paths = sorted(path for path in set(before) | set(after) if before.get(path) != after.get(path))
+    added = deleted = 0
+    for path in paths:
+        old, new = before.get(path), after.get(path)
+        old_blob = _git(repo, "cat-file", "blob", old[2]).stdout if old and old[1] == "blob" else b""
+        new_blob = _git(repo, "cat-file", "blob", new[2]).stdout if new and new[1] == "blob" else b""
+        plus, minus = raw_blob_delta(old_blob, new_blob)
+        added += plus
+        deleted += minus
+    return paths, added, deleted
+
+
+def check_commit(repo, commit, configured_terms, public_names=(), trusted_bot_names=(), trusted_bot_emails=()):
+    fmt = "%B%x00%an%x00%ae%x00%cn%x00%ce"
+    fields = _git(repo, "show", "-s", "--format=" + fmt, commit).stdout.rstrip(b"\n").split(b"\0")
+    if len(fields) != 5:
+        raise HistoryError("E_GIT")
+    message, author_name, author_email, committer_name, committer_email = fields
+    paths, added, deleted = _commit_delta(repo, commit)
+    findings = Counter(validate_message_shape(message, paths, added, deleted))
+    findings.update(validate_git_ident(os.fsdecode(author_name), os.fsdecode(author_email), public_names, trusted_bot_names, trusted_bot_emails))
+    findings.update(validate_git_ident(os.fsdecode(committer_name), os.fsdecode(committer_email), public_names, trusted_bot_names, trusted_bot_emails))
+    metadata = message + b"\n" + author_name + b" <" + author_email + b">\n" + committer_name + b" <" + committer_email + b">"
+    findings.update(scan_text("commit-message", metadata).findings)
+    terms = effective_local_terms(configured_terms)
+    findings.update(scan_local_terms(message, terms))
+    findings.update(scan_local_terms(author_name + b" <" + author_email + b">", terms))
+    findings.update(scan_local_terms(committer_name + b" <" + committer_email + b">", terms))
+    tree = _git(repo, "rev-parse", commit + "^{tree}").stdout.strip().decode("ascii")
+    for path, (mode, kind, oid) in _tree_entries(repo, tree).items():
+        path_text = os.fsdecode(path)
+        findings.update(scan_path(path_text, False))
+        findings.update(scan_local_terms(path, terms))
+        if mode in ("120000", "160000") or kind != "blob":
+            findings["P_PATH"] += 1
+            continue
+        blob = _git(repo, "cat-file", "blob", oid).stdout
+        findings.update(scan_blob_signatures(blob))
+        if is_opaque_binary(blob):
+            findings["P_PATH"] += 1
+            continue
+        findings.update(scan_text(path_text, blob).findings)
+        findings.update(scan_local_terms(blob, terms))
+    return tuple(sorted(findings))

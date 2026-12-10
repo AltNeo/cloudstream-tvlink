@@ -148,7 +148,8 @@ def selftest():
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("selftest", "staged", "modes"))
+    parser.add_argument("mode", choices=("selftest", "staged", "modes", "message", "legacy"))
+    parser.add_argument("operands", nargs="*")
     args = parser.parse_args(argv)
     if args.mode == "modes":
         print("\n".join(MODES))
@@ -156,6 +157,52 @@ def main(argv=None):
     try:
         if args.mode == "selftest":
             selftest()
+        elif args.mode == "message":
+            if len(args.operands) != 1:
+                print("E_USAGE count=1", file=sys.stderr)
+                return 2
+            from history import validate_message_shape
+            try:
+                message = Path(args.operands[0]).read_bytes()
+            except OSError:
+                raise RuntimeError("E_MESSAGE")
+            message_findings = validate_message_shape(message, (), 0, 0)
+            for finding, count in Counter(message_findings).items():
+                print(f"{finding} count={count}", file=sys.stderr)
+            return 1 if message_findings else 0
+        elif args.mode == "legacy":
+            if len(args.operands) != 1:
+                print("E_USAGE count=1", file=sys.stderr)
+                return 2
+            from history import HistoryError, scan_legacy_history
+            enrollment = _read_enrollment(".")
+            if enrollment is None or not enrollment.get("private_terms"):
+                print("E_TERMS count=1", file=sys.stderr)
+                return 2
+            remote = run_git(".", "config", "--get", "remote.upstream.url", check=False)
+            if remote.returncode != 0 or remote.stdout.decode("utf-8", "replace").strip().rstrip("/") not in (
+                "https://github.com/recloudstream/cloudstream.git",
+                "https://github.com/recloudstream/cloudstream",
+            ):
+                print("E_BASE count=1", file=sys.stderr)
+                return 2
+            upstream = run_git(".", "rev-parse", "--verify", "--quiet", "refs/remotes/upstream/master", check=False)
+            head = run_git(".", "rev-parse", "--verify", "--quiet", "HEAD", check=False)
+            if upstream.returncode or head.returncode:
+                print("E_BASE count=1", file=sys.stderr)
+                return 2
+            try:
+                legacy_findings = scan_legacy_history(
+                    ".", args.operands[0], head.stdout.strip().decode(), upstream.stdout.strip().decode(),
+                    enrollment["private_terms"], enrollment.get("public_ident_names", ()),
+                    enrollment.get("trusted_bot_names", ()), enrollment.get("trusted_bot_emails", ()),
+                )
+            except HistoryError as exc:
+                print(f"{str(exc)} count=1", file=sys.stderr)
+                return 2
+            for finding, count in Counter(legacy_findings).items():
+                print(f"{finding} count={count}", file=sys.stderr)
+            return 1 if legacy_findings else 0
         else:
             from privacy import (
                 effective_local_terms, is_opaque_binary, scan_blob_signatures,
