@@ -3,6 +3,9 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import json
+import sys
+from pathlib import Path
 
 from tools.guardrails.tests.test_slice5 import SliceFiveBudgetTests
 
@@ -32,6 +35,22 @@ class SliceSixHistoryTests(unittest.TestCase):
     def commit(self, tree, parent=None, message=b"chore: fixture history\n"):
         parents = () if parent is None else (parent,)
         return self.fixture.commit_tree(tree, *parents, message=message)
+
+    def run_checker(self, *args):
+        return subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parents[3] / "tools/guardrails/check.py"), *args],
+            cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+
+    def enroll_checker(self):
+        info = self.root / ".git" / "info"
+        info.mkdir(parents=True, exist_ok=True)
+        (info / "tvlink-enrollment.json").write_text(json.dumps({
+            "private_terms": ["fixture-unique-term"],
+            "public_ident_names": ["Fixture Builder"],
+        }), encoding="utf-8")
+        self.git("config", "user.name", "Fixture Builder")
+        self.git("config", "user.email", "123+fixture@users.noreply.github.com")
 
     def test_range_excludes_upstream_commits(self):
         from tools.guardrails.history import range_commits
@@ -98,6 +117,32 @@ class SliceSixHistoryTests(unittest.TestCase):
         upstream_tree_id = self.git("rev-parse", base + "^{tree}").stdout.decode().strip()
         report = evaluate_upstream_hooks(self.root, upstream_tree_id, fork_tree)
         self.assertIn("P_BUDGET", report.findings)
+
+    def test_commit_entrypoint_scans_recorded_delta_and_identity(self):
+        self.enroll_checker()
+        private_ip = ".".join(("10", "181", "192", "203"))
+        tree = self.blob_tree("tools/commit-fixture.txt", f"private endpoint {private_ip}\n".encode())
+        commit = self.commit(tree, self.fixture.empty_commit, message=b"chore: fixture commit\n")
+        result = self.run_checker("commit", commit)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"P_IP count=1", result.stderr)
+        self.assertNotIn(private_ip.encode(), result.stderr)
+
+    def test_range_entrypoint_checks_each_fork_delta_after_boundary(self):
+        self.enroll_checker()
+        upstream_tree = self.blob_tree("tools/upstream-fixture.txt", b"clean upstream fixture\n")
+        upstream = self.commit(upstream_tree, self.fixture.empty_commit, message=b"chore: upstream fixture\n")
+        self.git("update-ref", "refs/remotes/upstream/master", upstream)
+        self.git("config", "remote.upstream.url", "https://github.com/recloudstream/cloudstream.git")
+        boundary_tree = self.blob_tree("tools/boundary-fixture.txt", b"clean boundary fixture\n")
+        boundary = self.commit(boundary_tree, upstream, message=b"docs: fixture boundary\n")
+        private_ip = ".".join(("10", "191", "202", "213"))
+        fork_tree = self.blob_tree("tools/fork-fixture.txt", f"endpoint {private_ip}\n".encode())
+        fork_commit = self.commit(fork_tree, boundary, message=b"chore: fork fixture\n")
+        result = self.run_checker("range", boundary, fork_commit)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"P_IP count=1", result.stderr)
+        self.assertNotIn(private_ip.encode(), result.stderr)
 
 
 if __name__ == "__main__":
