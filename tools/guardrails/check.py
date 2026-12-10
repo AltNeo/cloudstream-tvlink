@@ -162,12 +162,20 @@ def main(argv=None):
                 print("E_USAGE count=1", file=sys.stderr)
                 return 2
             from history import validate_message_shape
+            from privacy import effective_local_terms, scan_local_terms, scan_text
             try:
                 message = Path(args.operands[0]).read_bytes()
             except OSError:
                 raise RuntimeError("E_MESSAGE")
-            message_findings = validate_message_shape(message, (), 0, 0)
-            for finding, count in Counter(message_findings).items():
+            enrollment = _read_enrollment(".")
+            if enrollment is None or not enrollment.get("private_terms"):
+                print("E_TERMS count=1", file=sys.stderr)
+                return 2
+            message_findings = Counter(validate_message_shape(message, (), 0, 0))
+            message_findings.update(scan_text("commit-message", message).findings)
+            terms = effective_local_terms(enrollment["private_terms"])
+            message_findings.update(scan_local_terms(message, terms))
+            for finding, count in message_findings.items():
                 print(f"{finding} count={count}", file=sys.stderr)
             return 1 if message_findings else 0
         elif args.mode == "legacy":
