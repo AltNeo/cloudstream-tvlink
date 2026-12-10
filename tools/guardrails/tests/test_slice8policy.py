@@ -53,7 +53,7 @@ class SliceEightPolicyTests(unittest.TestCase):
         comment_time = "2026-01-01T00:00:00Z"
         pull = {"state": "open", "title": "Fixture policy", "body": "Clean review text.",
                 "base": {"ref": "lan-mobile-control", "sha": base},
-                "head": {"sha": head}}
+                "head": {"sha": head}, "labels": [{"name": "opus-approved"}]}
         comments = [{"body": f"Opus-Reviewed-Head: {head}",
                      "user": {"login": owner, "type": "User"},
                      "created_at": comment_time, "updated_at": comment_time}]
