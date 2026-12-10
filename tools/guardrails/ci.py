@@ -631,6 +631,14 @@ def parse_public_ident_names(value):
     return names
 
 
+def _public_ident_names(client):
+    configured = os.environ.get("TVLINK_PUBLIC_IDENT_NAMES")
+    if configured is not None:
+        return parse_public_ident_names(configured)
+    variable = client.get_repository_variable("TVLINK_PUBLIC_IDENT_NAMES")
+    return parse_public_ident_names(variable.get("value") if isinstance(variable, dict) else None)
+
+
 def run_policy(repo, event_path, client=None, upstream_sha=None, merge_sha=None,
                fetch_objects=True, selfscan_boundary=None, owner_login=None):
     try:
@@ -671,8 +679,7 @@ def run_policy(repo, event_path, client=None, upstream_sha=None, merge_sha=None,
     if not merge_sha or not upstream_sha:
         raise CiError("E_BASE")
     require_history(repo, head_sha, merge_sha, upstream_sha)
-    variable = client.get_repository_variable("TVLINK_PUBLIC_IDENT_NAMES")
-    public_names = parse_public_ident_names(variable.get("value") if isinstance(variable, dict) else None)
+    public_names = _public_ident_names(client)
     comments, timeline = client.list_comments(number), client.list_timeline(number)
     owner_login = owner_login if owner_login is not None else os.environ.get("TVLINK_OWNER_LOGIN", "")
     boundary = selfscan_boundary or "cbc7145bc9c99f11353058670aa4f474961c5bde"
@@ -712,8 +719,7 @@ def run_protected_push(repo, event_path, client=None, upstream_sha=None,
     if client is None:
         client = GitHubClient(repository, os.environ.get("GH_TOKEN"))
     if not public_names:
-        variable = client.get_repository_variable("TVLINK_PUBLIC_IDENT_NAMES")
-        public_names = parse_public_ident_names(variable.get("value") if isinstance(variable, dict) else None)
+        public_names = _public_ident_names(client)
     if fetch_objects:
         _git(repo, "fetch", "--no-tags", "origin", after)
         fetched = _git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}").decode().strip()
@@ -855,7 +861,7 @@ def main(argv=None):
             return 0
     except CiError as exc:
         code = str(exc)
-        if not re.fullmatch(r"E_[A-Z_]+", code):
+        if not re.fullmatch(r"[PE]_[A-Z_]+", code):
             code = "E_GIT"
         if args.mode in ("policy", "push") and args.event:
             try:

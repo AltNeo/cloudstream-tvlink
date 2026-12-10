@@ -38,6 +38,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GITHUB_EVENT_PATH: ${{ github.event_path }}
           TVLINK_OWNER_LOGIN: ${{ vars.TVLINK_OWNER_LOGIN }}
+          TVLINK_PUBLIC_IDENT_NAMES: ${{ vars.TVLINK_PUBLIC_IDENT_NAMES }}
         run: python3 tools/guardrails/ci.py policy --event "$GITHUB_EVENT_PATH" --output "$GITHUB_OUTPUT"
       - name: Audit protected branch push with previous policy
         id: push-policy
@@ -47,7 +48,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GITHUB_EVENT_PATH: ${{ github.event_path }}
           TVLINK_OWNER_LOGIN: ${{ vars.TVLINK_OWNER_LOGIN }}
+          TVLINK_PUBLIC_IDENT_NAMES: ${{ vars.TVLINK_PUBLIC_IDENT_NAMES }}
         run: python3 tools/guardrails/ci.py push --event "$GITHUB_EVENT_PATH" --output "$GITHUB_OUTPUT"
+      - name: Fail protected push audit
+        if: github.event_name == 'push' && steps.push-policy.outcome != 'success'
+        run: exit 1
 
   reporter:
     needs: policy
