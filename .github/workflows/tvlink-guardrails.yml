@@ -34,6 +34,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_EVENT_PATH: ${{ github.event_path }}
+          TVLINK_OWNER_LOGIN: ${{ vars.TVLINK_OWNER_LOGIN }}
         run: python3 tools/guardrails/ci.py policy --event "$GITHUB_EVENT_PATH" --output "$GITHUB_OUTPUT"
 
   reporter:

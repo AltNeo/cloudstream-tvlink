@@ -21,7 +21,144 @@ class CiError(RuntimeError):
 def evaluate_candidate_policy(repo, base_sha, head_sha, merge_sha, upstream_sha,
                               pull, comments, timeline, owner_login, public_names,
                               selfscan_boundary=None):
-    raise NotImplementedError("TVLINK-RED:ci_trusted_policy_orchestration")
+    require_history(repo, base_sha, head_sha, merge_sha, upstream_sha)
+    if pull.get("state") != "open" or pull.get("head", {}).get("sha") != head_sha:
+        raise CiError("P_HEAD")
+    if pull.get("base", {}).get("sha") != base_sha or pull.get("base", {}).get("ref") != "lan-mobile-control":
+        raise CiError("P_BASE")
+    protected_blob(repo, base_sha, "tools/guardrails/ci.py")
+    validate_pr_text(pull.get("title"), pull.get("body"))
+    verify_merge_envelope(repo, merge_sha, base_sha, head_sha)
+    try:
+        validate_opus_approval(head_sha, owner_login, pull.get("labels", []), comments, timeline)
+        head_approved = True
+        opus_state = "success"
+    except CiError:
+        head_approved = False
+        opus_state = "failure"
+    validate_tooling_approval(repo, base_sha, head_sha, head_approved)
+    findings = _audit_ci_history(repo, base_sha, head_sha, upstream_sha, public_names)
+    if findings:
+        raise CiError(findings[0])
+    boundary = selfscan_boundary or "cbc7145bc9c99f11353058670aa4f474961c5bde"
+    scan_findings = selfscan_tool_history(repo, boundary, head_sha, public_names)
+    if scan_findings:
+        raise CiError(scan_findings[0])
+    return {"policy_state": "success", "opus_state": opus_state, "head": head_sha}
+
+
+def _portable_delta(repo, before_tree, after_tree, full_paths=False):
+    from history import _tree_entries
+    from privacy import is_opaque_binary, raw_line_changes, scan_blob_signatures, scan_path, scan_text, _raw_lf_lines
+
+    before, after = _tree_entries(repo, before_tree), _tree_entries(repo, after_tree)
+    findings = Counter()
+    for path in sorted(set(before) | set(after)):
+        previous, candidate = before.get(path), after.get(path)
+        if previous == candidate or candidate is None:
+            continue
+        path_text = os.fsdecode(path)
+        findings.update(scan_path(path_text, previous is None))
+        mode, kind, oid = candidate
+        if mode in ("120000", "160000") or kind != "blob":
+            findings["P_PATH"] += 1
+            continue
+        blob = _git(repo, "cat-file", "blob", oid)
+        findings.update(scan_blob_signatures(blob))
+        if is_opaque_binary(blob):
+            findings["P_PATH"] += 1
+            continue
+        if full_paths or previous is None or previous[0] not in ("100644", "100755") or previous[1] != "blob":
+            segments = (blob,)
+        else:
+            old_blob = _git(repo, "cat-file", "blob", previous[2])
+            added, _, ranges = raw_line_changes(old_blob, blob)
+            if not added:
+                continue
+            lines, expanded = _raw_lf_lines(blob), []
+            for first, last in ranges:
+                first, last = max(0, first - 2), min(len(lines), last + 2)
+                if expanded and first <= expanded[-1][1]:
+                    expanded[-1] = (expanded[-1][0], max(expanded[-1][1], last))
+                else:
+                    expanded.append((first, last))
+            segments = tuple(b"\n".join(lines[first:last]) for first, last in expanded)
+        for segment in segments:
+            findings.update(scan_text(path_text, segment, include_signatures=False).findings)
+    return findings
+
+
+def _portable_metadata(repo, commit, public_names):
+    from history import validate_message_shape
+    from privacy import scan_text, validate_git_ident
+
+    fields = _git(repo, "show", "-s", "--format=%B%x00%an%x00%ae%x00%cn%x00%ce", commit).rstrip(b"\n").split(b"\0")
+    if len(fields) != 5:
+        raise CiError("E_HISTORY")
+    message, author_name, author_email, committer_name, committer_email = fields
+    metadata = message + b"\n" + author_name + b" <" + author_email + b">\n" + committer_name + b" <" + committer_email + b">"
+    findings = Counter(validate_message_shape(message, (), 0, 0))
+    for name, email in ((author_name, author_email), (committer_name, committer_email)):
+        findings.update(validate_git_ident(os.fsdecode(name), os.fsdecode(email), public_names,
+                                           ("GitHub",), ("noreply@github.com",)))
+    findings.update(scan_text("commit-metadata", metadata).findings)
+    return findings
+
+
+def _audit_ci_history(repo, base_sha, head_sha, upstream_sha, public_names):
+    from budget import resolve_unique_merge_base
+    from history import _check_budget_ledgers, _commit_delta
+    from sync import (automatic_merge_tree, sync_resolution_delta, sync_resolution_paths,
+                      validate_presync_collisions, validate_sync_shape)
+
+    try:
+        commits = _git(repo, "rev-list", "--reverse", "--topo-order", head_sha,
+                       "^" + base_sha, "^" + upstream_sha).decode().splitlines()
+    except UnicodeError as exc:
+        raise CiError("E_HISTORY") from exc
+    findings = Counter()
+    for commit in commits:
+        parents = _git(repo, "rev-list", "--parents", "-n", "1", commit).decode().split()
+        if len(parents) > 3:
+            findings["P_MERGE"] += 1
+            continue
+        if len(parents) == 3:
+            try:
+                first, second = validate_sync_shape(repo, commit, upstream_sha)
+                automatic = automatic_merge_tree(repo, first, second)
+            except RuntimeError:
+                findings["P_MERGE"] += 1
+                continue
+            recorded = _git(repo, "rev-parse", commit + "^{tree}").decode().strip()
+            first_tree = _git(repo, "rev-parse", first + "^{tree}").decode().strip()
+            second_tree = _git(repo, "rev-parse", second + "^{tree}").decode().strip()
+            findings.update(_portable_metadata(repo, commit, public_names))
+            findings.update(validate_presync_collisions(
+                repo,
+                _git(repo, "rev-parse", resolve_unique_merge_base(repo, first, upstream_sha) + "^{tree}").decode().strip(),
+                first_tree, second_tree,
+            ))
+            added, deleted = sync_resolution_delta(repo, automatic, recorded)
+            if len(sync_resolution_paths(repo, automatic, recorded)) > 12 or added + deleted > 350:
+                findings["P_BUDGET"] += 1
+            findings.update(_portable_delta(repo, automatic, recorded, full_paths=True))
+        else:
+            paths, added, deleted = _commit_delta(repo, commit)
+            findings.update(_portable_metadata(repo, commit, public_names))
+            if added + deleted > 350 or len(paths) > 12:
+                findings["P_BUDGET"] += 1
+            if len(parents) < 2:
+                raise CiError("E_HISTORY")
+            parent_tree = parents[1] + "^{tree}"
+            candidate_tree = _git(repo, "rev-parse", commit + "^{tree}").decode().strip()
+            findings.update(_portable_delta(repo, parent_tree, candidate_tree))
+        findings.update(_check_budget_ledgers(repo, commit, upstream_sha))
+    baseline = resolve_unique_merge_base(repo, head_sha, upstream_sha)
+    baseline_tree = _git(repo, "rev-parse", baseline + "^{tree}").decode().strip()
+    head_tree = _git(repo, "rev-parse", head_sha + "^{tree}").decode().strip()
+    findings.update(_portable_delta(repo, baseline_tree, head_tree))
+    findings.update(_check_budget_ledgers(repo, head_sha, upstream_sha))
+    return tuple(sorted(findings.elements()))
 
 
 class GitHubClient:
@@ -412,23 +549,89 @@ def _changed_paths(repo, base_sha, head_sha):
     ).split(b"\0") if path)
 
 
-def run_policy(repo, event_path):
+def parse_public_ident_names(value):
+    if not isinstance(value, str) or not value.strip():
+        raise CiError("E_IDENT")
     try:
-        event = json.loads(open(event_path, encoding="utf-8").read())
+        decoded = json.loads(value)
+    except json.JSONDecodeError:
+        decoded = None
+    values = decoded if isinstance(decoded, list) else re.split(r"[,\r\n]+", value)
+    names = tuple(dict.fromkeys(item.strip() for item in values
+                                if isinstance(item, str) and item.strip()))
+    if not names:
+        raise CiError("E_IDENT")
+    return names
+
+
+def run_policy(repo, event_path, client=None, upstream_sha=None, merge_sha=None,
+               fetch_objects=True, selfscan_boundary=None, owner_login=None):
+    try:
+        event = _event(event_path)
         pull = event["pull_request"]
-        number = event["number"]
+        number = int(event["number"])
+        repository = event["repository"]["full_name"]
         base_sha = pull["base"]["sha"]
         head_sha = pull["head"]["sha"]
-    except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+        action = event["action"]
+    except (KeyError, TypeError, ValueError) as exc:
         raise CiError("E_EVENT") from exc
+    if action not in ("opened", "reopened", "synchronize", "edited", "labeled", "unlabeled"):
+        raise CiError("E_EVENT")
+    if pull.get("base", {}).get("ref") != "lan-mobile-control":
+        raise CiError("P_BASE")
     require_history(repo, base_sha)
-    fetch_pr_head(repo, number, head_sha)
-    return {"base": base_sha, "head": head_sha}
+    checked_out = _git(repo, "rev-parse", "HEAD").decode().strip()
+    if checked_out != base_sha:
+        raise CiError("E_TRUSTED_BASE")
+    if client is None:
+        client = GitHubClient(repository, os.environ.get("GH_TOKEN"))
+    current = client.get_pull(number)
+    if (current.get("state") != "open" or current.get("head", {}).get("sha") != head_sha
+            or current.get("base", {}).get("sha") != base_sha
+            or current.get("base", {}).get("ref") != "lan-mobile-control"):
+        raise CiError("P_HEAD")
+    if fetch_objects:
+        fetch_pr_head(repo, number, head_sha)
+        _git(repo, "fetch", "--no-tags", "origin", f"refs/pull/{number}/merge")
+        fetched_merge = _git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}").decode().strip()
+        if merge_sha is not None and fetched_merge != merge_sha:
+            raise CiError("P_MERGE")
+        merge_sha = fetched_merge
+        _git(repo, "fetch", "--no-tags", "https://github.com/recloudstream/cloudstream.git",
+             "refs/heads/master")
+        upstream_sha = _git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}").decode().strip()
+    if not merge_sha or not upstream_sha:
+        raise CiError("E_BASE")
+    require_history(repo, head_sha, merge_sha, upstream_sha)
+    variable = client.get_repository_variable("TVLINK_PUBLIC_IDENT_NAMES")
+    public_names = parse_public_ident_names(variable.get("value") if isinstance(variable, dict) else None)
+    comments, timeline = client.list_comments(number), client.list_timeline(number)
+    owner_login = owner_login if owner_login is not None else os.environ.get("TVLINK_OWNER_LOGIN", "")
+    boundary = selfscan_boundary or "cbc7145bc9c99f11353058670aa4f474961c5bde"
+    try:
+        result = evaluate_candidate_policy(
+            repo, base_sha, head_sha, merge_sha, upstream_sha, current, comments, timeline,
+            owner_login, public_names, selfscan_boundary=boundary,
+        )
+        return result
+    except CiError as exc:
+        code = str(exc)
+        if code.startswith("P_"):
+            try:
+                validate_opus_approval(head_sha, owner_login, current.get("labels", []), comments, timeline)
+                opus_state = "success"
+            except CiError:
+                opus_state = "failure"
+            return {"policy_state": "failure", "opus_state": opus_state,
+                    "head": head_sha, "error": code}
+        raise
 
 
 def _event(event_path):
     try:
-        return json.loads(open(event_path, encoding="utf-8").read())
+        with open(event_path, encoding="utf-8") as source:
+            return json.load(source)
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise CiError("E_EVENT") from exc
 
@@ -491,8 +694,13 @@ def main(argv=None):
         if args.mode == "policy":
             result = run_policy(".", args.event)
             _write_outputs(args.output, {
-                "head_sha": result["head"], "policy_state": "success", "opus_state": "failure",
+                "head_sha": result["head"], "policy_state": result["policy_state"],
+                "opus_state": result["opus_state"],
             })
+            if result["policy_state"] != "success":
+                code = result.get("error", "P_POLICY")
+                print(f"{code} count=1", file=sys.stderr)
+                return 1 if code.startswith("P_") else 2
         elif args.mode == "report":
             head = run_report(args.event, args.policy, args.opus,
                               os.environ.get("TVLINK_OWNER_LOGIN", ""))
