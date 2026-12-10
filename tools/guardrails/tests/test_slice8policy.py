@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from ci import CiError, evaluate_candidate_policy
+from ci import CiError, evaluate_candidate_policy, run_policy
 
 
 class SliceEightPolicyTests(unittest.TestCase):
@@ -71,6 +71,56 @@ class SliceEightPolicyTests(unittest.TestCase):
             evaluate_candidate_policy(self.repo, base, head, merge, base, pull,
                                       comments, timeline, owner, ["Fixture Builder"],
                                       selfscan_boundary=base)
+
+    def test_ci_policy_entry_uses_mocked_github_and_pinned_objects(self):
+        task = self.repo / "design/lanlink/tasks/T00a-fixture.md"
+        checker = self.repo / "tools/guardrails/ci.py"
+        task.parent.mkdir(parents=True, exist_ok=True)
+        checker.parent.mkdir(parents=True, exist_ok=True)
+        task.write_text("# Fixture\n\nStatus: approved\n\nScope: `tools/guardrails/**`\n", encoding="utf-8")
+        checker.write_text("trusted base checker\n", encoding="utf-8")
+        self.git("add", "design/lanlink/tasks/T00a-fixture.md", "tools/guardrails/ci.py")
+        self.git("commit", "-qm", "docs: fixture approved policy base")
+        base = self.git("rev-parse", "HEAD")
+        candidate = self.repo / "tools/guardrails/new_policy.py"
+        candidate.write_text("candidate bytes only\n", encoding="utf-8")
+        self.git("add", "tools/guardrails/new_policy.py")
+        self.git("commit", "-m", "feat: add candidate policy bytes", "-m", "TvLink-Task: T00a")
+        head = self.git("rev-parse", "HEAD")
+        tree = self.git("rev-parse", f"{head}^{{tree}}")
+        merge = subprocess.run(["git", "commit-tree", tree, "-p", base, "-p", head],
+                               cwd=self.repo, env=self.env, input=b"Merge pull request #10\n",
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout.decode().strip()
+        self.git("checkout", "-q", "--detach", base)
+        owner = "fixture-owner"
+        created = "2026-01-01T00:00:00Z"
+        pull = {"number": 10, "state": "open", "title": "Fixture policy", "body": "Clean body.",
+                "base": {"ref": "lan-mobile-control", "sha": base}, "head": {"sha": head},
+                "labels": [{"name": "opus-approved"}]}
+        class Client:
+            def get_pull(self, number):
+                return pull
+
+            def list_comments(self, number):
+                return [{"body": f"Opus-Reviewed-Head: {head}",
+                         "user": {"login": owner, "type": "User"},
+                         "created_at": created, "updated_at": created}]
+
+            def list_timeline(self, number):
+                return [{"event": "labeled", "label": {"name": "opus-approved"},
+                         "actor": {"login": owner, "type": "User"},
+                         "created_at": "2026-01-01T00:01:00Z"}]
+
+            def get_repository_variable(self, name):
+                return {"name": name, "value": "Fixture Builder"}
+
+        event = {"action": "synchronize", "number": 10,
+                 "repository": {"full_name": "fixture/repository"}, "pull_request": pull}
+        event_path = Path(self.temporary.name) / "event.json"
+        event_path.write_text(__import__("json").dumps(event), encoding="utf-8")
+        result = run_policy(self.repo, str(event_path), client=Client(), upstream_sha=base,
+                            merge_sha=merge, fetch_objects=False, selfscan_boundary=base)
+        self.assertEqual(result, {"policy_state": "success", "opus_state": "success", "head": head})
 
 
 if __name__ == "__main__":
