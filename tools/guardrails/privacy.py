@@ -51,9 +51,19 @@ SSH_KEY_NAME = re.compile(r"^id_(?:rsa|ed25519|ecdsa|dsa)(?:$|[._-])")
 SCREENSHOT_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".heic"}
 BINARY_SIGNATURES = (
     bytes((137, 80, 78, 71, 13, 10, 26, 10)), b"\xff\xd8\xff", b"GIF87a", b"GIF89a",
-    b"BM", b"%PDF-", b"PK\x03\x04", b"\x1f\x8b", b"\x7fELF", b"\xca\xfe\xba\xbe",
-    b"SQLite format 3\x00",
+    b"%PDF-", b"PK\x03\x04", b"\x1f\x8b", b"\x7fELF", b"\xca\xfe\xba\xbe",
+    b"SQLite format 3\x00", bytes((254, 237, 254, 237)),
 )
+SECRET_LABEL_VALUE = re.compile(
+    r"(?i)\b(?:password|passwd|secret|token|api[_-]?key|access[_-]?token|client[_-]?secret)"
+    r"\b\s*[:=]\s*[\"']?([A-Za-z0-9_+/=-]{20,})"
+)
+PAIRING_PSK_VALUE = re.compile(
+    r"(?i)\b(?:tvlink|lanlink|adb)://[^\s]*?[?&;]psk=([A-Za-z0-9_+/=-]{20,})"
+)
+DEVICE_LOG_HEADER = re.compile(r"(?im)^-{3,}\s+beginning of (?:main|system|events|crash)\s*$")
+JUNIT_PROPERTY = re.compile(r"(?is)<property\b([^>]*)>")
+XML_ATTRIBUTE = re.compile(r"(?i)\b([a-z_]+)\s*=\s*(['\"])(.*?)\2")
 
 def _ipv4_network(octets, prefix):
     address = int.from_bytes(bytes(octets), "big")
@@ -98,6 +108,72 @@ def scan_path(path, is_new=False):
     return tuple(findings)
 
 
+def _value_is_shaped(value):
+    classes = (
+        any(char.islower() for char in value),
+        any(char.isupper() for char in value),
+        any(char.isdigit() for char in value),
+        any(not char.isalnum() for char in value),
+    )
+    return len(value) >= 20 and sum(classes) >= 3
+
+
+def _has_bmp_header(blob):
+    if not blob.startswith(b"BM") or len(blob) < 26:
+        return False
+    file_size = int.from_bytes(blob[2:6], "little")
+    pixel_offset = int.from_bytes(blob[10:14], "little")
+    dib_size = int.from_bytes(blob[14:18], "little")
+    return (
+        file_size == len(blob)
+        and blob[6:10] == bytes(4)
+        and dib_size >= 12
+        and 14 + dib_size <= pixel_offset <= file_size
+    )
+
+
+def scan_blob_signatures(content):
+    """Return redacted signature findings from one complete staged blob."""
+    blob = content if isinstance(content, bytes) else str(content).encode("utf-8", "replace")
+    text = blob.decode("utf-8", "replace")
+    findings = []
+    key_types = (
+        "RSA" + " PRIVATE KEY", "EC" + " PRIVATE KEY", "DSA" + " PRIVATE KEY",
+        "PRIVATE" + " KEY", "OPENSSH" + " PRIVATE KEY",
+    )
+    for key_type in key_types:
+        begin = "-----BEGIN " + key_type + "-----"
+        end = "-----END " + key_type + "-----"
+        start = text.find(begin)
+        if start < 0:
+            continue
+        body_start = start + len(begin)
+        finish = text.find(end, body_start)
+        if finish < 0:
+            continue
+        body = re.sub(r"\s", "", text[body_start:finish])
+        if len(body) >= 32 and re.fullmatch(r"[A-Za-z0-9+/=]+", body):
+            findings.append("P_SECRET")
+            break
+    if bytes((254, 237, 254, 237)) == blob[:4]:
+        findings.append("P_SECRET")
+    if any(_value_is_shaped(match.group(1)) for match in SECRET_LABEL_VALUE.finditer(text)):
+        findings.append("P_SECRET")
+    if any(_value_is_shaped(match.group(1)) for match in PAIRING_PSK_VALUE.finditer(text)):
+        findings.append("P_SECRET")
+    if DEVICE_LOG_HEADER.search(text):
+        findings.append("P_DEVICE_LOG")
+    for property_match in JUNIT_PROPERTY.finditer(text):
+        attributes = {name.casefold(): value for name, _, value in XML_ATTRIBUTE.findall(property_match.group(1))}
+        host = attributes.get("value", "")
+        if attributes.get("name", "").casefold() == "hostname" and re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._-]{2,}", host
+        ):
+            findings.append("P_DEVICE_LOG")
+            break
+    return tuple(findings)
+
+
 def _raw_lf_lines(blob):
     if not blob:
         return []
@@ -133,6 +209,8 @@ def is_opaque_binary(blob):
     if not blob:
         return False
     if any(blob.startswith(signature) for signature in BINARY_SIGNATURES):
+        return True
+    if _has_bmp_header(blob):
         return True
     try:
         blob.decode("utf-8")
@@ -261,7 +339,7 @@ def _email_is_allowed(match):
     return local.lower() == "noreply" and domain in {"github.com", "anthropic.com"}
 
 
-def scan_text(path, content):
+def scan_text(path, content, include_signatures=True):
     """Return redacted rule IDs and the count of audited test-fixture waivers."""
     if isinstance(content, bytes):
         text = content.decode("utf-8", "replace")
@@ -274,4 +352,6 @@ def scan_text(path, content):
         for match in EMAIL_CANDIDATE.finditer(line):
             if not _email_is_allowed(match):
                 findings.append("P_EMAIL")
+    if include_signatures:
+        findings.extend(scan_blob_signatures(content))
     return ScanResult(tuple(findings), waivers)

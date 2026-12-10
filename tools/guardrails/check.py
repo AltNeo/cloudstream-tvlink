@@ -74,7 +74,7 @@ def main(argv=None):
         if args.mode == "selftest":
             selftest()
         else:
-            from privacy import is_opaque_binary, scan_path, scan_text
+            from privacy import is_opaque_binary, scan_blob_signatures, scan_path, scan_text
 
             root = run_git(".", "rev-parse", "--show-toplevel").stdout.strip()
             raw_paths = run_git(
@@ -99,6 +99,7 @@ def main(argv=None):
                 if mode == "160000":
                     continue
                 blob = run_git(root, "cat-file", "blob", oid).stdout
+                findings.update(scan_blob_signatures(blob))
                 if is_opaque_binary(blob):
                     if "P_PATH" not in path_findings:
                         findings["P_PATH"] += 1
@@ -107,7 +108,7 @@ def main(argv=None):
                 if not added_lines:
                     continue
                 for segment in segments:
-                    result = scan_text(os.fsdecode(path), segment)
+                    result = scan_text(os.fsdecode(path), segment, include_signatures=False)
                     findings.update(result.findings)
                     if result.waiver_count:
                         waivers["P_IP"] += result.waiver_count
