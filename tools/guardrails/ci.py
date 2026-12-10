@@ -42,7 +42,7 @@ def evaluate_candidate_policy(repo, base_sha, head_sha, merge_sha, upstream_sha,
     except CiError:
         head_approved = False
         opus_state = "failure"
-    validate_tooling_approval(repo, base_sha, head_sha, head_approved)
+    validate_tooling_approval(repo, base_sha, head_sha, head_approved, upstream_sha)
     findings = _audit_ci_history(repo, base_sha, head_sha, upstream_sha, public_names)
     if findings:
         raise CiError(findings[0])
@@ -290,14 +290,45 @@ def fetch_pr_head(repo, number, expected_sha):
     return fetched
 
 
-def validate_task_history(repo, base_sha, head_sha):
-    require_history(repo, base_sha, head_sha)
+def _task_history_commits(repo, base_sha, head_sha, upstream_sha=None):
+    require_history(repo, base_sha, head_sha, *([upstream_sha] if upstream_sha else []))
     if _git(repo, "rev-parse", "--is-shallow-repository").strip() == b"true":
         raise CiError("E_HISTORY")
     try:
-        commits = _git(repo, "rev-list", "--reverse", head_sha, "^" + base_sha).decode().splitlines()
+        args = ["rev-list", "--reverse", "--topo-order", head_sha, "^" + base_sha]
+        if upstream_sha:
+            args.append("^" + upstream_sha)
+        commits = _git(repo, *args).decode().splitlines()
     except UnicodeError as exc:
         raise CiError("E_HISTORY") from exc
+    return commits
+
+
+def _task_commit_paths(repo, commit, upstream_sha=None):
+    parents = _git(repo, "rev-list", "--parents", "-n", "1", commit).decode().split()
+    if len(parents) == 3 and upstream_sha:
+        from sync import automatic_merge_tree, sync_resolution_paths, validate_sync_shape
+        try:
+            first, second = validate_sync_shape(repo, commit, upstream_sha)
+            automatic = automatic_merge_tree(repo, first, second)
+            recorded = _git(repo, "rev-parse", commit + "^{tree}").decode().strip()
+            return tuple(os.fsdecode(path) for path in sync_resolution_paths(repo, automatic, recorded))
+        except RuntimeError as exc:
+            raise CiError(str(exc) if str(exc).startswith(("P_", "E_")) else "P_MERGE") from exc
+    paths = _git(repo, "diff-tree", "--root", "--first-parent", "--no-commit-id",
+                 "--name-only", "--no-renames", "-r", "-z", commit).split(b"\0")
+    return tuple(os.fsdecode(path) for path in paths if path)
+
+
+def _task_changed_paths(repo, base_sha, head_sha, upstream_sha=None):
+    paths = set()
+    for commit in _task_history_commits(repo, base_sha, head_sha, upstream_sha):
+        paths.update(_task_commit_paths(repo, commit, upstream_sha))
+    return tuple(sorted(paths))
+
+
+def validate_task_history(repo, base_sha, head_sha, upstream_sha=None):
+    commits = _task_history_commits(repo, base_sha, head_sha, upstream_sha)
     if not commits:
         raise CiError("P_TASK")
     task_specs = {}
@@ -315,12 +346,8 @@ def validate_task_history(repo, base_sha, head_sha):
         if spec is None:
             spec = _approved_task_spec(repo, base_sha, task_id)
             task_specs[task_id] = spec
-        paths = _git(repo, "diff-tree", "--root", "--first-parent", "--no-commit-id",
-                      "--name-only", "--no-renames", "-r", "-z", commit).split(b"\0")
-        for raw_path in paths:
-            if not raw_path:
-                continue
-            path = os.fsdecode(raw_path)
+        paths = _task_commit_paths(repo, commit, upstream_sha)
+        for path in paths:
             if not any(fnmatch.fnmatchcase(path, pattern) for pattern in spec):
                 raise CiError("P_SCOPE")
             if (path == ".github/workflows/tvlink-guardrails.yml"
@@ -340,11 +367,12 @@ def _final_trailer_block(message):
     return lines[start:]
 
 
-def validate_tooling_approval(repo, base_sha, head_sha, head_approved):
-    paths = _changed_paths(repo, base_sha, head_sha)
+def validate_tooling_approval(repo, base_sha, head_sha, head_approved, upstream_sha=None):
+    paths = (_task_changed_paths(repo, base_sha, head_sha, upstream_sha)
+             if upstream_sha else _changed_paths(repo, base_sha, head_sha))
     if not paths:
         raise CiError("P_SCOPE")
-    validate_task_history(repo, base_sha, head_sha)
+    validate_task_history(repo, base_sha, head_sha, upstream_sha)
     protected = any(path == ".github/workflows/tvlink-guardrails.yml"
                     or path.startswith("tools/guardrails/") for path in paths)
     docs_enrollment = all(path.startswith(("design/lanlink/tasks/", "design/lanlink/reviews/"))
@@ -727,7 +755,7 @@ def run_protected_push(repo, event_path, client=None, upstream_sha=None,
     timeline = client.list_timeline(pull["number"])
     owner_login = owner_login if owner_login is not None else os.environ.get("TVLINK_OWNER_LOGIN", "")
     validate_opus_approval(second, owner_login, pull.get("labels", []), comments, timeline)
-    validate_task_history(repo, before, second)
+    validate_task_history(repo, before, second, upstream_sha)
     findings = _audit_ci_history(repo, before, second, upstream_sha, public_names)
     if findings:
         raise CiError(findings[0])
