@@ -352,7 +352,13 @@ def verify_merge_envelope(repo, merge_sha, base_sha, head_sha):
     from privacy import scan_text, validate_git_ident
     findings = list(scan_text("merge-message", fields[0]).findings)
     for name, email in ((fields[1], fields[2]), (fields[3], fields[4])):
-        findings.extend(validate_git_ident(os.fsdecode(name), os.fsdecode(email)))
+        decoded_name, decoded_email = os.fsdecode(name).strip(), os.fsdecode(email).strip()
+        github_service = decoded_name == "GitHub" and decoded_email.casefold() == "noreply@github.com"
+        service_marker = decoded_name == "GitHub" or decoded_email.casefold() == "noreply@github.com"
+        if service_marker and not github_service:
+            findings.append("P_IDENT")
+        elif not github_service:
+            findings.extend(validate_git_ident(decoded_name, decoded_email))
         findings.extend(scan_text("merge-ident", name + b" <" + email + b">").findings)
     if findings:
         raise CiError(sorted(findings)[0])
@@ -360,6 +366,8 @@ def verify_merge_envelope(repo, merge_sha, base_sha, head_sha):
 
 
 def validate_pr_text(title, body):
+    if body is None:
+        body = ""
     if not isinstance(title, str) or not isinstance(body, str):
         raise CiError("E_EVENT")
     from privacy import scan_text
