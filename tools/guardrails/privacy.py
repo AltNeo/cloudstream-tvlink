@@ -7,12 +7,12 @@ import re
 
 
 IPV4_CANDIDATE = re.compile(
-    r"(?<![0-9A-Za-z.])\d{1,3}(?:\s{0,3}\.\s{0,3}\d{1,3}){3}(?![0-9A-Za-z.])"
+    r"(?<![0-9A-Za-z.])\d{1,4}(?:\s{0,3}\.\s{0,3}\d{1,4}){3}(?![0-9A-Za-z])"
 )
 IPV6_CANDIDATE = re.compile(
-    r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}"
+    r"(?<![A-Za-z0-9_:])(?:[0-9A-Fa-f]{0,4}:){2,7}"
     r"(?:[0-9A-Fa-f]{0,4}|(?:\d{1,3}\.){3}\d{1,3})?"
-    r"(?:%[A-Za-z0-9_.-]+)?(?:/\d{1,3})?(?![0-9A-Fa-f:])"
+    r"(?:%[A-Za-z0-9_.-]+)?(?:/\d{1,3})?(?![A-Za-z0-9_])"
 )
 EMAIL_CANDIDATE = re.compile(
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@"
@@ -28,7 +28,7 @@ HOME_CANDIDATE = re.compile(
     re.IGNORECASE,
 )
 WINDOWS_HOME_CANDIDATE = re.compile(
-    r"(?<![A-Za-z0-9_.-])(?:file://)?/?[A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/][^\\/\s?#]+",
+    r"(?<![A-Za-z0-9_.-])(?:file://)?/?[A-Za-z]:[\\/]{1,2}(?:Users|Documents and Settings)[\\/]{1,2}[^\\/\s?#]+",
     re.IGNORECASE,
 )
 
@@ -53,7 +53,10 @@ class ScanResult:
 
 def _is_test_path(path):
     parts = PurePosixPath(path.replace("\\", "/")).parts
-    return len(parts) >= 2 and parts[0] == "src" and parts[1] in ("test", "jvmTest")
+    return any(
+        parts[index] == "src" and parts[index + 1] in ("test", "jvmTest")
+        for index in range(len(parts) - 1)
+    )
 
 
 def _is_private_fixture_address(address):
@@ -96,8 +99,13 @@ def _ipv4_address(raw):
         return None
 
 
+def _address_decoration(text, end):
+    match = re.match(r"[\t \r\n]{0,3}([:/])[\t \r\n]{0,3}\d+", text[end:])
+    return match.group(1) if match else ""
+
+
 def _address_is_decorated(text, end):
-    return bool(re.match(r"[\t \r\n]{0,3}(?:[:/][\t \r\n]{0,3}\d+)", text[end:]))
+    return bool(_address_decoration(text, end))
 
 
 def _scan_addresses(path, text):
@@ -111,7 +119,8 @@ def _scan_addresses(path, text):
         line_end = text.find("\n", match.end())
         if line_end < 0:
             line_end = len(text)
-        if _is_allowed_address(address) and not _address_is_decorated(text, match.end()):
+        decoration = _address_decoration(text, match.end())
+        if _is_allowed_address(address) and decoration != "/":
             continue
         if (
             test_path
@@ -133,8 +142,17 @@ def _scan_addresses(path, text):
             suffix = line[match.end():]
             before = line[:match.start()]
             bracket_port = before.endswith("[") and re.match(r"\]:\d+", suffix)
-            decorated = "%" in raw or "/" in raw or bool(bracket_port)
-            if not decorated and _is_allowed_address(address):
+            zone_or_cidr = "%" in raw or "/" in raw
+            if not zone_or_cidr and _is_allowed_address(address):
+                continue
+            if (
+                _is_test_path(path)
+                and address.is_link_local
+                and not zone_or_cidr
+                and not bracket_port
+                and _has_inline_pragma(line, match.end(), len(line))
+            ):
+                waivers += 1
                 continue
             findings.append("P_IP")
     return findings, waivers
@@ -149,7 +167,7 @@ def _email_is_allowed(match):
         return True
     if domain == "users.noreply.github.com":
         return True
-    return local.lower() == "noreply" and domain == "github.com"
+    return local.lower() == "noreply" and domain in {"github.com", "anthropic.com"}
 
 
 def scan_text(path, content):

@@ -4,11 +4,70 @@
 import argparse
 from collections import Counter
 import os
+import re
 import sys
 
 from index import IndexFormatError, UnmergedIndexError, read_index_entries, run_git
 
 MODES = ("staged",)
+ADJACENT_CONTEXT_LINES = 2
+HUNK_HEADER = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+def _head_paths(root):
+    head = run_git(root, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
+    if head.returncode == 1:
+        return set()
+    if head.returncode:
+        raise RuntimeError("cannot resolve HEAD")
+    raw = run_git(root, "ls-tree", "-r", "-z", "--full-tree", head.stdout.strip()).stdout
+    paths = set()
+    for record in raw.split(b"\0"):
+        if not record:
+            continue
+        try:
+            _, path = record.split(b"\t", 1)
+        except ValueError as exc:
+            raise RuntimeError("invalid tree entry") from exc
+        paths.add(path)
+    return paths
+
+
+def _added_ranges(patch, line_count):
+    ranges = []
+    for line in patch.splitlines():
+        match = HUNK_HEADER.match(line)
+        if not match:
+            continue
+        start = int(match.group(1))
+        count = int(match.group(2) or b"1")
+        if count == 0:
+            continue
+        first = max(0, start - 1 - ADJACENT_CONTEXT_LINES)
+        last = min(line_count, start - 1 + count + ADJACENT_CONTEXT_LINES)
+        if first < last:
+            ranges.append((first, last))
+    merged = []
+    for first, last in sorted(ranges):
+        if merged and first <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], last))
+        else:
+            merged.append((first, last))
+    return merged
+
+
+def _introduced_segments(root, path, blob, head_paths):
+    if path not in head_paths:
+        return (blob,)
+    text = blob.decode("utf-8", "replace")
+    lines = text.splitlines()
+    pathspec = ":(top,literal)" + os.fsdecode(path)
+    patch = run_git(
+        root, "diff", "--cached", "--no-renames", "--no-ext-diff",
+        "--no-textconv", "--unified=0", "--", pathspec,
+    ).stdout
+    ranges = _added_ranges(patch, len(lines))
+    return tuple("\n".join(lines[first:last]) for first, last in ranges)
 
 
 def selftest():
@@ -38,6 +97,7 @@ def main(argv=None):
             ).stdout
             changed_paths = {path for path in raw_paths.split(b"\0") if path}
             indexed = {path: oid for _, oid, _, path in read_index_entries(root)}
+            base_paths = _head_paths(root)
             findings = Counter()
             waivers = Counter()
             for path in sorted(changed_paths):
@@ -45,10 +105,12 @@ def main(argv=None):
                 if oid is None:
                     continue
                 blob = run_git(root, "cat-file", "blob", oid).stdout
-                result = scan_text(os.fsdecode(path), blob)
-                findings.update(result.findings)
-                if result.waiver_count:
-                    waivers["P_IP"] += result.waiver_count
+                segments = _introduced_segments(root, path, blob, base_paths)
+                for segment in segments:
+                    result = scan_text(os.fsdecode(path), segment)
+                    findings.update(result.findings)
+                    if result.waiver_count:
+                        waivers["P_IP"] += result.waiver_count
             for rule_id, count in sorted(findings.items()):
                 print(f"{rule_id} count={count}", file=sys.stderr)
             for rule_id, count in sorted(waivers.items()):
