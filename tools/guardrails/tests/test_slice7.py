@@ -133,8 +133,9 @@ class SliceSevenPrePushTests(unittest.TestCase):
         from tools.guardrails.prepush import RefUpdate, audit_push_updates
 
         private_ip = ".".join(("10", "101", "112", "123"))
-        old = self.commit_tree("tools/task-history.txt", f"endpoint {private_ip}\n".encode(), self.root_sha)
-        rebased = self.commit_tree("tools/task-history.txt", b"clean replacement\n", self.root_sha)
+        old = self.commit_tree("tools/task-history.txt", b"old clean branch\n", self.root_sha)
+        introduced = self.commit_tree("tools/task-history.txt", f"endpoint {private_ip}\n".encode(), self.root_sha)
+        rebased = self.commit_tree("tools/task-history.txt", b"clean replacement\n", introduced)
         update = RefUpdate("refs/heads/tvlink/task", rebased, "refs/heads/tvlink/task", old)
         self.assertIn("P_IP", audit_push_updates(self.root, (update,), self.enrollment(), self.root_sha))
 
