@@ -463,6 +463,21 @@ class SliceTwoPrivacyTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
                 self.assertEqual(self.scan(path, result.stdout).findings, ())
 
+    def test_privacy_legacy_history_replays_in_disposable_repo(self):
+        legacy = "cbc7145bc9c99f11353058670aa4f474961c5bde"
+        paths = (
+            "design/lanlink/reviews/t00-opus-r2.md",
+            "design/lanlink/reviews/t00-opus.md",
+            "design/lanlink/decisions/D001-budget-and-t00-split.md",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            _, _, git = self._new_fixture_repo(temporary)
+            git("fetch", "--quiet", str(ROOT), legacy)
+            for path in paths:
+                with self.subTest(path=path):
+                    historical = git("show", f"{legacy}:{path}").stdout
+                    self.assertEqual(self.scan(path, historical).findings, ())
+
     def test_privacy_actual_pairing_scheme_and_secret_shapes(self):
         token = "A9z_" * 7
         lower_hex = "a1b2c3d4" * 5
