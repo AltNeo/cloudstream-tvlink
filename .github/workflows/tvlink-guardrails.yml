@@ -4,6 +4,8 @@ on:
   pull_request_target:
     branches: [lan-mobile-control]
     types: [opened, reopened, synchronize, edited, labeled, unlabeled]
+  push:
+    branches: [lan-mobile-control]
 
 permissions:
   contents: read
@@ -12,30 +14,40 @@ permissions:
   actions: read
 
 concurrency:
-  group: tvlink-policy-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
-  cancel-in-progress: true
+  group: tvlink-policy-${{ github.event.pull_request.number || github.event.before || github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   policy:
     outputs:
-      policy_state: ${{ steps.policy.outputs.policy_state }}
-      opus_state: ${{ steps.policy.outputs.opus_state }}
-      head_sha: ${{ steps.policy.outputs.head_sha }}
+      policy_state: ${{ steps.pr-policy.outputs.policy_state || steps.push-policy.outputs.policy_state }}
+      opus_state: ${{ steps.pr-policy.outputs.opus_state || steps.push-policy.outputs.opus_state }}
+      head_sha: ${{ steps.pr-policy.outputs.head_sha || steps.push-policy.outputs.head_sha }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out protected base policy
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.base.sha || github.event.before }}
           fetch-depth: 0
-      - name: Run trusted policy
-        id: policy
+      - name: Run trusted pull request policy
+        id: pr-policy
+        if: github.event_name == 'pull_request_target'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_EVENT_PATH: ${{ github.event_path }}
           TVLINK_OWNER_LOGIN: ${{ vars.TVLINK_OWNER_LOGIN }}
         run: python3 tools/guardrails/ci.py policy --event "$GITHUB_EVENT_PATH" --output "$GITHUB_OUTPUT"
+      - name: Audit protected branch push with previous policy
+        id: push-policy
+        if: github.event_name == 'push'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+          TVLINK_OWNER_LOGIN: ${{ vars.TVLINK_OWNER_LOGIN }}
+        run: python3 tools/guardrails/ci.py push --event "$GITHUB_EVENT_PATH" --output "$GITHUB_OUTPUT"
 
   reporter:
     needs: policy

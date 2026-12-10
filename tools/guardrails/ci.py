@@ -218,6 +218,9 @@ class GitHubClient:
     def list_open_pulls(self, base_ref):
         return self._pages("/pulls?" + urlencode({"state": "open", "base": base_ref}))
 
+    def list_closed_pulls(self, base_ref):
+        return self._pages("/pulls?" + urlencode({"state": "closed", "base": base_ref}))
+
     def list_comments(self, number):
         return self._pages(f"/issues/{number}/comments")
 
@@ -479,7 +482,8 @@ def required_app_status_passes(statuses, tested_head, context, app_id):
     return False
 
 
-def selfscan_tool_history(repo, boundary, head, public_names=()):
+def selfscan_tool_history(repo, boundary, head, public_names=(), trusted_bot_names=("GitHub",),
+                          trusted_bot_emails=("noreply@github.com",)):
     require_history(repo, boundary, head)
     if _git(repo, "rev-parse", "--is-shallow-repository").strip() == b"true":
         raise CiError("E_HISTORY")
@@ -500,7 +504,10 @@ def selfscan_tool_history(repo, boundary, head, public_names=()):
         message, author_name, author_email, committer_name, committer_email = fields
         findings.update(scan_text("history-message", message).findings)
         for name, email in ((author_name, author_email), (committer_name, committer_email)):
-            findings.update(validate_git_ident(os.fsdecode(name), os.fsdecode(email), public_names))
+            bot_names = trusted_bot_names if public_names else ()
+            bot_emails = trusted_bot_emails if public_names else ()
+            findings.update(validate_git_ident(os.fsdecode(name), os.fsdecode(email), public_names,
+                                               bot_names, bot_emails))
             findings.update(scan_text("history-ident", name + b" <" + email + b">").findings)
         for record in _git(repo, "ls-tree", "-r", "-z", commit).split(b"\0"):
             if not record:
@@ -634,6 +641,76 @@ def run_policy(repo, event_path, client=None, upstream_sha=None, merge_sha=None,
         raise
 
 
+def run_protected_push(repo, event_path, client=None, upstream_sha=None,
+                       fetch_objects=True, selfscan_boundary=None, owner_login=None,
+                       public_names=()):
+    event = _event(event_path)
+    try:
+        before, after, ref = event["before"], event["after"], event["ref"]
+        repository = event["repository"]["full_name"]
+    except (KeyError, TypeError) as exc:
+        raise CiError("E_EVENT") from exc
+    if ref != "refs/heads/lan-mobile-control":
+        raise CiError("P_REF")
+    require_history(repo, before)
+    if _git(repo, "rev-parse", "HEAD").decode().strip() != before:
+        raise CiError("E_TRUSTED_BASE")
+    if client is None:
+        client = GitHubClient(repository, os.environ.get("GH_TOKEN"))
+    if not public_names:
+        variable = client.get_repository_variable("TVLINK_PUBLIC_IDENT_NAMES")
+        public_names = parse_public_ident_names(variable.get("value") if isinstance(variable, dict) else None)
+    if fetch_objects:
+        _git(repo, "fetch", "--no-tags", "origin", after)
+        fetched = _git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}").decode().strip()
+        if fetched != after:
+            raise CiError("E_HISTORY")
+        _git(repo, "fetch", "--no-tags", "https://github.com/recloudstream/cloudstream.git",
+             "refs/heads/master")
+        upstream_sha = _git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}").decode().strip()
+    if not upstream_sha:
+        raise CiError("E_BASE")
+    require_history(repo, after, upstream_sha)
+    parents = _git(repo, "rev-list", "--parents", "-n", "1", after).decode().split()
+    if len(parents) != 3 or parents[1] != before:
+        raise CiError("P_MERGE")
+    second = parents[2]
+    is_upstream = subprocess.run(
+        ["git", "-C", os.fspath(repo), "merge-base", "--is-ancestor", second, upstream_sha],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ).returncode == 0
+    boundary = selfscan_boundary or "cbc7145bc9c99f11353058670aa4f474961c5bde"
+    if is_upstream:
+        findings = _audit_ci_history(repo, before, after, upstream_sha, public_names)
+        if findings:
+            raise CiError(findings[0])
+        scanned = selfscan_tool_history(repo, boundary, after, public_names)
+        if scanned:
+            raise CiError(scanned[0])
+        return {"policy_state": "success", "head": after}
+    verify_merge_envelope(repo, after, before, second)
+    matches = [pull for pull in client.list_closed_pulls("lan-mobile-control")
+               if pull.get("state") == "closed" and pull.get("merged_at")
+               and pull.get("merge_commit_sha") == after
+               and pull.get("base", {}).get("ref") == "lan-mobile-control"
+               and pull.get("head", {}).get("sha") == second]
+    if len(matches) != 1:
+        raise CiError("P_MERGE")
+    pull = matches[0]
+    comments = client.list_comments(pull["number"])
+    timeline = client.list_timeline(pull["number"])
+    owner_login = owner_login if owner_login is not None else os.environ.get("TVLINK_OWNER_LOGIN", "")
+    validate_opus_approval(second, owner_login, pull.get("labels", []), comments, timeline)
+    validate_task_history(repo, before, second)
+    findings = _audit_ci_history(repo, before, second, upstream_sha, public_names)
+    if findings:
+        raise CiError(findings[0])
+    scanned = selfscan_tool_history(repo, boundary, after, public_names)
+    if scanned:
+        raise CiError(scanned[0])
+    return {"policy_state": "success", "head": after}
+
+
 def _event(event_path):
     try:
         with open(event_path, encoding="utf-8") as source:
@@ -678,7 +755,7 @@ def _write_outputs(path, values):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("policy", "report", "selfscan"))
+    parser.add_argument("mode", choices=("policy", "push", "report", "selfscan"))
     parser.add_argument("--event")
     parser.add_argument("--boundary")
     parser.add_argument("--head")
@@ -690,7 +767,8 @@ def main(argv=None):
         if args.mode == "selfscan":
             if not args.boundary:
                 raise CiError("E_USAGE")
-            head = args.head or _git(".", "rev-parse", "HEAD").decode().strip()
+            head_ref = args.head or "HEAD"
+            head = _git(".", "rev-parse", "--verify", head_ref + "^{commit}").decode().strip()
             findings = selfscan_tool_history(".", args.boundary, head)
             for finding, count in sorted(Counter(findings).items()):
                 print(f"{finding} count={count}", file=sys.stderr)
@@ -707,6 +785,15 @@ def main(argv=None):
                 code = result.get("error", "P_POLICY")
                 print(f"{code} count=1", file=sys.stderr)
                 return 1 if code.startswith("P_") else 2
+        elif args.mode == "push":
+            result = run_protected_push(".", args.event)
+            _write_outputs(args.output, {"head_sha": result["head"],
+                                         "policy_state": result["policy_state"],
+                                         "opus_state": "failure"})
+            if result["policy_state"] != "success":
+                code = result.get("error", "P_POLICY")
+                print(f"{code} count=1", file=sys.stderr)
+                return 1 if code.startswith("P_") else 2
         elif args.mode == "report":
             head = run_report(args.event, args.policy, args.opus,
                               os.environ.get("TVLINK_OWNER_LOGIN", ""))
@@ -716,15 +803,20 @@ def main(argv=None):
         code = str(exc)
         if not re.fullmatch(r"E_[A-Z_]+", code):
             code = "E_GIT"
-        if args.mode == "policy" and args.event:
+        if args.mode in ("policy", "push") and args.event:
             try:
                 event = _event(args.event)
-                head = event.get("pull_request", {}).get("head", {}).get("sha", "")
-                _write_outputs(args.output, {"head_sha": head, "policy_state": "failure", "opus_state": "failure"})
+                head = (event.get("pull_request", {}).get("head", {}).get("sha", "")
+                        or event.get("after", ""))
+                opus_state = "failure"
+                if args.mode == "policy":
+                    _write_outputs(args.output, {"head_sha": head, "policy_state": "failure", "opus_state": opus_state})
+                else:
+                    _write_outputs(args.output, {"head_sha": head, "policy_state": "failure", "opus_state": opus_state})
             except CiError:
                 pass
         print(f"{code} count=1", file=sys.stderr)
-        return 2
+        return 1 if code.startswith("P_") else 2
     print(f"policy inputs available for {result['head']}")
     return 0
 
