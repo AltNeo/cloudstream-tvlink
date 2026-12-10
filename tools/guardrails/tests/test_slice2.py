@@ -301,6 +301,33 @@ class SliceTwoPrivacyTests(unittest.TestCase):
             self.assertEqual(result.stderr.strip(), "P_IP count=1\nP_PATH count=1")
             self.assertNotIn(private_ip, result.stderr)
 
+    def test_privacy_rejects_symlinks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = self._new_fixture_repo(temporary)
+            (root / "alias.txt").symlink_to("tracked.txt")
+            git("add", "alias.txt")
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/guardrails/check.py"), "staged"],
+                cwd=root, env=env, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr.strip(), "P_PATH count=1")
+
+    def test_privacy_rejects_gitlinks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = self._new_fixture_repo(temporary)
+            git("commit", "--allow-empty", "-qm", "chore: fixture baseline")
+            head = git("rev-parse", "HEAD").stdout.strip()
+            git("update-index", "--add", "--cacheinfo", f"160000,{head},submodule")
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/guardrails/check.py"), "staged"],
+                cwd=root, env=env, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr.strip(), "P_PATH count=1")
+
     def test_privacy_home_path_anchored(self):
         home_path = "/" + "home" + "/fixture/.config/settings"
         absolute = self.scan("src/main/Example.kt", f"config={home_path}")
