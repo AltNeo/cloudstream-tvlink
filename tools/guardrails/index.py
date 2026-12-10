@@ -67,12 +67,15 @@ def read_index_entries(repo):
 def read_index_file(repo, path):
     """Read one stage-0 index blob, independent of worktree modifications."""
     root = _top_level(repo)
-    base = Path(repo).resolve()
+    prefix = os.fsdecode(run_git(repo, "rev-parse", "--show-prefix").stdout).strip()
+    base = root / prefix
     candidate = Path(path)
     if not candidate.is_absolute():
         candidate = base / candidate
     try:
-        path_bytes = os.fsencode(candidate.resolve().relative_to(root.resolve()))
+        root_path = Path(os.path.abspath(root))
+        lexical_path = Path(os.path.abspath(candidate))
+        path_bytes = os.fsencode(lexical_path.relative_to(root_path))
     except ValueError as exc:
         raise FileNotFoundError(os.fspath(path)) from exc
     matches = [entry for entry in read_index_entries(root) if entry[3] == path_bytes]
