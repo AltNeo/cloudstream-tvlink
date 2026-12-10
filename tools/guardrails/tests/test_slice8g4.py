@@ -135,7 +135,7 @@ class SliceEightG4Tests(unittest.TestCase):
             with self.assertRaises(CiError):
                 run_policy(harness.repo, str(event), client=client, upstream_sha=upstream,
                            merge_sha=merge, fetch_objects=False, owner_login=owner)
-        with mock.patch.dict(os.environ, {"TVLINK_PUBLIC_IDENT_NAMES": "not-json-or-name"}):
+        with mock.patch.dict(os.environ, {"TVLINK_PUBLIC_IDENT_NAMES": "[]"}):
             with self.assertRaisesRegex(CiError, "E_IDENT"):
                 run_policy(harness.repo, str(event), client=client, upstream_sha=upstream,
                            merge_sha=merge, fetch_objects=False, owner_login=owner)
