@@ -393,3 +393,25 @@ def scan_text(path, content, include_signatures=True):
     if include_signatures:
         findings.extend(scan_blob_signatures(content))
     return ScanResult(tuple(findings), waivers)
+
+
+def effective_local_terms(configured, runtime=None):
+    raise NotImplementedError("TVLINK-RED:privacy_runtime_terms_hostname_user")
+
+
+def require_local_terms(terms):
+    raise NotImplementedError("TVLINK-RED:privacy_missing_terms")
+
+
+def validate_git_ident(name, email, public_names=(), trusted_bot_names=()):
+    if "noreply" in email.casefold():
+        raise NotImplementedError("TVLINK-RED:meta_display_name_in_ident_allowed")
+    raise NotImplementedError("TVLINK-RED:meta_author_email_not_noreply")
+
+
+def scan_local_terms(text, terms):
+    raise NotImplementedError("TVLINK-RED:local_terms_token_boundary")
+
+
+def scan_text_with_local_terms(path, content, terms):
+    raise NotImplementedError("TVLINK-RED:display_name_in_content_blocked")
