@@ -218,6 +218,53 @@ class SliceTwoPrivacyTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_privacy_staged_scans_hunks_for_binary_marked_tracked_files(self):
+        private_ip = ".".join(("10", "9", "8", "7"))
+        scenarios = (
+            ("nul", b"prefix\x00\nsafe line\n", None),
+            ("attribute", b"prefix\nsafe line\n", b"*.txt binary\n"),
+        )
+        for name, baseline, attributes in scenarios:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temporary:
+                root, env, git = self._new_fixture_repo(temporary)
+                path = root / "tracked.txt"
+                path.write_bytes(baseline)
+                if attributes is not None:
+                    (root / ".gitattributes").write_bytes(attributes)
+                    git("add", ".gitattributes")
+                git("add", "tracked.txt")
+                git("commit", "-qm", "chore: fixture baseline")
+                path.write_bytes(baseline + f"new endpoint: {private_ip}.\n".encode())
+                git("add", "tracked.txt")
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / "tools/guardrails/check.py"), "staged"],
+                    cwd=root, env=env, text=True, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stderr.strip(), "P_IP count=1")
+                self.assertNotIn(private_ip, result.stderr)
+
+    def test_privacy_staged_hunk_offsets_count_lf_only(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = self._new_fixture_repo(temporary)
+            private_ip = ".".join(("10", "9", "8", "6"))
+            path = root / "tracked.txt"
+            path.write_bytes(b"one\ftwo\fthree\ffour\nline two\nline three\n")
+            git("add", "tracked.txt")
+            git("commit", "-qm", "chore: fixture baseline")
+            with path.open("ab") as staged:
+                staged.write(f"new endpoint: {private_ip}.\n".encode())
+            git("add", "tracked.txt")
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/guardrails/check.py"), "staged"],
+                cwd=root, env=env, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(result.stderr.strip(), "P_IP count=1")
+            self.assertNotIn(private_ip, result.stderr)
+
     def test_privacy_home_path_anchored(self):
         home_path = "/" + "home" + "/fixture/.config/settings"
         absolute = self.scan("src/main/Example.kt", f"config={home_path}")
