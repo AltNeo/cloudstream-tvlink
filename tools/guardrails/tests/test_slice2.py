@@ -265,6 +265,42 @@ class SliceTwoPrivacyTests(unittest.TestCase):
             self.assertEqual(result.stderr.strip(), "P_IP count=1")
             self.assertNotIn(private_ip, result.stderr)
 
+    def test_privacy_forbidden_paths(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = self._new_fixture_repo(temporary)
+            path = root / ".env.local"
+            path.write_text("fixture config\n")
+            git("add", ".env.local")
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/guardrails/check.py"), "staged"],
+                cwd=root, env=env, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr.strip(), "P_PATH count=1")
+            self.assertNotIn(".env.local", result.stderr)
+
+    def test_gitattributes_cannot_hide_content(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = self._new_fixture_repo(temporary)
+            path = root / "tracked.txt"
+            path.write_text("safe baseline\n")
+            git("add", "tracked.txt")
+            git("commit", "-qm", "chore: fixture baseline")
+            private_ip = ".".join(("10", "9", "8", "5"))
+            path.write_text(f"safe baseline\nnew endpoint: {private_ip}.\n")
+            attributes = root / ".gitattributes"
+            attributes.write_text("tracked.txt -diff\n")
+            git("add", "tracked.txt", ".gitattributes")
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/guardrails/check.py"), "staged"],
+                cwd=root, env=env, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr.strip(), "P_IP count=1\nP_PATH count=1")
+            self.assertNotIn(private_ip, result.stderr)
+
     def test_privacy_home_path_anchored(self):
         home_path = "/" + "home" + "/fixture/.config/settings"
         absolute = self.scan("src/main/Example.kt", f"config={home_path}")
