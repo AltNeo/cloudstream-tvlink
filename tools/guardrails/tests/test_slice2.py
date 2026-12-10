@@ -527,6 +527,33 @@ class SliceTwoPrivacyTests(unittest.TestCase):
         )
         self.assertEqual(self.scan("notes.txt", log_lines).findings, ("P_DEVICE_LOG",))
 
+    def test_privacy_rename_and_copy_scan_both_endpoints(self):
+        private_ip = ".".join(("10", "21", "22", "23"))
+        content = "\n".join((f"endpoint: {private_ip}", *(f"stable line {n}" for n in range(12)))) + "\n"
+        for operation in ("rename", "copy"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as temporary:
+                root, env, git = self._new_fixture_repo(temporary)
+                source = root / "source.txt"
+                source.write_text(content)
+                git("add", "source.txt")
+                git("commit", "-qm", "chore: fixture baseline")
+                destination = root / f"{operation}.txt"
+                if operation == "rename":
+                    git("mv", "source.txt", destination.name)
+                else:
+                    destination.write_text(source.read_text())
+                    git("add", destination.name)
+                destination.write_text(destination.read_text().replace(private_ip, "removed"))
+                git("add", destination.name)
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / "tools/guardrails/check.py"), "staged"],
+                    cwd=root, env=env, text=True, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stderr.strip(), "P_IP count=1")
+                self.assertNotIn(private_ip, result.stderr)
+
     def test_privacy_home_path_anchored(self):
         home_path = "/" + "home" + "/fixture/.config/settings"
         absolute = self.scan("src/main/Example.kt", f"config={home_path}")
