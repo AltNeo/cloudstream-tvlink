@@ -190,12 +190,25 @@ def audit_push_updates(repo, updates, enrollment, upstream_sha, rescan_all=False
             if commit in seen_commits:
                 continue
             seen_commits.add(commit)
-            findings.update(check_commit_policy(
-                repo, commit, upstream_sha, enrollment["private_terms"],
-                enrollment["public_ident_names"], enrollment.get("trusted_bot_names", ()),
-                enrollment.get("trusted_bot_emails", ()),
-            ))
-        findings.update(_check_budget_ledgers(repo, update.local_sha, upstream_sha))
+            try:
+                findings.update(check_commit_policy(
+                    repo, commit, upstream_sha, enrollment["private_terms"],
+                    enrollment["public_ident_names"], enrollment.get("trusted_bot_names", ()),
+                    enrollment.get("trusted_bot_emails", ()),
+                ))
+            except RuntimeError as exc:
+                code = str(exc)
+                if re.fullmatch(r"P_[A-Z_]+", code):
+                    findings[code] += 1
+                elif re.fullmatch(r"E_[A-Z_]+", code):
+                    raise PushPolicyError(code) from exc
+                else:
+                    raise PushPolicyError("E_GIT") from exc
+        try:
+            findings.update(_check_budget_ledgers(repo, update.local_sha, upstream_sha))
+        except RuntimeError as exc:
+            code = str(exc)
+            raise PushPolicyError(code if re.fullmatch(r"E_[A-Z_]+", code) else "E_GIT") from exc
     return tuple(sorted(findings.elements()))
 
 
