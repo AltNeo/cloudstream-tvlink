@@ -10,9 +10,10 @@ This fork is published on a **public** branch. Rules for any agent (or human) wo
 - Before every commit: `git diff --cached` and grep for private IPs/hostnames/paths. If unsure, leave it out and ask.
 
 ## 2. Minimal upstream surgery
-- Upstream: `recloudstream/cloudstream` (`master`). We rebase/merge it regularly, so conflicts must stay tiny.
+- Upstream: `recloudstream/cloudstream` (`master`). Prefer history-preserving merges for upstream syncs.
 - New code lives in the `:lanlink` module and `app/src/main/java/com/lagradost/cloudstream3/tvlink/`. Design docs live in `design/`.
-- Edits to upstream files are limited to the hook list in `design/lanlink/ARCHITECTURE.md` §2: one-line calls or a single fenced `// region TvLink` block per file. Budget: ≤ 6 upstream files / ≤ 40 lines.
+- Only the exact H1–H6 paths and edits in `design/lanlink/ARCHITECTURE.md` §2 are allowed. The hook budget is ≤ 6 existing-upstream files and ≤ 40 additions plus deletions against the unique merge base with trusted canonical upstream `master`.
+- New fork-only paths must match the §2 allowlist. Privacy, per-commit limits and review still apply. Upstream collisions fail. Changes to the hooks, allowlist, canonical upstream or budget require committee approval.
 - Prefer zero-touch integration (runtime registration, listeners, lifecycle callbacks) over edits. Never reformat, reorder imports or refactor upstream code.
 
 ## 3. Follow upstream conventions
@@ -20,23 +21,24 @@ This fork is published on a **public** branch. Rules for any agent (or human) wo
 - `AI-POLICY.md`: disclose AI usage in PRs, test before PRs, be able to explain every change.
 - minSdk 23 / targetSdk 36: no APIs or deps that break old Android TV boxes.
 
-## 4. Roles & pipeline (enforced by tooling, not by prompts)
+## 4. Roles & pipeline
 | Role | Model | Does | Never does |
 |---|---|---|---|
-| Orchestrator | Claude (Sonnet) | Plans, writes task specs in `design/`, dispatches, runs read-only verification, merges docs | Writes or edits code/tests/build files. Local hooks make this impossible |
+| Orchestrator | Claude (Sonnet) | Plans, writes task specs in `design/`, dispatches, runs read-only verification, merges docs | Writes or edits code/tests/build files. |
 | Decider / spec author | GPT-6.2-Sol | Task specs, test plans, decisions | Ships its own decisions unreviewed |
 | Adversarial reviewer | Claude Opus | Attacks every Sol decision and every diff before merge | Implements |
 | Architecture committee | Gemini Hydrogen + GPT-6.2-Sol + Claude Opus | Any change to `ARCHITECTURE.md` decisions | |
 | Implementer | GPT-6-Luna | TDD implementation of an approved task spec | Changes the spec, skips tests |
 
-Per-task pipeline: **Sol spec + test plan → Opus attack → fixes → Luna red commit (failing tests) → Luna green commit → Opus diff review → user-flow verification on device → merge.**
+The owner configures agent write scopes locally in untracked permissions. CI validates repository policy. Opus reviews the final diff, and the owner records exact-head approval as specified in T00a. Local role checks are advisory. Only the owner holds push credentials.
+
+Per-task pipeline: **Sol spec + test plan → Opus attack → fixes → Luna red commit (failing tests) → Luna green commit → Opus diff review → user-flow verification on device where applicable → merge.**
 
 ## 5. Engineering rules
-- **TDD:** a failing test is committed before the code that fixes it. Production code with no accompanying test change is rejected.
-- **Regression:** every bug or failed check gets a code-backed test (unit, JVM property test, or scripted user-flow) in the same or an earlier commit. No "fixed it manually".
-- **Atomic commits:** one logical change per commit, builds and tests pass at every commit, conventional prefix (`feat:`, `fix:`, `test:`, `refactor:`, `docs:`, `chore:`).
-- **User flows, not just features:** each feature ships with a scripted end-to-end flow (pair → send → control → resume → sync …) run against an Android emulator (phone) and a real TV box. Device addresses and serials come from untracked local config / environment, never from the repo.
-- **Upstream budget:** CI/tooling fails if changes outside `:lanlink`, the `tvlink` package and `design/` exceed the hook budget (§2 of the architecture doc).
+- **TDD:** `feat:` and `fix:` require a committed behavioral red test before the green fix or implementation. Behavior-changing tooling follows the same rule. Other prefixes follow the T00b path and evidence rules. Every product regression gets an executable test.
+- **Atomic commits:** one logical change, ≤ 12 paths and ≤ 350 additions plus deletions, conventional prefix. Run the affected suites and dependents per commit, with only registered red assertions skipped in the normal red suite. Replay those assertions on red and green. Run `./gradlew assemblePrereleaseDebug lint check` on the final head. During T00a and replay bootstrap, red commits may fail the named tests in the affected suites. Record those failures and the green results as manual PR evidence, or in the exact-SHA audit for the first publication.
+- **User flows:** product features ship with scripted end-to-end verification on a phone emulator and a real TV. Device selectors come from local config or the environment. T00 ships host-tested tooling. Phase 0 product flows and the separate API 23 check belong to the Phase 0 feature task.
+- **Publication:** run pre-push checks on every outgoing ref and newly published fork commit before the owner pushes. CI checks the same portable policy after publication. Apply the two ledgers in Architecture §2. Syncs classify each commit by its own upstream ancestry and skip only commits reachable from the trusted upstream snapshot. Follow T00a for first publication, task-branch rebases and exact-lease remediation.
 
 ## 6. Workflow
 - Design first: `design/lanlink/ARCHITECTURE.md` is the source of truth. Change the doc before changing behaviour.

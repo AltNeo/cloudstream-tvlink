@@ -3,7 +3,7 @@
 Phone does the heavy lifting (providers, captchas, logins, extractors); TV only plays.
 Paired over LAN · phone is a remote with a media bar · two-way history/bookmark sync · extension sync.
 
-Branch `lan-mobile-control` · upstream base `4e4ab084` · reviews: `reviews/sol.md` (GPT-6.2-Sol), `reviews/hydrogen.md` (Gemini 4 Hydrogen). §15 maps every finding to its resolution.
+Branch `lan-mobile-control` · original design baseline `4e4ab084` · reviews: `reviews/sol.md` (GPT-6.2-Sol), `reviews/hydrogen.md` (Gemini 4 Hydrogen). §15 maps every finding to its resolution.
 
 ---
 
@@ -11,7 +11,7 @@ Branch `lan-mobile-control` · upstream base `4e4ab084` · reviews: `reviews/sol
 
 | # | Constraint | Consequence |
 |---|---|---|
-| C1 | Minimal upstream surgery | 6 upstream files touched, ~30 lines, budget enforced by CI against the pinned base (§2) |
+| C1 | Minimal upstream surgery | ≤ 6 upstream hook files and ≤ 40 additions plus deletions against the derived upstream base, plus a fixed fork-only inventory (§2) |
 | C2 | Zero-touch first | Runtime action registration, fragment-lifecycle callbacks, prefs listener, existing view holders |
 | C3 | Upstream direction (COMPOSE.md) | Pure-Kotlin protocol/merge core, Compose UI, MVI state |
 | C4 | minSdk 23 / targetSdk 36 | No Keystore ECDH (API 31+); no FGS start from background; reviewed pure-Java crypto |
@@ -51,11 +51,11 @@ app/src/main/java/com/lagradost/cloudstream3/tvlink/   (NEW package, Android glu
 | # | File | Change | ~Lines |
 |---|---|---|---|
 | H1 | `settings.gradle.kts` | `include(":lanlink")` | 1 |
-| H2 | `app/build.gradle.kts` | `implementation(project(":lanlink"))` + noise-java | 2 |
-| H3 | `MainActivity.kt` `onCreate` | `TvLink.attach(this)` — registers action, lifecycle callbacks, injects media bar into existing `cast_mini_controller_holder`, starts FGS when foreground | 1 |
-| H4 | `GeneratorPlayer.kt` | one `internal val remotePort: PlayerRemotePort` object (fenced `// region TvLink`), delegating to existing private `loadLink`, `setSubtitles`, `sortLinks`, `shownTimestamp`, current selections | ~12 |
-| H5 | `SettingsFragmentScreen.kt` | one category row launching `TvLinkSettingsActivity` (no nav-graph / `updateNavBar` change) | ~8 |
-| H6 | `AndroidManifest.xml` | service (`foregroundServiceType="connectedDevice"`), activity, `FOREGROUND_SERVICE_CONNECTED_DEVICE`, `CHANGE_NETWORK_STATE`, `CHANGE_WIFI_MULTICAST_STATE` | ~8 |
+| H2 | `app/build.gradle.kts` | `implementation(project(":lanlink"))`. One `androidTestImplementation` line allowed if needed for the driver | 1–2 |
+| H3 | `app/src/main/java/com/lagradost/cloudstream3/MainActivity.kt` `onCreate` | `TvLink.attach(this)` — registers action, lifecycle callbacks, injects media bar into existing `cast_mini_controller_holder`, starts FGS when foreground | 2 incl. import |
+| H4 | `app/src/main/java/com/lagradost/cloudstream3/ui/player/GeneratorPlayer.kt` | one `internal val remotePort: PlayerRemotePort` object (fenced `// region TvLink`), delegating to existing private `loadLink`, `setSubtitles`, `sortLinks`, `shownTimestamp`, current selections | ~13 incl. import |
+| H5 | `app/src/main/java/com/lagradost/cloudstream3/ui/settings/SettingsFragmentScreen.kt` | one category row launching `TvLinkSettingsActivity` (no nav-graph / `updateNavBar` change) | ~9 incl. import |
+| H6 | `app/src/main/AndroidManifest.xml` | service (`foregroundServiceType="connectedDevice"`), activity, `FOREGROUND_SERVICE_CONNECTED_DEVICE`, `CHANGE_NETWORK_STATE`, `CHANGE_WIFI_MULTICAST_STATE` | ~8 |
 
 Dropped vs v0.1: Application-level init, nav-graph destination, overlay ComposeView, wrappers in `onViewCreated` (doesn't exist in GeneratorPlayer).
 
@@ -66,7 +66,13 @@ Dropped vs v0.1: Application-level init, nav-graph destination, overlay ComposeV
 - Prefs listener on `rebuild_preference` (strong reference held).
 - `GeneratorPlayer.newInstance(gen, 0, syncData)` + our own `NavOptions`.
 
-**Budget gate (CI):** `git diff <pinned-upstream>...HEAD --numstat -- ':!lanlink' ':!app/src/main/java/**/tvlink/**' ':!design'` must stay ≤ 6 files / ≤ 40 lines; job fails otherwise. H4 is the only hot spot (GeneratorPlayer had +189 lines in the last upstream commit) — the port is a self-contained block at file end so conflicts are re-applied mechanically.
+**Budget gate (hooks and CI, [D001](decisions/D001-budget-and-t00-split.md)).** Resolve canonical `https://github.com/recloudstream/cloudstream.git` branch `master` from trusted configuration to one immutable tip per run. Derive the unique `git merge-base --all` for each checked commit. For staged checks use HEAD for ancestry and the index tree for content. Fail closed on incomplete history, unverifiable upstream or missing/ambiguous bases.
+
+- **Upstream hooks.** Diff the base and candidate trees directly with renames disabled. Count every changed base path, including deletions and mode changes. Only the exact H1–H6 paths qualify, with ≤ 6 files and ≤ 40 additions plus deletions. Mode-only changes count as one file and zero lines. Reject uncountable hook deltas, symlinks and gitlinks. Review hook contents against the table.
+- **Fork-only inventory.** New regular files may occur only at root `CLAUDE.md`, root `AGENTS.md`, `.github/workflows/tvlink-guardrails.yml`, `tools/**`, `design/**`, `lanlink/**` and `app/src/{main,test,androidTest}/java/com/lagradost/cloudstream3/tvlink/**` (three source sets). This inventory has no aggregate line cap. Privacy, review and per-commit caps apply. Keep `CLAUDE.md` a one-line `@AGENTS.md` pointer. Fail on collisions with the fetched upstream tip. On sync also compare the first parent's fork-only inventory against the incoming tip before reclassification.
+- **Sync.** Use the protected fork boundary to select replay candidates. Skip only commits reachable from the trusted upstream tip. Check each remaining commit, including sync merge messages and merge-introduced content, against its own upstream ancestry. The per-commit cap measures resolution changes against the automatic merge tree, as specified in [T00a](tasks/T00a-hooks-privacy-budget.md). The final tree still passes both ledgers. Hook, allowlist, canonical upstream and budget changes require committee approval.
+
+Declare noise-java as an internal dependency of `:lanlink`. Keep v1 UI strings in the allowlisted TV Link code. Drive device UI via existing instrumentation or framework UiAutomation in the allowlisted Android test package.
 
 ---
 
@@ -97,7 +103,7 @@ Dropped vs v0.1: Application-level init, nav-graph destination, overlay ComposeV
 
 ### 4.2 Identity & storage
 - Static X25519 keypair via noise-java (software). Stored in `noBackupFilesDir/tvlink/identity`. On API 23+ it's wrapped with a Keystore AES-GCM key (AES is supported on 23) and falls back to `MODE_PRIVATE` if Keystore is flaky.
-- Trust store, sync epochs and settings live in `noBackupFilesDir` / their own prefs file excluded via `backup_descriptor`/`data_extraction_rules`, so they're not in BackupUtils (it only reads the two upstream prefs files) and not in Android Auto Backup.
+- Store trust, sync epochs and settings in app-private files under `noBackupFilesDir/tvlink/`. Keep them out of upstream BackupUtils export, Android Auto Backup and product sync. Test export exclusion and restore behavior.
 - On restore/identity mismatch, fail closed: peers are forgotten and must re-pair.
 
 ### 4.3 Pairing — QR (v1, primary)
@@ -328,7 +334,7 @@ How they're executed:
 
 ---
 
-## 10. Settings (TvLinkSettingsActivity, own prefs `tvlink_prefs`, no-backup)
+## 10. Settings (TvLinkSettingsActivity, file-backed settings under `noBackupFilesDir/tvlink/`)
 
 | Section | Setting | Phone | TV | Default |
 |---|---|---|---|---|
@@ -376,7 +382,7 @@ How they're executed:
 
 | Phase | Scope | Exit criteria (a real Android TV box + phone/TV emulators incl. API 23) |
 |---|---|---|
-| P0 | `:lanlink` wire/noise/transport, QR pairing, discovery, settings activity | pair, reconnect after TV reboot and IP change; API 23 emulator footprint measured |
+| P0 | `:lanlink` wire/noise/transport, QR pairing, discovery, settings activity | QR pairing persists after relaunch, reconnect to the same peer after a real TV reboot and LAN address change, and report receiver unavailable in the background and ready in the foreground. Measure API 23 emulator footprint separately. |
 | P1 | Handoff (Direct links), TvLauncher, header-cache write, profile gate | movie + episode play on TV; appear in TV Continue Watching on a **clean** TV |
 | P2 | PlayerBridge + remote port + media bar + notification | all §7 commands; lease takeover; stale-cmd drop |
 | P3 | ResolveRequest, siblings rebuild, next/prev | auto-next resolved by phone; timeout/error paths |
@@ -384,6 +390,8 @@ How they're executed:
 | P5 | Extension suggestions | TV installs approved plugin from its own repo copy; no downgrade |
 | P6 | Progressive handoff, PIN pairing, DRM/playlist/torrent caps, background receive | each behind caps + receiver tests |
 | P7 | Relay | SSRF/redirect suite green |
+
+The Phase 0 feature task owns its scripted cases and fixtures. Run them on a phone emulator and a real TV. Decode the TV QR in memory and inject the payload through existing instrumentation for the emulator flow. Verify the physical camera route separately.
 
 `:lanlink` JVM unit tests: Noise vectors, frame limits, sync merge (randomised interleavings), mapper round-trips.
 
@@ -426,7 +434,7 @@ How they're executed:
 | DRM/torrent/playlist exit criteria | Sol M, Hyd L1 | Caps + receiver tests, P6 (§6.1) |
 | Raw keys carry behaviour; subscriptions | Sol M | Allowlist + schema tag; subscriptions out of v1 (§8.1) |
 | PluginData has no repoUrl; downloadPlugin needs Activity; downgrade | Sol M, Hyd H3 | (repoUrl, internalName), Context path, upgrade-only (§9) |
-| Backup leakage of tvlink state | Sol M, Hyd H6 | Own prefs + noBackup + backup rules (§4.2, §10) |
+| Backup leakage of tvlink state | Sol M, Hyd H6 | App-private no-backup files plus export and restore tests (§4.2, §10) |
 | Hook count undercounted; nav/updateNavBar | Sol M, Hyd H6 | Settings as Activity, bar in cast holder, CI budget (§2) |
 | Overlay ComposeView clash | Hyd M1 | `cast_mini_controller_holder` (§7.2) |
 | QR deps (zxing redundant, GMS scanner) | Hyd M2 | qrcode-kotlin; GMS scanner optional (§1) |
