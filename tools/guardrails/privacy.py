@@ -525,4 +525,10 @@ def scan_text_with_local_terms(path, content, terms):
 
 
 def format_local_explanations(findings, tty=False):
-    raise NotImplementedError("TVLINK-RED:privacy_explain_local_only")
+    if not tty:
+        return ""
+    lines = []
+    for rule, path, line, _value in findings:
+        if re.fullmatch(r"[PE]_[A-Z_]+", str(rule)) and isinstance(path, str) and isinstance(line, int) and line > 0:
+            lines.append(f"{rule} {path}:{line} [value masked]")
+    return "\n".join(lines)

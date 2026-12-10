@@ -121,12 +121,15 @@ def _introduced_segments(root, path, blob, head_entries):
     previous = head_entries.get(path)
     if previous is None or previous[0] not in ("100644", "100755"):
         added, _, _ = raw_line_changes(b"", blob)
-        return (blob,), added, 0
+        lines = _raw_lf_lines(blob)
+        return (blob,), added, 0, ((0, len(lines)),)
     _, object_type, old_oid = previous
     if object_type != "blob":
-        return (), 0, 0
+        return (), 0, 0, ()
     old_blob = run_git(root, "cat-file", "blob", old_oid).stdout
     added, deleted, ranges = raw_line_changes(old_blob, blob)
+    if not added:
+        return (), 0, deleted, ()
     lines = _raw_lf_lines(blob)
     expanded = []
     for first, last in ranges:
@@ -136,7 +139,8 @@ def _introduced_segments(root, path, blob, head_entries):
             expanded[-1] = (expanded[-1][0], max(expanded[-1][1], last))
         else:
             expanded.append((first, last))
-    return tuple(b"\n".join(lines[first:last]) for first, last in expanded), added, deleted
+    locations = tuple(expanded)
+    return tuple(b"\n".join(lines[first:last]) for first, last in locations), added, deleted, locations
 
 
 def selftest():
@@ -150,6 +154,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=("selftest", "staged", "modes", "message", "legacy", "commit", "range", "pre-push"))
     parser.add_argument("operands", nargs="*")
+    parser.add_argument("--explain", action="store_true")
+    parser.add_argument("--remediate", action="store_true")
     args = parser.parse_args(argv)
     if args.mode == "modes":
         print("\n".join(MODES))
@@ -257,11 +263,8 @@ def main(argv=None):
         elif args.mode == "pre-push":
             from prepush import (
                 PushPolicyError, audit_push_updates, fetch_upstream_snapshot,
-                parse_ref_records, validate_enrollment, validate_push_destination,
+                parse_ref_records, remediate_push, validate_enrollment, validate_push_destination,
             )
-            if len(args.operands) != 2:
-                print("E_USAGE count=1", file=sys.stderr)
-                return 2
             root = os.fsdecode(run_git(".", "rev-parse", "--show-toplevel").stdout).strip()
             enrollment = _read_enrollment(root)
             if enrollment is None:
@@ -269,10 +272,53 @@ def main(argv=None):
                 return 2
             try:
                 enrollment = validate_enrollment(root, enrollment)
+                if args.remediate:
+                    if len(args.operands) != 4:
+                        print("E_USAGE count=1", file=sys.stderr)
+                        return 2
+                    destination, ref, expected_old, replacement = args.operands
+                    try:
+                        tty = open("/dev/tty", "r+", encoding="utf-8")
+                    except OSError:
+                        print("E_TTY count=1", file=sys.stderr)
+                        return 2
+                    with tty:
+                        from prepush import remediation_confirmation
+                        confirmation = remediation_confirmation(destination, ref, expected_old, replacement)
+                        tty.write(f"Type exactly: {confirmation}\n")
+                        tty.flush()
+                        typed = tty.readline().rstrip("\r\n")
+                    upstream_sha = fetch_upstream_snapshot(root)
+                    remediate_push(
+                        root, destination, ref, expected_old, replacement, typed, enrollment, upstream_sha,
+                    )
+                    return 0
+                if len(args.operands) != 2:
+                    print("E_USAGE count=1", file=sys.stderr)
+                    return 2
                 validate_push_destination(args.operands[1], enrollment["fork_url"])
                 updates = parse_ref_records(sys.stdin.buffer.read())
                 upstream_sha = fetch_upstream_snapshot(root)
-                findings = audit_push_updates(root, updates, enrollment, upstream_sha)
+                allowed_rewrite = None
+                auth_text = os.environ.get("TVLINK_REMEDIATION_AUTH", "")
+                if auth_text:
+                    try:
+                        auth = json.loads(auth_text)
+                    except json.JSONDecodeError as exc:
+                        raise PushPolicyError("P_REMEDIATION") from exc
+                    if (
+                        not isinstance(auth, dict)
+                        or set(auth) != {"destination", "ref", "old", "new"}
+                        or len(updates) != 1
+                        or auth["destination"] != args.operands[1]
+                        or (auth["ref"], auth["old"], auth["new"])
+                        != (updates[0].remote_ref, updates[0].remote_sha, updates[0].local_sha)
+                    ):
+                        raise PushPolicyError("P_REMEDIATION")
+                    allowed_rewrite = (auth["ref"], auth["old"], auth["new"])
+                findings = audit_push_updates(
+                    root, updates, enrollment, upstream_sha, allow_protected_rewrite=allowed_rewrite,
+                )
             except PushPolicyError as exc:
                 code = str(exc)
                 if not re.fullmatch(r"[PE]_[A-Z_]+", code):
@@ -338,6 +384,7 @@ def main(argv=None):
             head_entries = _head_entries(root)
             findings = Counter()
             waivers = Counter()
+            explanation_items = []
             for path in sorted(changed_paths):
                 entry = indexed.get(path)
                 if entry is None:
@@ -357,20 +404,36 @@ def main(argv=None):
                     if "P_PATH" not in path_findings:
                         findings["P_PATH"] += 1
                     continue
-                segments, added_lines, _ = _introduced_segments(root, path, blob, head_entries)
+                segments, added_lines, _, locations = _introduced_segments(root, path, blob, head_entries)
                 if not added_lines:
                     continue
-                for segment in segments:
+                for segment_index, segment in enumerate(segments):
                     result = scan_text(os.fsdecode(path), segment, include_signatures=False)
                     findings.update(result.findings)
                     if local_terms is not None:
                         findings.update(scan_local_terms(segment, local_terms))
                     if result.waiver_count:
                         waivers["P_IP"] += result.waiver_count
+                    if args.explain and sys.stderr.isatty():
+                        from privacy import format_local_explanations
+                        first_line, _ = locations[segment_index]
+                        for offset, line in enumerate(segment.splitlines(), 1):
+                            line_findings = scan_text(os.fsdecode(path), line, include_signatures=False).findings
+                            if local_terms is not None and scan_local_terms(line, local_terms):
+                                line_findings = (*line_findings, "P_TERM")
+                            explanation_items.extend(
+                                (finding, os.fsdecode(path), first_line + offset, line)
+                                for finding in line_findings
+                            )
             for rule_id, count in sorted(findings.items()):
                 print(f"{rule_id} count={count}", file=sys.stderr)
             for rule_id, count in sorted(waivers.items()):
                 print(f"{rule_id}_WAIVER count={count}", file=sys.stderr)
+            if findings and args.explain and sys.stderr.isatty():
+                from privacy import format_local_explanations
+                explanation = format_local_explanations(explanation_items, tty=True)
+                if explanation:
+                    print(explanation, file=sys.stderr)
             if findings:
                 return 1
     except UnmergedIndexError:

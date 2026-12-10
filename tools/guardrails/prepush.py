@@ -2,18 +2,21 @@
 
 from dataclasses import dataclass
 from collections import Counter
+import os
 import re
+import json
+import subprocess
 from urllib.parse import urlsplit, urlunsplit
 
 try:
     from budget import _git
     from history import HistoryError, _check_budget_ledgers, check_commit_policy, range_commits
-    from index import run_git
+    from index import git_environment, run_git
     from privacy import scan_text
 except ImportError:
     from .budget import _git
     from .history import HistoryError, _check_budget_ledgers, check_commit_policy, range_commits
-    from .index import run_git
+    from .index import git_environment, run_git
     from .privacy import scan_text
 
 
@@ -36,8 +39,13 @@ def _normalize_remote(url):
     value = url.strip()
     if not value:
         return ""
-    parts = urlsplit(value)
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return ""
     if parts.scheme:
+        if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
+            return ""
         return urlunsplit((parts.scheme.casefold(), parts.netloc.casefold(), parts.path.rstrip("/"), "", ""))
     return value.rstrip("/")
 
@@ -94,7 +102,10 @@ def validate_enrollment(repo, value):
     if not isinstance(value, dict) or any(key not in value for key in required):
         raise PushPolicyError("E_ENROLLMENT")
     fork_url = value["fork_url"]
-    parsed_url = urlsplit(fork_url) if isinstance(fork_url, str) else None
+    try:
+        parsed_url = urlsplit(fork_url) if isinstance(fork_url, str) else None
+    except ValueError as exc:
+        raise PushPolicyError("E_ENROLLMENT") from exc
     if not isinstance(fork_url, str) or not (
         parsed_url.scheme.casefold() in ("https", "ssh") and parsed_url.hostname and parsed_url.path
         and parsed_url.username is None and parsed_url.password is None and not parsed_url.query and not parsed_url.fragment
@@ -129,7 +140,7 @@ def fetch_upstream_snapshot(repo):
         raise PushPolicyError("E_BASE") from exc
 
 
-def audit_push_updates(repo, updates, enrollment, upstream_sha):
+def audit_push_updates(repo, updates, enrollment, upstream_sha, rescan_all=False, allow_protected_rewrite=None):
     enrollment = validate_enrollment(repo, enrollment)
     try:
         run_git(repo, "cat-file", "-e", upstream_sha + "^{commit}")
@@ -159,9 +170,12 @@ def audit_push_updates(repo, updates, enrollment, upstream_sha):
         is_new = set(update.remote_sha) == {"0"}
         is_ff = protected_update_is_fast_forward(repo, update.remote_sha, update.local_sha)
         protected = update.remote_ref == protected_ref
-        if protected and not is_ff:
+        rewrite_authorized = allow_protected_rewrite == (
+            update.remote_ref, update.remote_sha, update.local_sha,
+        )
+        if protected and not is_ff and not rewrite_authorized:
             findings["P_NON_FF"] += 1
-        rescan = is_new or (not is_ff and update.remote_ref.startswith("refs/heads/tvlink/"))
+        rescan = rescan_all or is_new or (not is_ff and update.remote_ref.startswith("refs/heads/tvlink/")) or rewrite_authorized
         if rescan:
             try:
                 commits = range_commits(repo, boundary, update.local_sha, upstream_sha)
@@ -190,4 +204,45 @@ def remediation_confirmation(destination, ref, old_sha, new_sha):
 
 
 def remediate_push(repo, destination, ref, expected_old, replacement, confirmation, enrollment, upstream_sha):
-    raise NotImplementedError("TVLINK-RED:prepush_remediation_exact_lease")
+    enrollment = validate_enrollment(repo, enrollment)
+    validate_push_destination(destination, enrollment["fork_url"])
+    if ref != enrollment["protected_ref"]:
+        raise PushPolicyError("P_REMEDIATION")
+    expected_confirmation = remediation_confirmation(destination, ref, expected_old, replacement)
+    if confirmation != expected_confirmation:
+        raise PushPolicyError("P_REMEDIATION")
+    remote_result = run_git(repo, "ls-remote", "--refs", destination, ref, check=False)
+    if remote_result.returncode:
+        raise PushPolicyError("E_REMOTE")
+    remote_lines = remote_result.stdout.splitlines()
+    remote_sha = remote_lines[0].split()[0].decode("ascii") if len(remote_lines) == 1 else ""
+    if remote_sha != expected_old:
+        raise PushPolicyError("E_LEASE")
+    update = RefUpdate(
+        "refs/heads/tvlink/remediation-" + replacement[:12], replacement, ref, expected_old,
+    )
+    findings = audit_push_updates(
+        repo, (update,), enrollment, upstream_sha, rescan_all=True,
+        allow_protected_rewrite=(ref, expected_old, replacement),
+    )
+    if findings:
+        raise PushPolicyError(findings[0])
+    temporary_ref = update.local_ref
+    try:
+        run_git(repo, "update-ref", temporary_ref, replacement)
+        auth = json.dumps({
+            "destination": destination, "ref": ref, "old": expected_old, "new": replacement,
+        }, separators=(",", ":"))
+        env = git_environment({**os.environ, "TVLINK_REMEDIATION_AUTH": auth})
+        result = subprocess.run(
+            ["git", "-C", str(repo), "push", f"--force-with-lease={ref}:{expected_old}",
+             destination, f"{temporary_ref}:{ref}"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        if result.returncode:
+            raise PushPolicyError("E_PUSH")
+    except OSError as exc:
+        raise PushPolicyError("E_PUSH") from exc
+    finally:
+        run_git(repo, "update-ref", "-d", temporary_ref, check=False)
+    return replacement
