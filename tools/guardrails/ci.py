@@ -2,6 +2,7 @@
 
 import os
 import argparse
+from collections import Counter
 from datetime import datetime
 import fnmatch
 import json
@@ -330,7 +331,51 @@ def required_app_status_passes(statuses, tested_head, context, app_id):
 
 
 def selfscan_tool_history(repo, boundary, head, public_names=()):
-    raise NotImplementedError("TVLINK-RED:selfscan_tools_tree_clean")
+    require_history(repo, boundary, head)
+    if _git(repo, "rev-parse", "--is-shallow-repository").strip() == b"true":
+        raise CiError("E_HISTORY")
+    ancestor = subprocess.run(["git", "-C", os.fspath(repo), "merge-base", "--is-ancestor", boundary, head],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if ancestor.returncode:
+        raise CiError("E_HISTORY")
+    try:
+        commits = _git(repo, "rev-list", "--reverse", "--topo-order", head, "^" + boundary).decode().splitlines()
+    except UnicodeError as exc:
+        raise CiError("E_HISTORY") from exc
+    from privacy import is_opaque_binary, scan_blob_signatures, scan_path, scan_text, validate_git_ident
+    findings = Counter()
+    for commit in commits:
+        fields = _git(repo, "show", "-s", "--format=%B%x00%an%x00%ae%x00%cn%x00%ce", commit).rstrip(b"\n").split(b"\0")
+        if len(fields) != 5:
+            raise CiError("E_HISTORY")
+        message, author_name, author_email, committer_name, committer_email = fields
+        findings.update(scan_text("history-message", message).findings)
+        for name, email in ((author_name, author_email), (committer_name, committer_email)):
+            findings.update(validate_git_ident(os.fsdecode(name), os.fsdecode(email), public_names))
+            findings.update(scan_text("history-ident", name + b" <" + email + b">").findings)
+        for record in _git(repo, "ls-tree", "-r", "-z", commit).split(b"\0"):
+            if not record:
+                continue
+            try:
+                header, path = record.split(b"\t", 1)
+                mode, kind, oid = header.split(b" ", 2)
+            except ValueError as exc:
+                raise CiError("E_HISTORY") from exc
+            path_text = os.fsdecode(path)
+            if not (path_text.startswith(("tools/guardrails/", "tools/githooks/"))
+                    or path_text == ".github/workflows/tvlink-guardrails.yml"):
+                continue
+            findings.update(scan_path(path_text, False))
+            if mode in (b"120000", b"160000") or kind != b"blob":
+                findings["P_PATH"] += 1
+                continue
+            blob = _git(repo, "cat-file", "blob", oid.decode("ascii"))
+            findings.update(scan_blob_signatures(blob))
+            if is_opaque_binary(blob):
+                findings["P_PATH"] += 1
+                continue
+            findings.update(scan_text(path_text, blob, include_signatures=False).findings)
+    return tuple(sorted(findings.elements()))
 
 
 def _approved_task_spec(repo, base_sha, task_id):
@@ -418,19 +463,31 @@ def _write_outputs(path, values):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("policy", "report"))
-    parser.add_argument("--event", required=True)
+    parser.add_argument("mode", choices=("policy", "report", "selfscan"))
+    parser.add_argument("--event")
+    parser.add_argument("--boundary")
+    parser.add_argument("--head")
     parser.add_argument("--output")
     parser.add_argument("--policy", default="failure")
     parser.add_argument("--opus", default="failure")
     args = parser.parse_args(argv)
     try:
+        if args.mode == "selfscan":
+            if not args.boundary:
+                raise CiError("E_USAGE")
+            head = args.head or _git(".", "rev-parse", "HEAD").decode().strip()
+            findings = selfscan_tool_history(".", args.boundary, head)
+            for finding, count in sorted(Counter(findings).items()):
+                print(f"{finding} count={count}", file=sys.stderr)
+            return 1 if findings else 0
+        if not args.event:
+            raise CiError("E_USAGE")
         if args.mode == "policy":
             result = run_policy(".", args.event)
             _write_outputs(args.output, {
                 "head_sha": result["head"], "policy_state": "success", "opus_state": "failure",
             })
-        else:
+        elif args.mode == "report":
             head = run_report(args.event, args.policy, args.opus,
                               os.environ.get("TVLINK_OWNER_LOGIN", ""))
             print(f"trusted statuses published for {head}")
@@ -439,7 +496,7 @@ def main(argv=None):
         code = str(exc)
         if not re.fullmatch(r"E_[A-Z_]+", code):
             code = "E_GIT"
-        if args.mode == "policy":
+        if args.mode == "policy" and args.event:
             try:
                 event = _event(args.event)
                 head = event.get("pull_request", {}).get("head", {}).get("sha", "")
