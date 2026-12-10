@@ -622,6 +622,163 @@ class SliceTwoPrivacyTests(unittest.TestCase):
             self.assertEqual(result.stderr.strip(), "P_IP count=1")
             self.assertNotIn(private_ip, result.stderr)
 
+    def _fixture_with_gitlink(self, temporary, path="module"):
+        root, env, git = self._new_fixture_repo(temporary)
+        git("commit", "--allow-empty", "-qm", "chore: fixture baseline")
+        head = git("rev-parse", "HEAD").stdout.strip()
+        git("update-index", "--add", "--cacheinfo", f"160000,{head},{path}")
+        git("commit", "-qm", "chore: fixture gitlink")
+        return root, env, git
+
+    def test_privacy_plain_removal_and_scrubbed_overwrite_controls(self):
+        private_ip = ".".join(("10", "30", "31", "32"))
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = self._new_fixture_repo(temporary)
+            leaking = root / "logs" / "leak.txt"
+            leaking.parent.mkdir()
+            leaking.write_text(f"endpoint: {private_ip}\n")
+            git("add", "logs/leak.txt")
+            git("commit", "-qm", "chore: fixture baseline")
+            git("rm", "logs/leak.txt")
+            result = self._run_staged(root, env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        for scrub in (True, False):
+            with self.subTest(scrub=scrub), tempfile.TemporaryDirectory() as temporary:
+                root, env, git = self._new_fixture_repo(temporary)
+                path = root / "tracked.txt"
+                lines = [f"endpoint: {private_ip}"] + [f"stable line {n}" for n in range(12)]
+                path.write_text("\n".join(lines) + "\n")
+                git("add", path.name)
+                git("commit", "-qm", "chore: fixture baseline")
+                if scrub:
+                    lines[0] = "endpoint removed"
+                else:
+                    lines[-1] = "edited distant line"
+                path.write_text("\n".join(lines) + "\n")
+                git("add", path.name)
+                result = self._run_staged(root, env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_privacy_symlink_to_regular_transition_controls(self):
+        private_ip = ".".join(("10", "30", "31", "33"))
+        for leaking in (True, False):
+            with self.subTest(leaking=leaking), tempfile.TemporaryDirectory() as temporary:
+                root, env, git = self._new_fixture_repo(temporary)
+                (root / "target.txt").write_text("target\n")
+                link = root / "tracked.txt"
+                link.symlink_to("target.txt")
+                git("add", "target.txt", "tracked.txt")
+                git("commit", "-qm", "chore: fixture baseline")
+                link.unlink()
+                link.write_text(f"endpoint: {private_ip}\n" if leaking else "clean replacement\n")
+                git("add", "tracked.txt")
+                result = self._run_staged(root, env)
+                if leaking:
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stderr.strip(), "P_IP count=1")
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_privacy_clean_gitlink_to_regular_transition_passes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = self._fixture_with_gitlink(temporary)
+            module = root / "module"
+            module.write_text("clean replacement\n")
+            git("add", "module")
+            result = self._run_staged(root, env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_privacy_transfer_path_and_waiver_controls(self):
+        private_ip = ".".join(("10", "30", "31", "34"))
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = self._new_fixture_repo(temporary)
+            source = root / "source.txt"
+            source.write_text("clean transfer\n")
+            git("add", source.name)
+            git("commit", "-qm", "chore: fixture baseline")
+            (root / "logs").mkdir()
+            git("mv", source.name, "logs/moved.txt")
+            result = self._run_staged(root, env)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr.strip(), "P_PATH count=1")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = self._new_fixture_repo(temporary)
+            name = f"destination-{private_ip}.txt"
+            (root / name).write_text("clean content\n")
+            git("add", name)
+            result = self._run_staged(root, env)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr.strip(), "P_IP count=1")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = self._new_fixture_repo(temporary)
+            source = root / "src" / "test" / "Fixture.kt"
+            source.parent.mkdir(parents=True)
+            source.write_text(
+                f"val endpoint = {private_ip} // tvlink-privacy-allow: P_IP test fixture\n"
+            )
+            git("add", "src/test/Fixture.kt")
+            git("commit", "-qm", "chore: fixture baseline")
+            (root / "src" / "main").mkdir()
+            git("mv", "src/test/Fixture.kt", "src/main/Fixture.kt")
+            result = self._run_staged(root, env)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr.strip(), "P_IP count=1")
+
+    def test_privacy_executable_only_change_controls(self):
+        secret = "A9z_" * 7
+        for value in ("clean line", f"password={secret}"):
+            with self.subTest(secret="password=" in value), tempfile.TemporaryDirectory() as temporary:
+                root, env, git = self._new_fixture_repo(temporary)
+                path = root / "script.txt"
+                path.write_text(value + "\n")
+                git("add", path.name)
+                git("commit", "-qm", "chore: fixture baseline")
+                path.chmod(0o755)
+                git("add", path.name)
+                result = self._run_staged(root, env)
+                if "password=" in value:
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stderr.strip(), "P_SECRET count=1")
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_privacy_hstyle_edit_keeps_full_signature_scan(self):
+        secret = "A9z_" * 7
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = self._new_fixture_repo(temporary)
+            path = root / "tracked.txt"
+            path.write_text("password=" + secret + "\n" + "\n".join(f"line {n}" for n in range(12)) + "\n")
+            git("add", path.name)
+            git("commit", "-qm", "chore: fixture baseline")
+            path.write_text(path.read_text().replace("line 11", "edited far line"))
+            git("add", path.name)
+            result = self._run_staged(root, env)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr.strip(), "P_SECRET count=1")
+
+    def test_privacy_renamed_symlink_and_opaque_binary_fail(self):
+        png = bytes((137, 80, 78, 71, 13, 10, 26, 10)) + bytes((0, 1, 2, 3))
+        for kind in ("symlink", "binary"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temporary:
+                root, env, git = self._new_fixture_repo(temporary)
+                if kind == "symlink":
+                    (root / "target.txt").write_text("target\n")
+                    (root / "source.txt").symlink_to("target.txt")
+                    git("add", "target.txt", "source.txt")
+                else:
+                    (root / "source.bin").write_bytes(png)
+                    git("add", "source.bin")
+                git("commit", "-qm", "chore: fixture baseline")
+                old_name = "source.txt" if kind == "symlink" else "source.bin"
+                new_name = "moved.txt" if kind == "symlink" else "moved.bin"
+                git("mv", old_name, new_name)
+                result = self._run_staged(root, env)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("P_PATH count=", result.stderr)
+
     def test_privacy_home_path_anchored(self):
         home_path = "/" + "home" + "/fixture/.config/settings"
         absolute = self.scan("src/main/Example.kt", f"config={home_path}")
