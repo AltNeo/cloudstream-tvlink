@@ -3,13 +3,70 @@
 
 import argparse
 from collections import Counter
+import json
 import os
+from pathlib import Path
+import re
+import subprocess
 import sys
 
 from index import IndexFormatError, UnmergedIndexError, read_index_entries, run_git
 
 MODES = ("staged",)
 ADJACENT_CONTEXT_LINES = 2
+
+
+class EnrollmentError(RuntimeError):
+    pass
+
+
+def _read_enrollment(root):
+    info = os.fsdecode(run_git(root, "rev-parse", "--git-path", "info").stdout).strip()
+    info_path = Path(info)
+    if not info_path.is_absolute():
+        info_path = Path(root) / info_path
+    path = info_path / "tvlink-enrollment.json"
+    if not path.exists():
+        return None
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise EnrollmentError from exc
+    if not isinstance(value, dict):
+        raise EnrollmentError
+    fields = {
+        "private_terms": "E_TERMS",
+        "public_ident_names": "E_IDENT",
+        "trusted_bot_names": "E_IDENT",
+        "trusted_bot_emails": "E_IDENT",
+    }
+    for field in fields:
+        entries = value.get(field, [])
+        if not isinstance(entries, list) or any(not isinstance(item, str) for item in entries):
+            raise EnrollmentError
+        if field == "private_terms" and entries and not any(item.strip() for item in entries):
+            raise EnrollmentError
+    return value
+
+
+def _git_identity(root, variable):
+    env = dict(os.environ)
+    for key in list(env):
+        if key in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT") or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+            env.pop(key)
+    try:
+        result = subprocess.run(
+            ["git", "-C", os.fspath(root), "var", variable], env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+    except OSError as exc:
+        raise RuntimeError("git identity unavailable") from exc
+    if result.returncode:
+        raise RuntimeError("git identity unavailable")
+    match = re.fullmatch(rb"(.*) <([^<>]+)> [0-9]+ [+-][0-9]{4}\n?", result.stdout)
+    if not match:
+        raise RuntimeError("git identity malformed")
+    return os.fsdecode(match.group(1)), os.fsdecode(match.group(2))
 
 
 def _head_entries(root):
@@ -74,9 +131,30 @@ def main(argv=None):
         if args.mode == "selftest":
             selftest()
         else:
-            from privacy import is_opaque_binary, scan_blob_signatures, scan_path, scan_text
+            from privacy import (
+                effective_local_terms, is_opaque_binary, scan_blob_signatures,
+                scan_local_terms, scan_path, scan_text, validate_git_ident,
+            )
 
-            root = run_git(".", "rev-parse", "--show-toplevel").stdout.strip()
+            root = os.fsdecode(run_git(".", "rev-parse", "--show-toplevel").stdout).strip()
+            enrollment = _read_enrollment(root)
+            local_terms = None
+            if enrollment is not None:
+                public_names = enrollment.get("public_ident_names", [])
+                bot_names = enrollment.get("trusted_bot_names", [])
+                bot_emails = enrollment.get("trusted_bot_emails", [])
+                for variable in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
+                    ident_name, ident_email = _git_identity(root, variable)
+                    identity_findings = validate_git_ident(
+                        ident_name, ident_email, public_names, bot_names, bot_emails,
+                    )
+                    if identity_findings:
+                        for finding in identity_findings:
+                            print(f"{finding} count=1", file=sys.stderr)
+                        return 1
+                configured_terms = enrollment.get("private_terms", [])
+                if configured_terms:
+                    local_terms = effective_local_terms(configured_terms)
             raw_paths = run_git(
                 root, "diff", "--cached", "--no-renames", "--no-ext-diff",
                 "--no-textconv", "--name-only", "-z", "--", ":/",
@@ -92,6 +170,8 @@ def main(argv=None):
                     continue
                 path_findings = scan_path(os.fsdecode(path), path not in head_entries)
                 findings.update(path_findings)
+                if local_terms is not None:
+                    findings.update(scan_local_terms(os.fsdecode(path), local_terms))
                 mode, oid = entry
                 if mode in ("120000", "160000"):
                     if "P_PATH" not in path_findings:
@@ -109,6 +189,8 @@ def main(argv=None):
                 for segment in segments:
                     result = scan_text(os.fsdecode(path), segment, include_signatures=False)
                     findings.update(result.findings)
+                    if local_terms is not None:
+                        findings.update(scan_local_terms(segment, local_terms))
                     if result.waiver_count:
                         waivers["P_IP"] += result.waiver_count
             for rule_id, count in sorted(findings.items()):
@@ -122,6 +204,9 @@ def main(argv=None):
         return 1
     except IndexFormatError:
         print("E_INDEX_FORMAT count=1", file=sys.stderr)
+        return 2
+    except EnrollmentError:
+        print("E_TERMS count=1", file=sys.stderr)
         return 2
     except (RuntimeError, OSError):
         print("E_GIT count=1", file=sys.stderr)

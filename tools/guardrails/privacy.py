@@ -431,6 +431,7 @@ def _git_config_value(key):
 
 
 def effective_local_terms(configured, runtime=None):
+    """Combine configured terms with runtime values; ADB serials come from env only, without device enumeration."""
     configured = require_local_terms(configured)
     if runtime is None:
         runtime = {}
@@ -490,7 +491,7 @@ def validate_git_ident(name, email, public_names=(), trusted_bot_names=(), trust
     if not github_noreply and address not in {value.casefold() for value in trusted_bot_emails}:
         return ("P_IDENT",)
     allowed_names = {value.casefold() for value in (*public_names, *trusted_bot_names)}
-    if name.strip().casefold() not in allowed_names:
+    if allowed_names and name.strip().casefold() not in allowed_names:
         findings.append("P_IDENT_NAME")
     return tuple(findings)
 
