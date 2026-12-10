@@ -88,7 +88,7 @@ def main(argv=None):
         if args.mode == "selftest":
             selftest()
         else:
-            from privacy import scan_text
+            from privacy import scan_path, scan_text
 
             root = run_git(".", "rev-parse", "--show-toplevel").stdout.strip()
             raw_paths = run_git(
@@ -101,6 +101,7 @@ def main(argv=None):
             findings = Counter()
             waivers = Counter()
             for path in sorted(changed_paths):
+                findings.update(scan_path(os.fsdecode(path), path not in base_paths))
                 oid = indexed.get(path)
                 if oid is None:
                     continue

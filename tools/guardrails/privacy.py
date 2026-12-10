@@ -31,6 +31,19 @@ WINDOWS_HOME_CANDIDATE = re.compile(
     r"(?<![A-Za-z0-9_.-])(?:file://)?/?[A-Za-z]:[\\/]{1,2}(?:Users|Documents and Settings)[\\/]{1,2}[^\\/\s?#]+",
     re.IGNORECASE,
 )
+FORBIDDEN_FILES = {
+    "local.properties", "gradle.properties", "google-services.json", "known_hosts",
+}
+FORBIDDEN_DIRS = {
+    ".claude", ".android", ".ssh", "shared_prefs", "databases", "no_backup",
+    "backup", "backups", "logs", "screenshots", "captures", "pairing_exports",
+    "lint-baselines", "lint_baselines",
+}
+FORBIDDEN_SUFFIXES = {
+    ".ab", ".db", ".sqlite", ".sqlite3", ".hprof", ".apk", ".aab",
+    ".jks", ".keystore", ".p12", ".pfx", ".zip", ".tar", ".tgz",
+    ".gz", ".7z", ".rar", ".pcap", ".pcapng",
+}
 
 def _ipv4_network(octets, prefix):
     address = int.from_bytes(bytes(octets), "big")
@@ -49,6 +62,27 @@ LOOPBACK_IPV4 = ipaddress.IPv4Address(bytes((127, 0, 0, 1)))
 class ScanResult:
     findings: tuple
     waiver_count: int
+
+
+def scan_path(path, is_new=False):
+    """Return redacted path-policy findings for one staged path."""
+    normalized = path.replace("\\", "/")
+    parts = tuple(part.casefold() for part in PurePosixPath(normalized).parts)
+    name = parts[-1] if parts else ""
+    if (
+        (is_new and name == ".gitattributes")
+        or name in FORBIDDEN_FILES
+        or name.startswith(".env")
+        or name.startswith("adbkey")
+        or name.startswith("id_")
+        or any(part in FORBIDDEN_DIRS for part in parts)
+        or name.endswith(tuple(FORBIDDEN_SUFFIXES))
+        or name.startswith("lint-baseline")
+        or "screenshot" in name
+        or "pairing" in name and "export" in name
+    ):
+        return ("P_PATH",)
+    return ()
 
 
 def _is_test_path(path):
