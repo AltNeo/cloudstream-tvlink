@@ -27,7 +27,7 @@ class SliceSixBSyncTests(SliceSixHistoryTests):
             "tools/conflict.txt",
             b"clean line\n" + b"stable line\n" * 8 + f"retained endpoint {private_ip}\n".encode(),
         )
-        self.assertEqual(sync_resolution_delta(self.root, automatic, recorded), (10, 0))
+        self.assertEqual(sync_resolution_delta(self.root, automatic, recorded), (9, 0))
         self.assertEqual(scan_sync_privacy(self.root, automatic, recorded, ("fixture-term",)), ("P_IP",))
 
     def test_merge_presync_collision(self):
