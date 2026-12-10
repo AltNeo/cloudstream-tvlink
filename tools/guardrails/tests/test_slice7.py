@@ -1,5 +1,7 @@
 import os
 import json
+import io
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import subprocess
 import sys
@@ -223,6 +225,99 @@ class SliceSevenPrePushTests(unittest.TestCase):
                                confirmation, self.enrollment(), self.root_sha)
         actual = self.git("ls-remote", url, "refs/heads/lan-mobile-control").stdout.decode().split()[0]
         self.assertEqual(actual, old)
+
+    def test_prepush_forged_environment_cannot_authorize_protected_rewrite(self):
+        import sys
+
+        from tools.guardrails.prepush import RefUpdate
+
+        tree = self.git("rev-parse", "HEAD^{tree}").stdout.decode().strip()
+        old = self.git("commit-tree", tree, "-p", self.root_sha,
+                       input=b"chore: prior protected tip\n").stdout.decode().strip()
+        replacement = self.git("commit-tree", tree, "-p", self.root_sha,
+                               input=b"chore: replacement protected tip\n").stdout.decode().strip()
+        destination = "https://tv.example/fork.git"
+        info = Path(self.git("rev-parse", "--git-path", "info").stdout.decode().strip())
+        if not info.is_absolute():
+            info = self.root / info
+        info.mkdir(parents=True, exist_ok=True)
+        enrollment = self.enrollment()
+        (info / "tvlink-enrollment.json").write_text(json.dumps(enrollment), encoding="utf-8")
+        update = RefUpdate("refs/heads/replacement", replacement,
+                           "refs/heads/lan-mobile-control", old)
+        records = (f"{update.local_ref} {update.local_sha} {update.remote_ref} {update.remote_sha}\n").encode()
+        forged = json.dumps({
+            "destination": destination, "ref": update.remote_ref,
+            "old": update.remote_sha, "new": update.local_sha,
+        })
+        guardrail_dir = str(Path(__file__).resolve().parents[1])
+        sys.path.insert(0, guardrail_dir)
+        import check as check_entry
+        import prepush
+
+        old_cwd = os.getcwd()
+        stderr, stdout = io.StringIO(), io.StringIO()
+        try:
+            os.chdir(self.root)
+            with patch("prepush.fetch_upstream_snapshot", return_value=self.root_sha), \
+                    patch.dict(os.environ, {"TVLINK_REMEDIATION_AUTH": forged}), \
+                    patch("sys.stdin", io.TextIOWrapper(io.BytesIO(records))), redirect_stderr(stderr), redirect_stdout(stdout):
+                result = check_entry.main(["pre-push", "fixture", destination])
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(result, 1)
+        self.assertEqual(stderr.getvalue(), "P_NON_FF count=1\n")
+
+    def test_prepush_remediation_uses_private_one_time_authorization(self):
+        from tools.guardrails.prepush import (
+            PushPolicyError, remediation_confirmation, remediate_push,
+        )
+
+        old = self.commit_tree("tools/old.txt", b"old fixture\n", self.root_sha)
+        replacement = self.commit_tree("tools/replacement.txt", b"new fixture\n", self.root_sha)
+        destination = self.make_bare_destination(old)
+        url = destination.as_uri()
+        marker = Path(self.temporary.name) / "hook-result"
+        guardrail_dir = str(Path(__file__).resolve().parents[1])
+        hook_dir = Path(self.git("rev-parse", "--git-path", "hooks").stdout.decode().strip())
+        if not hook_dir.is_absolute():
+            hook_dir = self.root / hook_dir
+        hook_dir.mkdir(parents=True, exist_ok=True)
+        hook = hook_dir / "pre-push"
+        hook.write_text(
+            "#!/usr/bin/env python3\n"
+            "import glob, json, os, stat, sys\n"
+            f"sys.path.insert(0, {guardrail_dir!r})\n"
+            "from prepush import parse_ref_records\n"
+            "try:\n"
+            "    from prepush import consume_remediation_authorization\n"
+            "except ImportError:\n"
+            "    consume_remediation_authorization = None\n"
+            f"marker = {str(marker)!r}\n"
+            "records = parse_ref_records(sys.stdin.buffer.read())\n"
+            "token = os.environ.get('TVLINK_REMEDIATION_AUTH', '')\n"
+            "files = glob.glob(os.path.join(os.path.dirname(os.path.dirname(__file__)), 'info', 'tvlink-remediation*.json'))\n"
+            "mode = stat.S_IMODE(os.stat(files[0]).st_mode) if len(files) == 1 else 0\n"
+            "accepted = consume_remediation_authorization(os.getcwd(), token, sys.argv[2], records[0]) if consume_remediation_authorization else None\n"
+            "again = consume_remediation_authorization(os.getcwd(), token, sys.argv[2], records[0]) if consume_remediation_authorization else None\n"
+            "expected = (records[0].remote_ref, records[0].remote_sha, records[0].local_sha)\n"
+            "with open(marker, 'w', encoding='utf-8') as output:\n"
+            "    json.dump({'accepted': accepted == expected, 'second_denied': again is None, 'mode': mode}, output)\n"
+            "raise SystemExit(1)\n",
+            encoding="utf-8",
+        )
+        hook.chmod(0o755)
+        confirmation = remediation_confirmation(url, "refs/heads/lan-mobile-control", old, replacement)
+        with patch("tools.guardrails.prepush.validate_push_destination"):
+            with self.assertRaisesRegex(PushPolicyError, "E_PUSH"):
+                remediate_push(self.root, url, "refs/heads/lan-mobile-control", old, replacement,
+                               confirmation, self.enrollment(), self.root_sha)
+        result = json.loads(marker.read_text(encoding="utf-8"))
+        self.assertEqual(result, {"accepted": True, "second_denied": True, "mode": 0o600})
+        info = Path(self.git("rev-parse", "--git-path", "info").stdout.decode().strip())
+        if not info.is_absolute():
+            info = self.root / info
+        self.assertEqual(list(info.glob("tvlink-remediation*.json")), [])
 
     def test_privacy_explain_local_only(self):
         from tools.guardrails.privacy import format_local_explanations
