@@ -1,4 +1,8 @@
 import unittest
+import json
+import sys
+from pathlib import Path
+import subprocess
 
 from tools.guardrails.tests.test_slice6 import SliceSixHistoryTests
 
@@ -56,6 +60,51 @@ class SliceSixBSyncTests(SliceSixHistoryTests):
         recorded = automatic
         self.assertEqual(sync_resolution_delta(self.root, automatic, recorded), (0, 0))
         self.assertEqual(scan_sync_privacy(self.root, automatic, recorded, ("fixture-term",)), ())
+
+    def test_range_real_sync_merge_tree_scans_retained_distant_leak(self):
+        info = self.root / ".git" / "info"
+        info.mkdir(parents=True, exist_ok=True)
+        (info / "tvlink-enrollment.json").write_text(json.dumps({
+            "private_terms": ["fixture-unique-term"],
+            "public_ident_names": ["Fixture Builder"],
+        }), encoding="utf-8")
+        self.git("config", "user.name", "Fixture Builder")
+        self.git("config", "user.email", "123+fixture@users.noreply.github.com")
+
+        private_ip = ".".join(("10", "211", "222", "233"))
+        base_tree = self.blob_tree(
+            "tools/conflict-fixture.txt",
+            (b"base row\n" + b"stable row\n" * 16 + f"endpoint {private_ip}\n".encode()),
+        )
+        base = self.commit(base_tree, self.fixture.empty_commit, message=b"docs: merge fixture base\n")
+        fork_tree = self.blob_tree(
+            "tools/conflict-fixture.txt",
+            (b"fork row\n" + b"stable row\n" * 16 + f"endpoint {private_ip}\n".encode()),
+        )
+        fork = self.commit(fork_tree, base, message=b"chore: fork fixture\n")
+        upstream_tree = self.blob_tree(
+            "tools/conflict-fixture.txt",
+            (b"upstream row\n" + b"stable row\n" * 16 + f"endpoint {private_ip}\n".encode()),
+        )
+        upstream = self.commit(upstream_tree, base, message=b"upstream fixture change\n")
+        self.git("update-ref", "refs/remotes/upstream/master", upstream)
+        self.git("config", "remote.upstream.url", "https://github.com/recloudstream/cloudstream.git")
+        recorded_tree = self.blob_tree(
+            "tools/conflict-fixture.txt",
+            (b"resolved row\n" + b"stable row\n" * 16 + f"endpoint {private_ip}\n".encode()),
+        )
+        merge = self.fixture.commit_tree(
+            recorded_tree, fork, upstream,
+            message=("chore: sync upstream " + upstream[:12] + "\n").encode(),
+        )
+        command = [
+            sys.executable, str(Path(__file__).resolve().parents[3] / "tools/guardrails/check.py"),
+            "range", base, merge,
+        ]
+        result = subprocess.run(command, cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"P_IP", result.stderr)
+        self.assertNotIn(private_ip.encode(), result.stderr)
 
 
 if __name__ == "__main__":
