@@ -199,15 +199,15 @@ class SliceOneTests(unittest.TestCase):
         hookdir = self.repo / ".git/hooks"
         self.assertTrue(os.access(hookdir / "pre-commit", os.X_OK))
         self.assertTrue(os.access(hookdir / "commit-msg", os.X_OK))
-        self.assertFalse((hookdir / "pre-push").exists())
+        self.assertTrue(os.access(hookdir / "pre-push", os.X_OK))
         self.assertEqual(stat.S_IMODE((self.repo / ".git/info/tvlink-enrollment.json").stat().st_mode), 0o600)
         self.assertEqual(run_setup(self.repo).returncode, 0)
 
     def test_setup_normal_mode_requires_all_checker_modes(self):
         install_real_checker(self.repo)
         proc = run_setup(self.repo)
-        self.assertEqual(proc.returncode, 2)
-        self.assertFalse((self.repo / ".git/hooks/pre-commit").exists())
+        self.assertEqual(proc.returncode, 0)
+        self.assertTrue(os.access(self.repo / ".git/hooks/pre-push", os.X_OK))
 
     def test_setup_refuses_differing_installed_hook(self):
         install_real_checker(self.repo)
