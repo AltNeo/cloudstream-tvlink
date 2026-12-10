@@ -1,12 +1,82 @@
 import unittest
 import os
+import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from unittest import mock
 
+ROOT = Path(__file__).resolve().parents[3]
+
 
 class SliceFourTermsTests(unittest.TestCase):
+    def test_staged_applies_enrollment_terms_and_idents_but_allows_empty_bootstrap(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "repo"
+            home = Path(temporary) / "home"
+            root.mkdir()
+            home.mkdir()
+            env = dict(
+                os.environ, HOME=str(home), GIT_CONFIG_GLOBAL=os.devnull,
+                GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+            )
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", *args], cwd=root, env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+
+            self.assertEqual(git("init", "-q", "-b", "master").returncode, 0)
+            self.assertEqual(git("config", "user.name", "Fixture Maintainer").returncode, 0)
+            self.assertEqual(
+                git("config", "user.email", "123+fixture@users.noreply.github.com").returncode, 0,
+            )
+            enrollment = root / ".git" / "info" / "tvlink-enrollment.json"
+            enrollment.write_text(json.dumps({
+                "private_terms": ["projectpineapple"],
+                "public_ident_names": ["Fixture Maintainer"],
+            }), encoding="utf-8")
+            private_ips = (
+                ".".join(("10", "41", "52", "63")),
+                ".".join(("10", "61", "72", "83")),
+            )
+            (root / "note.txt").write_text(
+                "projectpineapple " + " ".join(private_ips) + "\n", encoding="utf-8",
+            )
+            self.assertEqual(git("add", "note.txt").returncode, 0)
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/guardrails/check.py"), "staged"],
+                cwd=root, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            with self.subTest("terms and occurrence counts"):
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr.strip().splitlines(), ["P_IP count=2", "P_TERM count=1"])
+
+            self.assertEqual(git("reset", "-q").returncode, 0)
+            self.assertEqual(git("config", "user.email", "fixture-author@tv.example").returncode, 0)
+            (root / "clean.txt").write_text("clean content\n", encoding="utf-8")
+            self.assertEqual(git("add", "clean.txt").returncode, 0)
+            identity = subprocess.run(
+                [sys.executable, str(ROOT / "tools/guardrails/check.py"), "staged"],
+                cwd=root, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            with self.subTest("commit ident"):
+                self.assertEqual(identity.returncode, 1)
+                self.assertEqual(identity.stderr.strip(), "P_IDENT count=1")
+
+            enrollment.write_text(json.dumps({"private_terms": [], "public_ident_names": []}), encoding="utf-8")
+            self.assertEqual(git("config", "user.email", "123+fixture@users.noreply.github.com").returncode, 0)
+            bootstrap = subprocess.run(
+                [sys.executable, str(ROOT / "tools/guardrails/check.py"), "staged"],
+                cwd=root, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            with self.subTest("empty bootstrap enrollment"):
+                self.assertEqual(bootstrap.returncode, 0)
+                self.assertEqual(bootstrap.stderr, "")
+
     def test_privacy_runtime_terms_hostname_user(self):
         from tools.guardrails.privacy import effective_local_terms
 
