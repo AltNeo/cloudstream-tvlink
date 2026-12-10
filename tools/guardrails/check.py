@@ -4,13 +4,13 @@
 import argparse
 import sys
 
-from index import UnmergedIndexError, read_index_entries, run_git
+from index import IndexFormatError, UnmergedIndexError, read_index_entries, run_git
 
 MODES = ("staged",)
 
 
 def selftest():
-    result = run_git(".", "config", "--global", "--get", "tvlink.selftest", check=False)
+    result = run_git(".", "config", "--get", "tvlink.selftest", check=False)
     if result.returncode == 0:
         raise RuntimeError("user Git config was not isolated")
     print("selftest: ok")
@@ -28,9 +28,15 @@ def main(argv=None):
             selftest()
         else:
             read_index_entries(".")
-    except (RuntimeError, UnmergedIndexError) as exc:
-        print(f"guardrails: {exc}", file=sys.stderr)
+    except UnmergedIndexError:
+        print("P_INDEX_UNMERGED count=1", file=sys.stderr)
         return 1
+    except IndexFormatError:
+        print("E_INDEX_FORMAT count=1", file=sys.stderr)
+        return 2
+    except (RuntimeError, OSError):
+        print("E_GIT count=1", file=sys.stderr)
+        return 2
     return 0
 
 

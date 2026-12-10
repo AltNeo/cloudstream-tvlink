@@ -9,15 +9,50 @@ import subprocess
 import sys
 
 HOOK_MODES = {"pre-commit": "staged", "commit-msg": "message", "pre-push": "pre-push"}
+MANAGED_MARKER = "# TVLINK MANAGED HOOK"
+
+
+class SetupFailure(RuntimeError):
+    def __init__(self, rule):
+        self.rule = rule
+
+
+def operation_environment():
+    env = dict(os.environ)
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_CONFIG_SYSTEM"] = os.devnull
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    for key in list(env):
+        if key in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT") or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+            env.pop(key)
+    return env
 
 
 def git(repo, *args, check=True):
-    env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-    proc = subprocess.run(["git", "-C", os.fspath(repo), *args], env=env, text=True,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        proc = subprocess.run(["git", "-C", os.fspath(repo), *args], env=operation_environment(),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as exc:
+        raise RuntimeError("git command failed") from exc
     if check and proc.returncode:
-        raise RuntimeError(proc.stderr.strip() or "git command failed")
+        raise RuntimeError("git command failed")
     return proc
+
+
+def has_configured_hooks_path(repo):
+    env = dict(os.environ)
+    try:
+        proc = subprocess.run(
+            ["git", "-C", os.fspath(repo), "config", "--show-origin", "--get-all", "core.hooksPath"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+    except OSError as exc:
+        raise RuntimeError("git config failed") from exc
+    if proc.returncode == 0:
+        return bool(proc.stdout)
+    if proc.returncode == 1:
+        return False
+    raise RuntimeError("git config failed")
 
 
 def main(argv=None):
@@ -25,54 +60,69 @@ def main(argv=None):
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2])
     args = parser.parse_args(argv)
     try:
-        repo = Path(git(args.repo, "rev-parse", "--show-toplevel").stdout.strip())
-        configured = git(repo, "config", "--path", "--get", "core.hooksPath", check=False)
-        if configured.returncode == 0:
-            raise RuntimeError("conflict: core.hooksPath is already configured")
+        repo = Path(os.fsdecode(git(args.repo, "rev-parse", "--show-toplevel").stdout).strip())
+        if has_configured_hooks_path(repo):
+            raise SetupFailure("E_HOOK_CONFIG")
         bootstrap = git(repo, "config", "--bool", "--get", "tvlink.bootstrap", check=False)
-        bootstrap_enabled = bootstrap.returncode == 0 and bootstrap.stdout.strip() == "true"
+        bootstrap_enabled = bootstrap.returncode == 0 and bootstrap.stdout.strip() == b"true"
         checker = repo / "tools/guardrails/check.py"
         if not checker.is_file():
-            raise RuntimeError("guardrails checker is missing")
+            raise SetupFailure("E_SETUP")
         listed = subprocess.run([sys.executable, str(checker), "modes"], cwd=repo,
-                                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                env=operation_environment(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if listed.returncode:
-            raise RuntimeError("checker mode inventory failed")
-        modes = set(listed.stdout.split())
+            raise SetupFailure("E_CHECKER")
+        modes = set(listed.stdout.decode("utf-8", "replace").split())
         missing = set(HOOK_MODES.values()) - modes
         if missing and not bootstrap_enabled:
-            raise RuntimeError("normal setup requires checker modes: " + ", ".join(sorted(missing)))
-        hook_dir = Path(git(repo, "rev-parse", "--git-path", "hooks").stdout.strip())
+            raise SetupFailure("E_CHECKER_MODES")
+        hook_dir = Path(os.fsdecode(git(repo, "rev-parse", "--git-path", "hooks").stdout).strip())
         if not hook_dir.is_absolute():
             hook_dir = repo / hook_dir
         selected = {hook: mode for hook, mode in HOOK_MODES.items() if mode in modes}
         expected = {}
         for hook, mode in selected.items():
             expected[hook] = ("#!/bin/sh\n"
+                              f"{MANAGED_MARKER}\n"
                               "set -eu\n"
                               "repo=$(git rev-parse --show-toplevel)\n"
-                              f"exec python3 \"$repo/tools/guardrails/check.py\" {mode}\n")
-        for hook, content in expected.items():
-            target = hook_dir / hook
-            if target.exists() and target.read_text() != content:
-                raise RuntimeError(f"conflict: existing {hook} hook differs")
-        hook_dir.mkdir(parents=True, exist_ok=True)
+                              f"exec python3 \"$repo/tools/guardrails/check.py\" {mode} \"$@\"\n")
         for hook, content in expected.items():
             target = hook_dir / hook
             if not target.exists():
-                target.write_text(content)
+                continue
+            try:
+                current = target.read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                raise SetupFailure("E_HOOK_CONFIG") from exc
+            if current != content and MANAGED_MARKER not in current:
+                raise SetupFailure("E_HOOK_CONFIG")
+        hook_dir.mkdir(parents=True, exist_ok=True)
+        for hook, content in expected.items():
+            target = hook_dir / hook
+            target.write_text(content, encoding="utf-8")
             target.chmod(0o755)
-        info = Path(git(repo, "rev-parse", "--git-path", "info").stdout.strip())
+        info = Path(os.fsdecode(git(repo, "rev-parse", "--git-path", "info").stdout).strip())
         if not info.is_absolute():
             info = repo / info
         info.mkdir(parents=True, exist_ok=True)
         enrollment = info / "tvlink-enrollment.json"
         if not enrollment.exists():
-            enrollment.write_text(json.dumps({"private_terms": [], "public_ident_names": []}, indent=2) + "\n")
+            data = (json.dumps({"private_terms": [], "public_ident_names": []}, indent=2) + "\n").encode()
+            try:
+                descriptor = os.open(enrollment, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                pass
+            else:
+                with os.fdopen(descriptor, "wb") as stream:
+                    stream.write(data)
         enrollment.chmod(0o600)
-    except (OSError, RuntimeError) as exc:
-        print(f"setup: {exc}", file=sys.stderr)
-        return 1
+    except SetupFailure as exc:
+        print(f"{exc.rule} count=1", file=sys.stderr)
+        return 2
+    except (OSError, RuntimeError):
+        print("E_SETUP count=1", file=sys.stderr)
+        return 2
     return 0
 
 
