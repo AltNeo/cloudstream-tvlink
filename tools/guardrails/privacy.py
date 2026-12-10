@@ -24,12 +24,13 @@ PRAGMA_CANDIDATE = re.compile(
     r"(?://|#|/\*|<!--)\s*tvlink-privacy-allow:\s*P_IP\s+([^\r\n]*?)(?:\*/|-->)?\s*$"
 )
 HOME_SEGMENT = "ho" + "me"
+USER_PATH_SEGMENT = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 HOME_CANDIDATE = re.compile(
-    rf"(?<![A-Za-z0-9_.-])(?:file://)?/(?:{HOME_SEGMENT}|Users|mnt/[A-Za-z]/Users)/[^/\\\s?#]+",
+    rf"(?<![A-Za-z0-9_.-])(?:file://)?/(?:{HOME_SEGMENT}|Users|root|mnt/[A-Za-z]/Users)/(?P<user>{USER_PATH_SEGMENT})",
     re.IGNORECASE,
 )
 WINDOWS_HOME_CANDIDATE = re.compile(
-    r"(?<![A-Za-z0-9_.-])(?:file://)?/?[A-Za-z]:[\\/]{1,2}(?:Users|Documents and Settings)[\\/]{1,2}[^\\/\s?#]+",
+    rf"(?<![A-Za-z0-9_.-])(?:file://)?/?[A-Za-z]:[\\/]{{1,2}}(?:Users|Documents and Settings)[\\/]{{1,2}}(?P<user>{USER_PATH_SEGMENT})",
     re.IGNORECASE,
 )
 FORBIDDEN_FILES = {
@@ -55,14 +56,19 @@ BINARY_SIGNATURES = (
     b"SQLite format 3\x00", bytes((254, 237, 254, 237)),
 )
 SECRET_LABEL_VALUE = re.compile(
-    r"(?i)\b(?:password|passwd|secret|token|api[_-]?key|access[_-]?token|client[_-]?secret)"
-    r"\b\s*[:=]\s*[\"']?([A-Za-z0-9_+/=-]{20,})"
+    r"(?i)(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|client[_-]?secret|private[_-]?key|auth)"
+    r"[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9_+/=-]{20,})"
 )
 PAIRING_PSK_VALUE = re.compile(
-    r"(?i)\b(?:tvlink|lanlink|adb)://[^\s]*?[?&;]psk=([A-Za-z0-9_+/=-]{20,})"
+    r"(?i)(?:cstvlink|tvlink|lanlink|adb)://[^\s]*?[?&;]psk=([A-Za-z0-9_+/=-]{20,})"
 )
+BEARER_AUTH_VALUE = re.compile(r"(?i)\bauthorization\s*:\s*bearer\s+([A-Za-z0-9_+/=-]{20,})")
 DEVICE_LOG_HEADER = re.compile(r"(?im)^-{3,}\s+beginning of (?:main|system|events|crash)\s*$")
+ANDROID_THREADTIME_LINE = re.compile(
+    r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+\d+\s+[VDIWEF](?:/|\s+)"
+)
 JUNIT_PROPERTY = re.compile(r"(?is)<property\b([^>]*)>")
+JUNIT_SUITE = re.compile(r"(?is)<testsuite\b([^>]*)>")
 XML_ATTRIBUTE = re.compile(r"(?i)\b([a-z_]+)\s*=\s*(['\"])(.*?)\2")
 
 def _ipv4_network(octets, prefix):
@@ -115,7 +121,10 @@ def _value_is_shaped(value):
         any(char.isdigit() for char in value),
         any(not char.isalnum() for char in value),
     )
-    return len(value) >= 20 and sum(classes) >= 3
+    return len(value) >= 20 and (
+        sum(classes) >= 3
+        or len(value) >= 32 and all(char in "0123456789abcdef" for char in value.lower())
+    )
 
 
 def _has_bmp_header(blob):
@@ -140,29 +149,58 @@ def scan_blob_signatures(content):
     key_types = (
         "RSA" + " PRIVATE KEY", "EC" + " PRIVATE KEY", "DSA" + " PRIVATE KEY",
         "PRIVATE" + " KEY", "OPENSSH" + " PRIVATE KEY",
+        "ENCRYPTED" + " PRIVATE KEY", "PGP" + " PRIVATE KEY BLOCK",
     )
     for key_type in key_types:
         begin = "-----BEGIN " + key_type + "-----"
         end = "-----END " + key_type + "-----"
-        start = text.find(begin)
-        if start < 0:
-            continue
-        body_start = start + len(begin)
-        finish = text.find(end, body_start)
-        if finish < 0:
-            continue
-        body = re.sub(r"\s", "", text[body_start:finish])
-        if len(body) >= 32 and re.fullmatch(r"[A-Za-z0-9+/=]+", body):
-            findings.append("P_SECRET")
+        start = 0
+        while True:
+            start = text.find(begin, start)
+            if start < 0:
+                break
+            body_start = start + len(begin)
+            finish = text.find(end, body_start)
+            body_end = finish if finish >= 0 else len(text)
+            lines = [line.strip() for line in text[body_start:body_end].splitlines()]
+            encoded = [
+                line for line in lines
+                if not re.match(r"(?i)^(?:proc-type|dek-info|version|comment):", line)
+                and re.fullmatch(r"[A-Za-z0-9+/=]+", line)
+            ]
+            if sum(map(len, encoded)) >= 32:
+                findings.append("P_SECRET")
+                break
+            start = body_start
+        if findings and findings[-1] == "P_SECRET":
             break
     if bytes((254, 237, 254, 237)) == blob[:4]:
         findings.append("P_SECRET")
     if any(_value_is_shaped(match.group(1)) for match in SECRET_LABEL_VALUE.finditer(text)):
         findings.append("P_SECRET")
+    if any(_value_is_shaped(match.group(1)) for match in BEARER_AUTH_VALUE.finditer(text)):
+        findings.append("P_SECRET")
     if any(_value_is_shaped(match.group(1)) for match in PAIRING_PSK_VALUE.finditer(text)):
         findings.append("P_SECRET")
     if DEVICE_LOG_HEADER.search(text):
         findings.append("P_DEVICE_LOG")
+    consecutive = 0
+    for line in text.splitlines():
+        if ANDROID_THREADTIME_LINE.match(line):
+            consecutive += 1
+            if consecutive >= 3:
+                findings.append("P_DEVICE_LOG")
+                break
+        else:
+            consecutive = 0
+    for suite_match in JUNIT_SUITE.finditer(text):
+        suite_attributes = {
+            name.casefold(): value for name, _, value in XML_ATTRIBUTE.findall(suite_match.group(1))
+        }
+        host = suite_attributes.get("hostname", "")
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{2,}", host):
+            findings.append("P_DEVICE_LOG")
+            break
     for property_match in JUNIT_PROPERTY.finditer(text):
         attributes = {name.casefold(): value for name, _, value in XML_ATTRIBUTE.findall(property_match.group(1))}
         host = attributes.get("value", "")
@@ -328,7 +366,7 @@ def _scan_addresses(path, text):
 
 
 def _email_is_allowed(match):
-    local, domain = match.group().rsplit("@", 1)
+    local, domain = match.group().strip("`").rsplit("@", 1)
     domain = domain.lower()
     if domain.endswith(".example") or domain in {
         "example.com", "example.org", "example.net", "example.invalid", "example.test",
