@@ -2,9 +2,12 @@
 
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+import getpass
 import ipaddress
+import os
 from pathlib import PurePosixPath
 import re
+import socket
 
 
 IPV4_CANDIDATE = re.compile(
@@ -396,22 +399,89 @@ def scan_text(path, content, include_signatures=True):
 
 
 def effective_local_terms(configured, runtime=None):
-    raise NotImplementedError("TVLINK-RED:privacy_runtime_terms_hostname_user")
+    require_local_terms(configured)
+    if runtime is None:
+        runtime = {}
+        try:
+            runtime["hostname"] = socket.gethostname()
+            runtime["fqdn"] = socket.getfqdn()
+        except OSError:
+            pass
+        try:
+            runtime["login"] = getpass.getuser()
+        except (OSError, KeyError):
+            pass
+        runtime["home"] = os.path.expanduser("~")
+        try:
+            from index import run_git
+            name = run_git(".", "config", "--get", "user.name", check=False)
+            email = run_git(".", "config", "--get", "user.email", check=False)
+            if name.returncode == 0:
+                runtime["git_name"] = os.fsdecode(name.stdout).strip()
+            if email.returncode == 0:
+                runtime["git_email"] = os.fsdecode(email.stdout).strip()
+        except RuntimeError:
+            pass
+        serials = [os.environ.get(key, "") for key in ("ADB_SERIAL", "ANDROID_SERIAL")]
+        runtime["adb_serials"] = [value for value in serials if value]
+    values = list(configured)
+    for key in ("hostname", "fqdn", "login", "home", "git_name"):
+        value = runtime.get(key)
+        if isinstance(value, str) and value.strip():
+            values.append(value.strip())
+    email = runtime.get("git_email", "")
+    if isinstance(email, str) and "@" in email:
+        local, domain = email.rsplit("@", 1)
+        if domain.casefold() != "users.noreply.github.com" and local.casefold() != "noreply":
+            values.append(local)
+    serials = runtime.get("adb_serials", ())
+    if isinstance(serials, str):
+        serials = (serials,)
+    values.extend(value.strip() for value in serials if isinstance(value, str) and value.strip())
+    return tuple(dict((value.casefold(), value) for value in values if isinstance(value, str) and value.strip()).values())
 
 
 def require_local_terms(terms):
-    raise NotImplementedError("TVLINK-RED:privacy_missing_terms")
+    if isinstance(terms, str):
+        terms = (terms,)
+    populated = tuple(value.strip() for value in terms if isinstance(value, str) and value.strip())
+    if not populated:
+        raise ValueError("E_TERMS")
+    return populated
 
 
 def validate_git_ident(name, email, public_names=(), trusted_bot_names=()):
-    if "noreply" in email.casefold():
-        raise NotImplementedError("TVLINK-RED:meta_display_name_in_ident_allowed")
-    raise NotImplementedError("TVLINK-RED:meta_author_email_not_noreply")
+    findings = []
+    address = email.strip().casefold()
+    local, separator, domain = address.rpartition("@")
+    github_noreply = (
+        separator
+        and domain == "users.noreply.github.com"
+        and re.fullmatch(r"(?:[0-9]+\+)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", local)
+    )
+    if not github_noreply:
+        return ("P_IDENT",)
+    allowed_names = {value.casefold() for value in (*public_names, *trusted_bot_names)}
+    if name.strip().casefold() not in allowed_names:
+        findings.append("P_IDENT_NAME")
+    return tuple(findings)
 
 
 def scan_local_terms(text, terms):
-    raise NotImplementedError("TVLINK-RED:local_terms_token_boundary")
+    value = text.decode("utf-8", "replace") if isinstance(text, bytes) else str(text)
+    folded = value.casefold()
+    for term in require_local_terms(terms):
+        needle = term.casefold()
+        if len(needle) >= 5:
+            if needle in folded:
+                return ("P_TERM",)
+        elif re.search(rf"(?<![\w ]){re.escape(needle)}(?![\w ])", folded):
+            return ("P_TERM",)
+    return ()
 
 
 def scan_text_with_local_terms(path, content, terms):
-    raise NotImplementedError("TVLINK-RED:display_name_in_content_blocked")
+    result = scan_text(path, content)
+    text = content.decode("utf-8", "replace") if isinstance(content, bytes) else str(content)
+    local_findings = scan_local_terms(path + "\n" + text, terms)
+    return ScanResult(tuple(dict.fromkeys((*result.findings, *local_findings))), result.waiver_count)
