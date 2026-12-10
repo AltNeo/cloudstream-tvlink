@@ -128,3 +128,7 @@ def check_commit(repo, commit, configured_terms, public_names=(), trusted_bot_na
         findings.update(scan_text(path_text, blob).findings)
         findings.update(scan_local_terms(blob, terms))
     return tuple(sorted(findings))
+
+
+def scan_commit_delta(repo, commit, configured_terms):
+    raise NotImplementedError("TVLINK-RED:history_cleanup_delta_passes_range_fails_introducer")

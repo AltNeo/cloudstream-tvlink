@@ -68,6 +68,37 @@ class SliceSixHistoryTests(unittest.TestCase):
         )
         self.assertEqual(result, ("P_IDENT", "P_IP"))
 
+    def test_history_cleanup_delta_passes_range_fails_introducer(self):
+        from tools.guardrails.history import check_commit, scan_commit_delta
+
+        private_ip = ".".join(("10", "111", "122", "133"))
+        boundary = self.fixture.empty_commit
+        source_tree = self.blob_tree("tools/source.txt", f"private endpoint {private_ip}\n".encode())
+        source = self.commit(source_tree, boundary, message=b"chore: fixture source\n")
+        destination_tree = self.blob_tree("tools/copied.txt", f"private endpoint {private_ip}\n".encode())
+        destination = self.commit(destination_tree, source, message=b"chore: fixture transfer\n")
+        clean_tree = self.blob_tree("tools/copied.txt", b"clean endpoint\n")
+        cleanup = self.commit(clean_tree, destination, message=b"chore: fixture cleanup\n")
+        self.assertEqual(scan_commit_delta(self.root, cleanup, ("fixture-term",)), ())
+        self.assertIn("P_IP", check_commit(self.root, destination, ("fixture-term",)))
+        self.assertIn("P_IP", check_commit(self.root, source, ("fixture-term",)))
+
+    def test_history_scrubbed_upstream_rename_passes_privacy_fails_hook_budget(self):
+        from tools.guardrails.history import scan_commit_delta
+        from tools.guardrails.budget import evaluate_upstream_hooks
+
+        private_ip = ".".join(("10", "121", "132", "143"))
+        forbidden = "upstream-private.txt"
+        upstream_tree = self.blob_tree(forbidden, f"private endpoint {private_ip}\n".encode())
+        base = self.commit(upstream_tree, self.fixture.empty_commit, message=b"docs: synthetic upstream fixture\n")
+        self.write_unused = None
+        fork_tree = self.blob_tree("tools/scrubbed.txt", b"clean endpoint\n")
+        fork_commit = self.commit(fork_tree, base, message=b"chore: fixture scrubbed move\n")
+        self.assertEqual(scan_commit_delta(self.root, fork_commit, ("fixture-term",)), ())
+        upstream_tree_id = self.git("rev-parse", base + "^{tree}").stdout.decode().strip()
+        report = evaluate_upstream_hooks(self.root, upstream_tree_id, fork_tree)
+        self.assertIn("P_BUDGET", report.findings)
+
 
 if __name__ == "__main__":
     unittest.main()
