@@ -18,6 +18,11 @@ class CiError(RuntimeError):
     pass
 
 
+def run_protected_push(repo, event_path, client=None, upstream_sha=None,
+                       fetch_objects=True, selfscan_boundary=None):
+    raise NotImplementedError("TVLINK-RED:ci_protected_push_audit")
+
+
 def evaluate_candidate_policy(repo, base_sha, head_sha, merge_sha, upstream_sha,
                               pull, comments, timeline, owner_login, public_names,
                               selfscan_boundary=None):

@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from ci import CiError, evaluate_candidate_policy, run_policy
+from ci import CiError, evaluate_candidate_policy, run_policy, run_protected_push
 
 
 class SliceEightPolicyTests(unittest.TestCase):
@@ -122,6 +122,55 @@ class SliceEightPolicyTests(unittest.TestCase):
                             merge_sha=merge, fetch_objects=False, selfscan_boundary=base,
                             owner_login=owner)
         self.assertEqual(result, {"policy_state": "success", "opus_state": "success", "head": head})
+
+    def test_ci_protected_push_uses_pre_push_checker_and_trusted_PR_metadata(self):
+        task = self.repo / "design/lanlink/tasks/T00a-fixture.md"
+        checker = self.repo / "tools/guardrails/ci.py"
+        task.parent.mkdir(parents=True, exist_ok=True)
+        checker.parent.mkdir(parents=True, exist_ok=True)
+        task.write_text("# Fixture\n\nStatus: approved\n\nScope: `tools/guardrails/**`\n", encoding="utf-8")
+        checker.write_text("trusted base checker\n", encoding="utf-8")
+        self.git("add", "design/lanlink/tasks/T00a-fixture.md", "tools/guardrails/ci.py")
+        self.git("commit", "-qm", "docs: fixture approved policy base")
+        base = self.git("rev-parse", "HEAD")
+        candidate = self.repo / "tools/guardrails/new_policy.py"
+        candidate.write_text("candidate data only\n", encoding="utf-8")
+        self.git("add", "tools/guardrails/new_policy.py")
+        self.git("commit", "-m", "feat: add candidate policy data", "-m", "TvLink-Task: T00a")
+        head = self.git("rev-parse", "HEAD")
+        tree = self.git("rev-parse", f"{head}^{{tree}}")
+        merge = subprocess.run(["git", "commit-tree", tree, "-p", base, "-p", head],
+                               cwd=self.repo, env=self.env, input=b"Merge pull request #11\n",
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout.decode().strip()
+        self.git("checkout", "-q", "--detach", base)
+        owner, created = "fixture-owner", "2026-01-01T00:00:00Z"
+        pull = {"number": 11, "state": "closed", "merged_at": "2026-01-01T00:02:00Z",
+                "merge_commit_sha": merge, "title": "Fixture policy", "body": "Clean body.",
+                "base": {"ref": "lan-mobile-control", "sha": base},
+                "head": {"sha": head}, "labels": [{"name": "opus-approved"}]}
+
+        class Client:
+            def list_closed_pulls(self, base_ref):
+                return [pull]
+
+            def list_comments(self, number):
+                return [{"body": f"Opus-Reviewed-Head: {head}",
+                         "user": {"login": owner, "type": "User"},
+                         "created_at": created, "updated_at": created}]
+
+            def list_timeline(self, number):
+                return [{"event": "labeled", "label": {"name": "opus-approved"},
+                         "actor": {"login": owner, "type": "User"},
+                         "created_at": "2026-01-01T00:01:00Z"}]
+
+        event = {"before": base, "after": merge, "ref": "refs/heads/lan-mobile-control",
+                 "repository": {"full_name": "fixture/repository"}}
+        event_path = Path(self.temporary.name) / "push-event.json"
+        event_path.write_text(__import__("json").dumps(event), encoding="utf-8")
+        result = run_protected_push(self.repo, str(event_path), client=Client(), upstream_sha=base,
+                                    fetch_objects=False, selfscan_boundary=base,
+                                    owner_login=owner, public_names=["Fixture Builder"])
+        self.assertEqual(result, {"policy_state": "success", "head": merge})
 
 
 if __name__ == "__main__":
