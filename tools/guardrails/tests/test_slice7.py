@@ -63,6 +63,13 @@ class SliceSevenPrePushTests(unittest.TestCase):
             "trusted_bot_emails": [],
         }
 
+    def run_checker(self, *args, input=b""):
+        checker = Path(__file__).resolve().parents[3] / "tools/guardrails/check.py"
+        return subprocess.run(
+            [sys.executable, str(checker), *args], cwd=self.root, env=self.env, input=input,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+
     def test_prepush_wrong_remote(self):
         from tools.guardrails.prepush import PushPolicyError, validate_push_destination
 
@@ -97,6 +104,19 @@ class SliceSevenPrePushTests(unittest.TestCase):
 
         with self.assertRaises(PushPolicyError):
             validate_enrollment(self.root, {"private_terms": ["fixture-private-term"]})
+
+    def test_prepush_cli_requires_enrollment(self):
+        result = self.run_checker("pre-push", "fixture", "https://tv.example/fork.git")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"E_TERMS count=1", result.stderr)
+
+    def test_prepush_checks_recorded_git_identity(self):
+        from tools.guardrails.prepush import RefUpdate, audit_push_updates
+
+        commit = self.commit_tree("tools/identity.txt", b"clean fixture\n", self.root_sha,
+                                  email="fixture@tv.example")
+        update = RefUpdate("refs/heads/topic", commit, "refs/heads/tvlink/topic", "0" * 40)
+        self.assertIn("P_IDENT", audit_push_updates(self.root, (update,), self.enrollment(), self.root_sha))
 
     def test_prepush_blocks_no_verify_commit(self):
         from tools.guardrails.prepush import RefUpdate, audit_push_updates
