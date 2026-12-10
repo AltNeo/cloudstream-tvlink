@@ -358,6 +358,8 @@ def main(argv=None):
                     if hook_report.findings or fork_findings or collisions:
                         return 1
             enrollment = _read_enrollment(root)
+            if args.mode == "staged" and enrollment is None and not bootstrap_enabled:
+                raise EnrollmentError
             local_terms = None
             if enrollment is not None:
                 public_names = enrollment.get("public_ident_names", [])
