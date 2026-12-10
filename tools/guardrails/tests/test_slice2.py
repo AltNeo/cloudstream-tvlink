@@ -1,4 +1,12 @@
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
+
+
+ROOT = Path(__file__).resolve().parents[3]
 
 
 class SliceTwoPrivacyTests(unittest.TestCase):
@@ -56,6 +64,42 @@ class SliceTwoPrivacyTests(unittest.TestCase):
             self.scan("src/main/res/raw/sample.txt", multiline_ip).findings,
             ("P_IP",),
         )
+
+    def test_privacy_staged_checks_changed_blobs_only(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "repo"
+            home = Path(temporary) / "home"
+            root.mkdir()
+            home.mkdir()
+            env = dict(
+                os.environ,
+                HOME=str(home),
+                GIT_CONFIG_GLOBAL=os.devnull,
+                GIT_CONFIG_SYSTEM=os.devnull,
+                GIT_CONFIG_NOSYSTEM="1",
+            )
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", *args], cwd=root, env=env, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+
+            self.assertEqual(git("init", "-q", "-b", "master").returncode, 0)
+            self.assertEqual(git("config", "user.name", "Fixture User").returncode, 0)
+            self.assertEqual(git("config", "user.email", "fixture@tv.example").returncode, 0)
+            private_ip = ".".join(("10", "8", "7", "6"))
+            (root / "old.txt").write_text(f"old endpoint: {private_ip}\n")
+            self.assertEqual(git("add", "old.txt").returncode, 0)
+            self.assertEqual(git("commit", "-qm", "chore: fixture baseline").returncode, 0)
+            (root / "new.txt").write_text("new staged content\n")
+            self.assertEqual(git("add", "new.txt").returncode, 0)
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/guardrails/check.py"), "staged"],
+                cwd=root, env=env, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_privacy_home_path_anchored(self):
         home_path = "/" + "home" + "/fixture/.config/settings"
