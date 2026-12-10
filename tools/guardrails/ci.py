@@ -303,10 +303,14 @@ def validate_task_history(repo, base_sha, head_sha):
     task_specs = {}
     for commit in commits:
         message = _git(repo, "show", "-s", "--format=%B", commit).decode("utf-8", "replace")
-        matches = re.findall(r"(?m)^TvLink-Task: (T00[abc])\s*$", message)
-        if len(matches) != 1 or not message.rstrip().splitlines()[-1].startswith("TvLink-Task:"):
+        trailer_lines = _final_trailer_block(message)
+        task_lines = [line for line in trailer_lines if line.startswith("TvLink-Task:")]
+        if len(task_lines) != 1:
             raise CiError("P_TASK")
-        task_id = matches[0]
+        match = re.fullmatch(r"TvLink-Task: (T[0-9]{2,}[a-z]?)", task_lines[0])
+        if match is None:
+            raise CiError("P_TASK")
+        task_id = match.group(1)
         spec = task_specs.get(task_id)
         if spec is None:
             spec = _approved_task_spec(repo, base_sha, task_id)
@@ -319,7 +323,21 @@ def validate_task_history(repo, base_sha, head_sha):
             path = os.fsdecode(raw_path)
             if not any(fnmatch.fnmatchcase(path, pattern) for pattern in spec):
                 raise CiError("P_SCOPE")
+            if (path == ".github/workflows/tvlink-guardrails.yml"
+                    or path.startswith("tools/guardrails/")) and task_id not in ("T00a", "T00b", "T00c"):
+                raise CiError("P_SCOPE")
     return tuple(task_specs)
+
+
+def _final_trailer_block(message):
+    lines = message.rstrip().splitlines()
+    start = len(lines)
+    for index in range(len(lines) - 1, -1, -1):
+        if re.fullmatch(r"[A-Za-z0-9-]+:\s*\S.*", lines[index]):
+            start = index
+        else:
+            break
+    return lines[start:]
 
 
 def validate_tooling_approval(repo, base_sha, head_sha, head_approved):
@@ -543,7 +561,7 @@ def selfscan_tool_history(repo, boundary, head, public_names=(), trusted_bot_nam
 
 
 def _approved_task_spec(repo, base_sha, task_id):
-    if task_id not in ("T00a", "T00b", "T00c"):
+    if not re.fullmatch(r"T[0-9]{2,}[a-z]?", task_id):
         raise CiError("P_TASK")
     names = _git(repo, "ls-tree", "-r", "--name-only", "-z", base_sha,
                  "--", "design/lanlink/tasks").split(b"\0")
