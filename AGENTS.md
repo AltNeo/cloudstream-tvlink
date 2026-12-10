@@ -20,7 +20,25 @@ This fork is published on a **public** branch. Rules for any agent (or human) wo
 - `AI-POLICY.md`: disclose AI usage in PRs, test before PRs, be able to explain every change.
 - minSdk 23 / targetSdk 36: no APIs or deps that break old Android TV boxes.
 
-## 4. Workflow
+## 4. Roles & pipeline (enforced by tooling, not by prompts)
+| Role | Model | Does | Never does |
+|---|---|---|---|
+| Orchestrator | Claude (Sonnet) | Plans, writes task specs in `design/`, dispatches, runs read-only verification, merges docs | Writes or edits code/tests/build files. Local hooks make this impossible |
+| Decider / spec author | GPT-6.2-Sol | Task specs, test plans, decisions | Ships its own decisions unreviewed |
+| Adversarial reviewer | Claude Opus | Attacks every Sol decision and every diff before merge | Implements |
+| Architecture committee | Gemini Hydrogen + GPT-6.2-Sol + Claude Opus | Any change to `ARCHITECTURE.md` decisions | |
+| Implementer | GPT-6-Luna | TDD implementation of an approved task spec | Changes the spec, skips tests |
+
+Per-task pipeline: **Sol spec + test plan → Opus attack → fixes → Luna red commit (failing tests) → Luna green commit → Opus diff review → user-flow verification on device → merge.**
+
+## 5. Engineering rules
+- **TDD:** a failing test is committed before the code that fixes it. Production code with no accompanying test change is rejected.
+- **Regression:** every bug or failed check gets a code-backed test (unit, JVM property test, or scripted user-flow) in the same or an earlier commit. No "fixed it manually".
+- **Atomic commits:** one logical change per commit, builds and tests pass at every commit, conventional prefix (`feat:`, `fix:`, `test:`, `refactor:`, `docs:`, `chore:`).
+- **User flows, not just features:** each feature ships with a scripted end-to-end flow (pair → send → control → resume → sync …) run against an Android emulator (phone) and a real TV box. Device addresses and serials come from untracked local config / environment, never from the repo.
+- **Upstream budget:** CI/tooling fails if changes outside `:lanlink`, the `tvlink` package and `design/` exceed the hook budget (§2 of the architecture doc).
+
+## 6. Workflow
 - Design first: `design/lanlink/ARCHITECTURE.md` is the source of truth. Change the doc before changing behaviour.
 - Don't start implementation phases until the owner says so.
 - Commit only when asked, on a feature branch (not `master`), with small focused commits.
