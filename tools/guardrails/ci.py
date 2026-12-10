@@ -2,6 +2,7 @@
 
 import os
 import argparse
+import fnmatch
 import json
 import re
 import subprocess
@@ -63,6 +64,80 @@ def fetch_pr_head(repo, number, expected_sha):
     return fetched
 
 
+def validate_task_history(repo, base_sha, head_sha):
+    require_history(repo, base_sha, head_sha)
+    if _git(repo, "rev-parse", "--is-shallow-repository").strip() == b"true":
+        raise CiError("E_HISTORY")
+    try:
+        commits = _git(repo, "rev-list", "--reverse", head_sha, "^" + base_sha).decode().splitlines()
+    except UnicodeError as exc:
+        raise CiError("E_HISTORY") from exc
+    if not commits:
+        raise CiError("P_TASK")
+    task_specs = {}
+    for commit in commits:
+        message = _git(repo, "show", "-s", "--format=%B", commit).decode("utf-8", "replace")
+        matches = re.findall(r"(?m)^TvLink-Task: (T00[abc])\s*$", message)
+        if len(matches) != 1 or not message.rstrip().splitlines()[-1].startswith("TvLink-Task:"):
+            raise CiError("P_TASK")
+        task_id = matches[0]
+        spec = task_specs.get(task_id)
+        if spec is None:
+            spec = _approved_task_spec(repo, base_sha, task_id)
+            task_specs[task_id] = spec
+        paths = _git(repo, "diff-tree", "--root", "--first-parent", "--no-commit-id",
+                      "--name-only", "--no-renames", "-r", "-z", commit).split(b"\0")
+        for raw_path in paths:
+            if not raw_path:
+                continue
+            path = os.fsdecode(raw_path)
+            if not any(fnmatch.fnmatchcase(path, pattern) for pattern in spec):
+                raise CiError("P_SCOPE")
+    return tuple(task_specs)
+
+
+def validate_tooling_approval(repo, base_sha, head_sha, head_approved):
+    paths = _changed_paths(repo, base_sha, head_sha)
+    if not paths:
+        raise CiError("P_SCOPE")
+    validate_task_history(repo, base_sha, head_sha)
+    protected = any(path == ".github/workflows/tvlink-guardrails.yml"
+                    or path.startswith("tools/guardrails/") for path in paths)
+    docs_enrollment = all(path.startswith(("design/lanlink/tasks/", "design/lanlink/reviews/"))
+                          for path in paths)
+    if (protected or docs_enrollment) and not head_approved:
+        raise CiError("P_TOOLING_APPROVAL")
+    return paths
+
+
+def _approved_task_spec(repo, base_sha, task_id):
+    if task_id not in ("T00a", "T00b", "T00c"):
+        raise CiError("P_TASK")
+    names = _git(repo, "ls-tree", "-r", "--name-only", "-z", base_sha,
+                 "--", "design/lanlink/tasks").split(b"\0")
+    matches = [os.fsdecode(name) for name in names if name and
+               os.path.basename(os.fsdecode(name)).startswith(task_id + "-")]
+    if len(matches) != 1:
+        raise CiError("P_TASK")
+    try:
+        text = protected_blob(repo, base_sha, matches[0]).decode("utf-8")
+    except (CiError, UnicodeError) as exc:
+        raise CiError("P_TASK") from exc
+    statuses = re.findall(r"(?m)^Status:\s*(\S+)\s*$", text)
+    scopes = re.findall(r"(?m)^Scope:\s*(.+)$", text)
+    patterns = re.findall(r"`([^`]+)`", scopes[0]) if len(scopes) == 1 else []
+    if statuses != ["approved"] or not patterns:
+        raise CiError("P_TASK")
+    return tuple(patterns)
+
+
+def _changed_paths(repo, base_sha, head_sha):
+    require_history(repo, base_sha, head_sha)
+    return tuple(os.fsdecode(path) for path in _git(
+        repo, "diff", "--name-only", "--no-renames", "-z", base_sha, head_sha,
+    ).split(b"\0") if path)
+
+
 def run_policy(repo, event_path):
     try:
         event = json.loads(open(event_path, encoding="utf-8").read())
@@ -96,11 +171,3 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
-
-def validate_task_history(repo, base_sha, head_sha):
-    raise NotImplementedError("TVLINK-RED:ci_tooling_change_requires_approved_base_scope")
-
-
-def validate_tooling_approval(repo, base_sha, head_sha, head_approved):
-    raise NotImplementedError("TVLINK-RED:ci_policy_flags_workflow_or_checker_change")
