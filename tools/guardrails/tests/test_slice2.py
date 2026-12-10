@@ -51,6 +51,11 @@ class SliceTwoPrivacyTests(unittest.TestCase):
         split_ip = "10" + " . " + "23" + " . " + "4" + " . " + "8"
         result = self.scan("src/main/res/raw/sample.txt", f"endpoint: {split_ip}")
         self.assertEqual(result.findings, ("P_IP",))
+        multiline_ip = "\n".join(("10", ".23", ".4", ".8"))
+        self.assertEqual(
+            self.scan("src/main/res/raw/sample.txt", multiline_ip).findings,
+            ("P_IP",),
+        )
 
     def test_privacy_home_path_anchored(self):
         home_path = "/" + "home" + "/fixture/.config/settings"
