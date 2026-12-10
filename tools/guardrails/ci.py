@@ -329,6 +329,10 @@ def required_app_status_passes(statuses, tested_head, context, app_id):
     return False
 
 
+def selfscan_tool_history(repo, boundary, head, public_names=()):
+    raise NotImplementedError("TVLINK-RED:selfscan_tools_tree_clean")
+
+
 def _approved_task_spec(repo, base_sha, task_id):
     if task_id not in ("T00a", "T00b", "T00c"):
         raise CiError("P_TASK")
