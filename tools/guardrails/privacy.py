@@ -522,3 +522,7 @@ def scan_text_with_local_terms(path, content, terms):
     text = content.decode("utf-8", "replace") if isinstance(content, bytes) else str(content)
     local_findings = scan_local_terms(path + "\n" + text, terms)
     return ScanResult((*result.findings, *local_findings), result.waiver_count)
+
+
+def format_local_explanations(findings, tty=False):
+    raise NotImplementedError("TVLINK-RED:privacy_explain_local_only")

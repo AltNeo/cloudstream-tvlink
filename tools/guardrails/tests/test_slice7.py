@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 class SliceSevenPrePushTests(unittest.TestCase):
@@ -158,6 +159,62 @@ class SliceSevenPrePushTests(unittest.TestCase):
         rebased = self.commit_tree("tools/task-history.txt", b"clean replacement\n", introduced)
         update = RefUpdate("refs/heads/tvlink/task", rebased, "refs/heads/tvlink/task", old)
         self.assertIn("P_IP", audit_push_updates(self.root, (update,), self.enrollment(), self.root_sha))
+
+    def make_bare_destination(self, old_sha):
+        destination = Path(self.temporary.name) / "fixture-destination.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(destination)], env=self.env, check=True)
+        self.git("push", str(destination), f"{old_sha}:refs/heads/lan-mobile-control")
+        return destination
+
+    def test_prepush_remediation_exact_lease(self):
+        from tools.guardrails.prepush import (
+            PushPolicyError, remediation_confirmation, remediate_push,
+        )
+
+        old = self.commit_tree("tools/old.txt", b"old fixture\n", self.root_sha)
+        replacement = self.commit_tree("tools/replacement.txt", b"new fixture\n", self.root_sha)
+        destination = self.make_bare_destination(old)
+        url = destination.as_uri()
+        confirmation = remediation_confirmation(url, "refs/heads/lan-mobile-control", old, replacement)
+        with patch("tools.guardrails.prepush.validate_push_destination"):
+            with self.assertRaises(PushPolicyError):
+                remediate_push(self.root, url, "refs/heads/lan-mobile-control", self.root_sha,
+                               replacement, remediation_confirmation(url, "refs/heads/lan-mobile-control", self.root_sha, replacement),
+                               self.enrollment(), self.root_sha)
+            remediate_push(self.root, url, "refs/heads/lan-mobile-control", old, replacement,
+                           confirmation, self.enrollment(), self.root_sha)
+        actual = self.git("ls-remote", url, "refs/heads/lan-mobile-control").stdout.decode().split()[0]
+        self.assertEqual(actual, replacement)
+
+    def test_prepush_remediation_rescans_history(self):
+        from tools.guardrails.prepush import (
+            PushPolicyError, remediation_confirmation, remediate_push,
+        )
+
+        old = self.commit_tree("tools/old.txt", b"old fixture\n", self.root_sha)
+        private_ip = ".".join(("10", "121", "132", "143"))
+        introduced = self.commit_tree("tools/recorded.txt", f"endpoint {private_ip}\n".encode(), self.root_sha)
+        replacement = self.commit_tree("tools/recorded.txt", b"clean endpoint\n", introduced)
+        destination = self.make_bare_destination(old)
+        url = destination.as_uri()
+        confirmation = remediation_confirmation(url, "refs/heads/lan-mobile-control", old, replacement)
+        with patch("tools.guardrails.prepush.validate_push_destination"):
+            with self.assertRaisesRegex(PushPolicyError, "P_IP"):
+                remediate_push(self.root, url, "refs/heads/lan-mobile-control", old, replacement,
+                               confirmation, self.enrollment(), self.root_sha)
+        actual = self.git("ls-remote", url, "refs/heads/lan-mobile-control").stdout.decode().split()[0]
+        self.assertEqual(actual, old)
+
+    def test_privacy_explain_local_only(self):
+        from tools.guardrails.privacy import format_local_explanations
+
+        private_ip = ".".join(("10", "131", "142", "153"))
+        findings = (("P_IP", "tools/fixture.txt", 4, private_ip),)
+        self.assertEqual(format_local_explanations(findings, tty=False), "")
+        explanation = format_local_explanations(findings, tty=True)
+        self.assertIn("tools/fixture.txt:4", explanation)
+        self.assertIn("value masked", explanation)
+        self.assertNotIn(private_ip, explanation)
 
 
 if __name__ == "__main__":

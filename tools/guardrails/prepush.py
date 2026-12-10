@@ -183,3 +183,11 @@ def audit_push_updates(repo, updates, enrollment, upstream_sha):
             ))
         findings.update(_check_budget_ledgers(repo, update.local_sha, upstream_sha))
     return tuple(sorted(findings.elements()))
+
+
+def remediation_confirmation(destination, ref, old_sha, new_sha):
+    return f"REMEDIATE {destination} {ref} {old_sha} {new_sha}"
+
+
+def remediate_push(repo, destination, ref, expected_old, replacement, confirmation, enrollment, upstream_sha):
+    raise NotImplementedError("TVLINK-RED:prepush_remediation_exact_lease")
