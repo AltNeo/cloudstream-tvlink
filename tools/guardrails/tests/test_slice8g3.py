@@ -23,6 +23,8 @@ class SliceEightG3Tests(unittest.TestCase):
         self.git("config", "user.name", "Fixture Builder")
         self.git("config", "user.email", "123+fixture@users.noreply.github.com")
         self.git("commit", "--allow-empty", "-qm", "chore: fixture root")
+        self.root = self.git("rev-parse", "HEAD")
+        self.fixture_number = 0
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -52,8 +54,10 @@ class SliceEightG3Tests(unittest.TestCase):
 
     def fixture(self, untagged_fork_commit=False, sync_only=False,
                 invalid_sync=False, ordinary_empty=False):
-        common = self.git("rev-parse", "HEAD")
-        self.git("checkout", "-qb", "upstream")
+        self.fixture_number += 1
+        common = self.root
+        self.git("checkout", "-q", "--detach", self.root)
+        self.git("checkout", "-qb", f"upstream-{self.fixture_number}")
         self.write(".github/workflows/tvlink-guardrails.yml", "name: fixture upstream workflow\n")
         upstream = self.commit([".github/workflows/tvlink-guardrails.yml"],
                                "ci: update upstream workflow", identity={
@@ -62,7 +66,7 @@ class SliceEightG3Tests(unittest.TestCase):
                                    "GIT_COMMITTER_NAME": "Upstream Maintainer",
                                    "GIT_COMMITTER_EMAIL": "maintainer@tv.example",
                                })
-        self.git("checkout", "-qb", "fork", common)
+        self.git("checkout", "-qb", f"fork-{self.fixture_number}", common)
         self.write("design/lanlink/tasks/T00a-fixture.md",
                    "# Fixture\n\nStatus: approved\n\nScope: `app/src/main/java/com/lagradost/cloudstream3/tvlink/**`\n")
         self.write("tools/guardrails/ci.py", "trusted policy fixture\n")
