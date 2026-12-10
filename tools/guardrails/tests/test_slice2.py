@@ -182,6 +182,24 @@ class SliceTwoPrivacyTests(unittest.TestCase):
             self.assertEqual(result.stderr.strip(), "P_IP count=1")
             self.assertNotIn(private_ip, result.stderr)
 
+    def test_privacy_staged_email_and_home_are_redacted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = self._new_fixture_repo(temporary)
+            email = "fixture" + "@" + "corp" + ".internal"
+            home_path = "/" + "home" + "/fixture/.config/settings"
+            (root / "contact.txt").write_text(f"contact: {email}\n")
+            (root / "settings.txt").write_text(f"path: {home_path}\n")
+            git("add", "contact.txt", "settings.txt")
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/guardrails/check.py"), "staged"],
+                cwd=root, env=env, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr.strip(), "P_EMAIL count=1\nP_HOME count=1")
+            self.assertNotIn(email, result.stderr)
+            self.assertNotIn(home_path, result.stderr)
+
     def test_privacy_staged_scans_introduced_text_not_old_lines(self):
         with tempfile.TemporaryDirectory() as temporary:
             root, env, git = self._new_fixture_repo(temporary)
