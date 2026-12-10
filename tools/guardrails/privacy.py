@@ -8,6 +8,7 @@ import os
 from pathlib import PurePosixPath
 import re
 import socket
+import subprocess
 
 
 IPV4_CANDIDATE = re.compile(
@@ -398,8 +399,39 @@ def scan_text(path, content, include_signatures=True):
     return ScanResult(tuple(findings), waivers)
 
 
+@dataclass(frozen=True)
+class LocalTermSet:
+    configured: tuple
+    runtime: tuple
+
+    def __iter__(self):
+        return iter((*self.configured, *self.runtime))
+
+    def __contains__(self, value):
+        folded = value.casefold()
+        return any(term.casefold() == folded for term in self)
+
+
+GENERIC_RUNTIME_TERMS = {"localhost", "localhost.localdomain"}
+
+
+def _git_config_value(key):
+    env = dict(os.environ)
+    for name in list(env):
+        if name in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT") or name.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+            env.pop(name)
+    try:
+        result = subprocess.run(
+            ["git", "config", "--get", key], env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, timeout=2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return os.fsdecode(result.stdout).strip() if result.returncode == 0 else ""
+
+
 def effective_local_terms(configured, runtime=None):
-    require_local_terms(configured)
+    configured = require_local_terms(configured)
     if runtime is None:
         runtime = {}
         try:
@@ -412,33 +444,29 @@ def effective_local_terms(configured, runtime=None):
         except (OSError, KeyError):
             pass
         runtime["home"] = os.path.expanduser("~")
-        try:
-            from index import run_git
-            name = run_git(".", "config", "--get", "user.name", check=False)
-            email = run_git(".", "config", "--get", "user.email", check=False)
-            if name.returncode == 0:
-                runtime["git_name"] = os.fsdecode(name.stdout).strip()
-            if email.returncode == 0:
-                runtime["git_email"] = os.fsdecode(email.stdout).strip()
-        except RuntimeError:
-            pass
+        runtime["git_name"] = _git_config_value("user.name")
+        runtime["git_email"] = _git_config_value("user.email")
         serials = [os.environ.get(key, "") for key in ("ADB_SERIAL", "ANDROID_SERIAL")]
         runtime["adb_serials"] = [value for value in serials if value]
-    values = list(configured)
+    runtime_values = []
     for key in ("hostname", "fqdn", "login", "home", "git_name"):
         value = runtime.get(key)
         if isinstance(value, str) and value.strip():
-            values.append(value.strip())
+            runtime_values.append(value.strip())
     email = runtime.get("git_email", "")
     if isinstance(email, str) and "@" in email:
         local, domain = email.rsplit("@", 1)
         if domain.casefold() != "users.noreply.github.com" and local.casefold() != "noreply":
-            values.append(local)
+            runtime_values.append(local)
     serials = runtime.get("adb_serials", ())
     if isinstance(serials, str):
         serials = (serials,)
-    values.extend(value.strip() for value in serials if isinstance(value, str) and value.strip())
-    return tuple(dict((value.casefold(), value) for value in values if isinstance(value, str) and value.strip()).values())
+    runtime_values.extend(value.strip() for value in serials if isinstance(value, str) and value.strip())
+    runtime_values = [value for value in runtime_values if value.casefold() not in GENERIC_RUNTIME_TERMS]
+    return LocalTermSet(
+        tuple(dict((value.casefold(), value) for value in configured).values()),
+        tuple(dict((value.casefold(), value) for value in runtime_values).values()),
+    )
 
 
 def require_local_terms(terms):
@@ -450,16 +478,16 @@ def require_local_terms(terms):
     return populated
 
 
-def validate_git_ident(name, email, public_names=(), trusted_bot_names=()):
+def validate_git_ident(name, email, public_names=(), trusted_bot_names=(), trusted_bot_emails=()):
     findings = []
     address = email.strip().casefold()
     local, separator, domain = address.rpartition("@")
     github_noreply = (
         separator
         and domain == "users.noreply.github.com"
-        and re.fullmatch(r"(?:[0-9]+\+)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", local)
+        and re.fullmatch(r"(?:[0-9]+\+)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\[bot\])?", local)
     )
-    if not github_noreply:
+    if not github_noreply and address not in {value.casefold() for value in trusted_bot_emails}:
         return ("P_IDENT",)
     allowed_names = {value.casefold() for value in (*public_names, *trusted_bot_names)}
     if name.strip().casefold() not in allowed_names:
@@ -470,12 +498,20 @@ def validate_git_ident(name, email, public_names=(), trusted_bot_names=()):
 def scan_local_terms(text, terms):
     value = text.decode("utf-8", "replace") if isinstance(text, bytes) else str(text)
     folded = value.casefold()
-    for term in require_local_terms(terms):
+    if isinstance(terms, LocalTermSet):
+        configured, runtime = terms.configured, terms.runtime
+    else:
+        configured, runtime = require_local_terms(terms), ()
+    for term in configured:
         needle = term.casefold()
         if len(needle) >= 5:
             if needle in folded:
                 return ("P_TERM",)
-        elif re.search(rf"(?<![\w ]){re.escape(needle)}(?![\w ])", folded):
+        elif re.search(rf"(?<![A-Za-z0-9]){re.escape(needle)}(?![A-Za-z0-9])", folded):
+            return ("P_TERM",)
+    for term in runtime:
+        needle = term.casefold()
+        if re.search(rf"(?<![A-Za-z0-9]){re.escape(needle)}(?![A-Za-z0-9])", folded):
             return ("P_TERM",)
     return ()
 
@@ -484,4 +520,4 @@ def scan_text_with_local_terms(path, content, terms):
     result = scan_text(path, content)
     text = content.decode("utf-8", "replace") if isinstance(content, bytes) else str(content)
     local_findings = scan_local_terms(path + "\n" + text, terms)
-    return ScanResult(tuple(dict.fromkeys((*result.findings, *local_findings))), result.waiver_count)
+    return ScanResult((*result.findings, *local_findings), result.waiver_count)
