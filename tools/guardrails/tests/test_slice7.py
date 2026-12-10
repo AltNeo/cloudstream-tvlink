@@ -106,6 +106,13 @@ class SliceSevenPrePushTests(unittest.TestCase):
         with self.assertRaises(PushPolicyError):
             validate_enrollment(self.root, {"private_terms": ["fixture-private-term"]})
 
+    def test_prepush_enrollment_accepts_scp_ssh_url(self):
+        from tools.guardrails.prepush import validate_enrollment
+
+        enrollment = self.enrollment()
+        enrollment["fork_url"] = "git@tv.example:fixture/fork.git"
+        self.assertEqual(validate_enrollment(self.root, enrollment), enrollment)
+
     def test_prepush_cli_requires_enrollment(self):
         result = self.run_checker("pre-push", "fixture", "https://tv.example/fork.git")
         self.assertEqual(result.returncode, 2)
