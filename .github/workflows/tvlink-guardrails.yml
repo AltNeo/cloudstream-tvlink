@@ -17,6 +17,10 @@ concurrency:
 
 jobs:
   policy:
+    outputs:
+      policy_state: ${{ steps.policy.outputs.policy_state }}
+      opus_state: ${{ steps.policy.outputs.opus_state }}
+      head_sha: ${{ steps.policy.outputs.head_sha }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out protected base policy
@@ -25,7 +29,50 @@ jobs:
           ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
       - name: Run trusted policy
+        id: policy
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_EVENT_PATH: ${{ github.event_path }}
-        run: python3 tools/guardrails/ci.py policy --event "$GITHUB_EVENT_PATH"
+        run: python3 tools/guardrails/ci.py policy --event "$GITHUB_EVENT_PATH" --output "$GITHUB_OUTPUT"
+
+  reporter:
+    needs: policy
+    if: always() && github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: tvlink-status-${{ github.event.pull_request.base.ref }}-${{ github.event.pull_request.head.sha }}
+      cancel-in-progress: false
+    environment: tvlink-status
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    steps:
+      - name: Check out protected base reporter
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+      - name: Mint status-only App token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.TVLINK_APP_ID }}
+          private-key: ${{ secrets.TVLINK_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-commit-statuses: write
+      - name: Publish trusted statuses
+        env:
+          GH_READ_TOKEN: ${{ github.token }}
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+          TVLINK_OWNER_LOGIN: ${{ vars.TVLINK_OWNER_LOGIN }}
+          POLICY_STATE: ${{ needs.policy.outputs.policy_state }}
+          OPUS_STATE: ${{ needs.policy.outputs.opus_state }}
+        run: >-
+          python3 tools/guardrails/ci.py report
+          --event "$GITHUB_EVENT_PATH"
+          --policy "$POLICY_STATE"
+          --opus "$OPUS_STATE"

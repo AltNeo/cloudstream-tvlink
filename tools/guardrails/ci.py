@@ -8,30 +8,82 @@ import json
 import re
 import subprocess
 import sys
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 
 class CiError(RuntimeError):
     pass
 
 
-def publish_statuses(client, pr_number, base_ref, tested_head, policy_state, opus_state):
-    raise NotImplementedError("TVLINK-RED:ci_status_targets_tested_head")
+class GitHubClient:
+    def __init__(self, repository, read_token, write_token=None):
+        if not isinstance(repository, str) or not re.fullmatch(r"[^/]+/[^/]+", repository):
+            raise CiError("E_CONFIG")
+        self.repository = repository
+        self.read_token = read_token
+        self.write_token = write_token or read_token
+        self.root = "https://api.github.com/repos/" + repository
 
+    def _request(self, method, endpoint, payload=None, write=False):
+        token = self.write_token if write else self.read_token
+        if not token:
+            raise CiError("E_GITHUB")
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        request = Request(self.root + endpoint, data=data, method=method, headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": "Bearer " + token,
+            "X-GitHub-Api-Version": "2022-11-28",
+            "Content-Type": "application/json",
+        })
+        try:
+            with urlopen(request, timeout=20) as response:
+                raw = response.read()
+        except (HTTPError, URLError, OSError) as exc:
+            raise CiError("E_GITHUB") from exc
+        if not raw:
+            return None
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise CiError("E_GITHUB") from exc
 
-def required_app_status_passes(statuses, tested_head, context, app_id):
-    raise NotImplementedError("TVLINK-RED:ci_status_from_actions_token_ignored")
+    def _pages(self, endpoint):
+        results = []
+        page = 1
+        while True:
+            separator = "&" if "?" in endpoint else "?"
+            batch = self._request("GET", endpoint + separator + urlencode({"per_page": 100, "page": page}))
+            if not isinstance(batch, list):
+                raise CiError("E_GITHUB")
+            results.extend(batch)
+            if len(batch) < 100:
+                return results
+            page += 1
 
+    def get_pull(self, number):
+        return self._request("GET", f"/pulls/{number}")
 
-def validate_opus_approval(head_sha, owner_login, labels, comments, timeline):
-    raise NotImplementedError("TVLINK-RED:ci_approval_stale_head_rejected")
+    def list_open_pulls(self, base_ref):
+        return self._pages("/pulls?" + urlencode({"state": "open", "base": base_ref}))
 
+    def list_comments(self, number):
+        return self._pages(f"/issues/{number}/comments")
 
-def verify_merge_envelope(repo, merge_sha, base_sha, head_sha):
-    raise NotImplementedError("TVLINK-RED:ci_merge_envelope")
+    def list_timeline(self, number):
+        return self._pages(f"/issues/{number}/timeline")
 
+    def get_repository_variable(self, name):
+        return self._request("GET", "/actions/variables/" + name)
 
-def validate_pr_text(title, body):
-    raise NotImplementedError("TVLINK-RED:ci_pr_text_privacy")
+    def list_statuses(self, sha):
+        return self._pages(f"/commits/{sha}/statuses")
+
+    def create_status(self, sha, context, state, description):
+        return self._request("POST", f"/statuses/{sha}", {
+            "context": context, "state": state, "description": description,
+        }, write=True)
 
 
 def _git(repo, *args):
@@ -231,6 +283,52 @@ def _is_owner_actor(actor, owner_login):
             and actor_type != "Bot" and not login.casefold().endswith("[bot]"))
 
 
+def publish_statuses(client, pr_number, base_ref, tested_head, policy_state, opus_state):
+    if not isinstance(tested_head, str) or not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", tested_head):
+        raise CiError("E_HEAD")
+    states = (policy_state, opus_state)
+    if any(state not in ("success", "failure", "error", "pending") for state in states):
+        raise CiError("E_STATUS")
+    contexts = ("TVLink / policy", "TVLink / opus")
+    published = []
+    for context, state in zip(contexts, states):
+        try:
+            pull = client.get_pull(pr_number)
+            matches = [item for item in client.list_open_pulls(base_ref)
+                       if item.get("state") == "open"
+                       and item.get("base", {}).get("ref") == base_ref
+                       and item.get("head", {}).get("sha") == tested_head]
+        except Exception as exc:
+            raise CiError("E_GITHUB") from exc
+        if (pull.get("state") != "open" or pull.get("base", {}).get("ref") != base_ref
+                or pull.get("head", {}).get("sha") != tested_head):
+            raise CiError("P_HEAD")
+        if len(matches) != 1 or matches[0].get("number", pr_number) != pr_number:
+            raise CiError("P_REPORT")
+        try:
+            client.create_status(sha=tested_head, context=context, state=state,
+                                 description="Trusted TVLink policy result")
+        except Exception as exc:
+            raise CiError("E_GITHUB") from exc
+        published.append((tested_head, context, state))
+    return tuple(published)
+
+
+def required_app_status_passes(statuses, tested_head, context, app_id):
+    wanted_app = str(app_id)
+    for status in statuses:
+        if not isinstance(status, dict):
+            continue
+        status_app = status.get("app_id")
+        app = status.get("app")
+        if status_app is None and isinstance(app, dict):
+            status_app = app.get("id")
+        if (status.get("sha") == tested_head and status.get("context") == context
+                and status.get("state") == "success" and str(status_app) == wanted_app):
+            return True
+    return False
+
+
 def _approved_task_spec(repo, base_sha, task_id):
     if task_id not in ("T00a", "T00b", "T00c"):
         raise CiError("P_TASK")
@@ -273,17 +371,77 @@ def run_policy(repo, event_path):
     return {"base": base_sha, "head": head_sha}
 
 
+def _event(event_path):
+    try:
+        return json.loads(open(event_path, encoding="utf-8").read())
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise CiError("E_EVENT") from exc
+
+
+def run_report(event_path, policy_state, opus_state, owner_login):
+    event = _event(event_path)
+    try:
+        pull_event = event["pull_request"]
+        repo_name = event["repository"]["full_name"]
+        number = int(event["number"])
+        head = pull_event["head"]["sha"]
+        base_ref = pull_event["base"]["ref"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise CiError("E_EVENT") from exc
+    if policy_state not in ("success", "failure") or opus_state not in ("success", "failure"):
+        raise CiError("E_STATUS")
+    client = GitHubClient(repo_name, os.environ.get("GH_READ_TOKEN"), os.environ.get("APP_TOKEN"))
+    pull = client.get_pull(number)
+    if (pull.get("state") != "open" or pull.get("head", {}).get("sha") != head
+            or pull.get("base", {}).get("ref") != base_ref):
+        raise CiError("P_HEAD")
+    try:
+        validate_opus_approval(head, owner_login, pull.get("labels", []),
+                               client.list_comments(number), client.list_timeline(number))
+    except CiError:
+        opus_state = "failure"
+    publish_statuses(client, number, base_ref, head, policy_state, opus_state)
+    return head
+
+
+def _write_outputs(path, values):
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as output:
+        for key, value in values.items():
+            output.write(f"{key}={value}\n")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("policy",))
+    parser.add_argument("mode", choices=("policy", "report"))
     parser.add_argument("--event", required=True)
+    parser.add_argument("--output")
+    parser.add_argument("--policy", default="failure")
+    parser.add_argument("--opus", default="failure")
     args = parser.parse_args(argv)
     try:
-        result = run_policy(".", args.event)
+        if args.mode == "policy":
+            result = run_policy(".", args.event)
+            _write_outputs(args.output, {
+                "head_sha": result["head"], "policy_state": "success", "opus_state": "failure",
+            })
+        else:
+            head = run_report(args.event, args.policy, args.opus,
+                              os.environ.get("TVLINK_OWNER_LOGIN", ""))
+            print(f"trusted statuses published for {head}")
+            return 0
     except CiError as exc:
         code = str(exc)
         if not re.fullmatch(r"E_[A-Z_]+", code):
             code = "E_GIT"
+        if args.mode == "policy":
+            try:
+                event = _event(args.event)
+                head = event.get("pull_request", {}).get("head", {}).get("sha", "")
+                _write_outputs(args.output, {"head_sha": head, "policy_state": "failure", "opus_state": "failure"})
+            except CiError:
+                pass
         print(f"{code} count=1", file=sys.stderr)
         return 2
     print(f"policy inputs available for {result['head']}")
