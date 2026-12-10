@@ -96,14 +96,21 @@ def main(argv=None):
                 "--no-textconv", "--name-only", "-z", "--", ":/",
             ).stdout
             changed_paths = {path for path in raw_paths.split(b"\0") if path}
-            indexed = {path: oid for _, oid, _, path in read_index_entries(root)}
+            indexed = {path: (mode, oid) for mode, oid, _, path in read_index_entries(root)}
             base_paths = _head_paths(root)
             findings = Counter()
             waivers = Counter()
             for path in sorted(changed_paths):
-                findings.update(scan_path(os.fsdecode(path), path not in base_paths))
-                oid = indexed.get(path)
-                if oid is None:
+                path_findings = scan_path(os.fsdecode(path), path not in base_paths)
+                findings.update(path_findings)
+                entry = indexed.get(path)
+                if entry is None:
+                    continue
+                mode, oid = entry
+                if mode in ("120000", "160000"):
+                    if "P_PATH" not in path_findings:
+                        findings["P_PATH"] += 1
+                if mode == "160000":
                     continue
                 blob = run_git(root, "cat-file", "blob", oid).stdout
                 segments = _introduced_segments(root, path, blob, base_paths)

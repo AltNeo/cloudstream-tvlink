@@ -36,13 +36,13 @@ FORBIDDEN_FILES = {
 }
 FORBIDDEN_DIRS = {
     ".claude", ".android", ".ssh", "shared_prefs", "databases", "no_backup",
-    "backup", "backups", "logs", "screenshots", "captures", "pairing_exports",
-    "lint-baselines", "lint_baselines",
+    "backup", "backups", "logs", "screenshots", "captures", "archives",
+    "device-dumps", "device_dumps", "pairing_exports", "lint-baselines", "lint_baselines",
 }
 FORBIDDEN_SUFFIXES = {
     ".ab", ".db", ".sqlite", ".sqlite3", ".hprof", ".apk", ".aab",
     ".jks", ".keystore", ".p12", ".pfx", ".zip", ".tar", ".tgz",
-    ".gz", ".7z", ".rar", ".pcap", ".pcapng",
+    ".gz", ".7z", ".rar", ".pcap", ".pcapng", ".bak", ".backup", ".old",
 }
 
 def _ipv4_network(octets, prefix):
@@ -79,7 +79,7 @@ def scan_path(path, is_new=False):
         or name.endswith(tuple(FORBIDDEN_SUFFIXES))
         or name.startswith("lint-baseline")
         or "screenshot" in name
-        or "pairing" in name and "export" in name
+        or any("pairing" in part and "export" in part for part in parts)
     ):
         return ("P_PATH",)
     return ()
