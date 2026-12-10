@@ -31,6 +31,7 @@ class SliceFiveBudgetTests(unittest.TestCase):
         self.git("init", "-q", "-b", "fixture")
         self.git("config", "user.name", "Fixture Builder")
         self.git("config", "user.email", "fixture@tv.example")
+        self.git("config", "tvlink.bootstrap", "true")
         self.git("commit", "--allow-empty", "-qm", "chore: fixture root")
         self.empty_commit = self.git("rev-parse", "HEAD").stdout.decode().strip()
         self.empty_tree = self.git("rev-parse", "HEAD^{tree}").stdout.decode().strip()
@@ -161,6 +162,7 @@ class SliceFiveBudgetTests(unittest.TestCase):
         self.git("add", "-A")
         fork_descendant = self.tree()
         self.git("reset", "--hard", self.empty_commit)
+        self.git("clean", "-fd")
         self.write("lanlink", b"upstream file\n")
         self.git("add", "-A")
         upstream_file = self.tree()
@@ -172,12 +174,12 @@ class SliceFiveBudgetTests(unittest.TestCase):
 
         self.git("reset", "--hard", self.empty_commit)
         self.git("clean", "-fd")
-        self.write("design/child.md", b"fork child\n")
+        self.write("design", b"fork file\n")
         self.git("add", "-A")
         fork_descendant = self.tree()
         self.git("reset", "--hard", self.empty_commit)
         self.git("clean", "-fd")
-        self.write("design", b"upstream file\n")
+        self.write("design/child.md", b"upstream child\n")
         self.git("add", "-A")
         upstream_file = self.tree()
         with self.subTest("upstream directory conflicts with fork file"):
@@ -213,7 +215,7 @@ class SliceFiveBudgetTests(unittest.TestCase):
 
         self.write("tools/fixture.py", b"initial\n")
         self.git("add", "-A")
-        base = self.empty_tree
+        base = self.tree()
         self.write("tools/fixture.py", b"updated\n")
         self.git("add", "-A")
         self.assertEqual(validate_fork_inventory(self.root, base, self.tree()), ())
@@ -272,6 +274,7 @@ class SliceFiveBudgetTests(unittest.TestCase):
             self.assertIn(b"P_BUDGET count=1", result.stderr)
 
         self.git("config", "--unset", "remote.upstream.url")
+        self.git("config", "--unset", "tvlink.bootstrap")
         missing = subprocess.run(command, cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         with self.subTest("missing canonical upstream"):
             self.assertEqual(missing.returncode, 2)

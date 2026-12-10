@@ -119,6 +119,7 @@ class SliceTwoPrivacyTests(unittest.TestCase):
             self.assertEqual(git("init", "-q", "-b", "master").returncode, 0)
             self.assertEqual(git("config", "user.name", "Fixture User").returncode, 0)
             self.assertEqual(git("config", "user.email", "fixture@tv.example").returncode, 0)
+            self.assertEqual(git("config", "tvlink.bootstrap", "true").returncode, 0)
             private_ip = ".".join(("10", "8", "7", "6"))
             (root / "old.txt").write_text(f"old endpoint: {private_ip}\n")
             self.assertEqual(git("add", "old.txt").returncode, 0)
@@ -156,6 +157,7 @@ class SliceTwoPrivacyTests(unittest.TestCase):
         git("init", "-q", "-b", "master")
         git("config", "user.name", "Fixture User")
         git("config", "user.email", "fixture@tv.example")
+        git("config", "tvlink.bootstrap", "true")
         return root, env, git
 
     def _run_staged(self, root, env):

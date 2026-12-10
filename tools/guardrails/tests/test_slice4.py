@@ -30,6 +30,7 @@ class SliceFourTermsTests(unittest.TestCase):
 
             self.assertEqual(git("init", "-q", "-b", "master").returncode, 0)
             self.assertEqual(git("config", "user.name", "Fixture Maintainer").returncode, 0)
+            self.assertEqual(git("config", "tvlink.bootstrap", "true").returncode, 0)
             self.assertEqual(
                 git("config", "user.email", "123+fixture@users.noreply.github.com").returncode, 0,
             )
