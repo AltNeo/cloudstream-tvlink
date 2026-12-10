@@ -4,70 +4,56 @@
 import argparse
 from collections import Counter
 import os
-import re
 import sys
 
 from index import IndexFormatError, UnmergedIndexError, read_index_entries, run_git
 
 MODES = ("staged",)
 ADJACENT_CONTEXT_LINES = 2
-HUNK_HEADER = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
-def _head_paths(root):
+def _head_entries(root):
     head = run_git(root, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
     if head.returncode == 1:
-        return set()
+        return {}
     if head.returncode:
         raise RuntimeError("cannot resolve HEAD")
     raw = run_git(root, "ls-tree", "-r", "-z", "--full-tree", head.stdout.strip()).stdout
-    paths = set()
+    entries = {}
     for record in raw.split(b"\0"):
         if not record:
             continue
         try:
-            _, path = record.split(b"\t", 1)
+            header, path = record.split(b"\t", 1)
+            mode, object_type, oid = header.split(b" ", 2)
         except ValueError as exc:
             raise RuntimeError("invalid tree entry") from exc
-        paths.add(path)
-    return paths
+        entries[path] = (mode.decode("ascii"), object_type.decode("ascii"), oid.decode("ascii"))
+    return entries
 
 
-def _added_ranges(patch, line_count):
-    ranges = []
-    for line in patch.splitlines():
-        match = HUNK_HEADER.match(line)
-        if not match:
-            continue
-        start = int(match.group(1))
-        count = int(match.group(2) or b"1")
-        if count == 0:
-            continue
-        first = max(0, start - 1 - ADJACENT_CONTEXT_LINES)
-        last = min(line_count, start - 1 + count + ADJACENT_CONTEXT_LINES)
-        if first < last:
-            ranges.append((first, last))
-    merged = []
-    for first, last in sorted(ranges):
-        if merged and first <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], last))
+def _introduced_segments(root, path, blob, head_entries):
+    from privacy import _raw_lf_lines, raw_line_changes
+
+    previous = head_entries.get(path)
+    if previous is None:
+        added, _, _ = raw_line_changes(b"", blob)
+        return (blob,), added, 0
+    _, object_type, old_oid = previous
+    if object_type != "blob":
+        return (), 0, 0
+    old_blob = run_git(root, "cat-file", "blob", old_oid).stdout
+    added, deleted, ranges = raw_line_changes(old_blob, blob)
+    lines = _raw_lf_lines(blob)
+    expanded = []
+    for first, last in ranges:
+        first = max(0, first - ADJACENT_CONTEXT_LINES)
+        last = min(len(lines), last + ADJACENT_CONTEXT_LINES)
+        if expanded and first <= expanded[-1][1]:
+            expanded[-1] = (expanded[-1][0], max(expanded[-1][1], last))
         else:
-            merged.append((first, last))
-    return merged
-
-
-def _introduced_segments(root, path, blob, head_paths):
-    if path not in head_paths:
-        return (blob,)
-    text = blob.decode("utf-8", "replace")
-    lines = text.split("\n")
-    pathspec = ":(top,literal)" + os.fsdecode(path)
-    patch = run_git(
-        root, "diff", "--cached", "--no-renames", "--no-ext-diff", "--text",
-        "--no-textconv", "--unified=0", "--", pathspec,
-    ).stdout
-    ranges = _added_ranges(patch, len(lines))
-    return tuple("\n".join(lines[first:last]) for first, last in ranges)
+            expanded.append((first, last))
+    return tuple(b"\n".join(lines[first:last]) for first, last in expanded), added, deleted
 
 
 def selftest():
@@ -88,7 +74,7 @@ def main(argv=None):
         if args.mode == "selftest":
             selftest()
         else:
-            from privacy import scan_path, scan_text
+            from privacy import is_opaque_binary, scan_path, scan_text
 
             root = run_git(".", "rev-parse", "--show-toplevel").stdout.strip()
             raw_paths = run_git(
@@ -97,15 +83,15 @@ def main(argv=None):
             ).stdout
             changed_paths = {path for path in raw_paths.split(b"\0") if path}
             indexed = {path: (mode, oid) for mode, oid, _, path in read_index_entries(root)}
-            base_paths = _head_paths(root)
+            head_entries = _head_entries(root)
             findings = Counter()
             waivers = Counter()
             for path in sorted(changed_paths):
-                path_findings = scan_path(os.fsdecode(path), path not in base_paths)
-                findings.update(path_findings)
                 entry = indexed.get(path)
                 if entry is None:
                     continue
+                path_findings = scan_path(os.fsdecode(path), path not in head_entries)
+                findings.update(path_findings)
                 mode, oid = entry
                 if mode in ("120000", "160000"):
                     if "P_PATH" not in path_findings:
@@ -113,7 +99,13 @@ def main(argv=None):
                 if mode == "160000":
                     continue
                 blob = run_git(root, "cat-file", "blob", oid).stdout
-                segments = _introduced_segments(root, path, blob, base_paths)
+                if is_opaque_binary(blob):
+                    if "P_PATH" not in path_findings:
+                        findings["P_PATH"] += 1
+                    continue
+                segments, added_lines, _ = _introduced_segments(root, path, blob, head_entries)
+                if not added_lines:
+                    continue
                 for segment in segments:
                     result = scan_text(os.fsdecode(path), segment)
                     findings.update(result.findings)

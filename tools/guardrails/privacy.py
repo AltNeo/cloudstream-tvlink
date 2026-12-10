@@ -1,6 +1,7 @@
 """Portable, redacted text checks used by staged and history policies."""
 
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 import ipaddress
 from pathlib import PurePosixPath
 import re
@@ -33,6 +34,7 @@ WINDOWS_HOME_CANDIDATE = re.compile(
 )
 FORBIDDEN_FILES = {
     "local.properties", "gradle.properties", "google-services.json", "known_hosts",
+    ".netrc", ".gitmodules", "keystore.properties", "signing.properties",
 }
 FORBIDDEN_DIRS = {
     ".claude", ".android", ".ssh", "shared_prefs", "databases", "no_backup",
@@ -43,7 +45,15 @@ FORBIDDEN_SUFFIXES = {
     ".ab", ".db", ".sqlite", ".sqlite3", ".hprof", ".apk", ".aab",
     ".jks", ".keystore", ".p12", ".pfx", ".zip", ".tar", ".tgz",
     ".gz", ".7z", ".rar", ".pcap", ".pcapng", ".bak", ".backup", ".old",
+    ".log", ".pem", ".key", ".p8", ".jar", ".aar",
 }
+SSH_KEY_NAME = re.compile(r"^id_(?:rsa|ed25519|ecdsa|dsa)(?:$|[._-])")
+SCREENSHOT_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".heic"}
+BINARY_SIGNATURES = (
+    bytes((137, 80, 78, 71, 13, 10, 26, 10)), b"\xff\xd8\xff", b"GIF87a", b"GIF89a",
+    b"BM", b"%PDF-", b"PK\x03\x04", b"\x1f\x8b", b"\x7fELF", b"\xca\xfe\xba\xbe",
+    b"SQLite format 3\x00",
+)
 
 def _ipv4_network(octets, prefix):
     address = int.from_bytes(bytes(octets), "big")
@@ -69,20 +79,67 @@ def scan_path(path, is_new=False):
     normalized = path.replace("\\", "/")
     parts = tuple(part.casefold() for part in PurePosixPath(normalized).parts)
     name = parts[-1] if parts else ""
-    if (
+    findings = list(scan_text("path-value", normalized).findings)
+    forbidden = (
         (is_new and name == ".gitattributes")
         or name in FORBIDDEN_FILES
         or name.startswith(".env")
         or name.startswith("adbkey")
-        or name.startswith("id_")
+        or SSH_KEY_NAME.match(name) is not None
         or any(part in FORBIDDEN_DIRS for part in parts)
         or name.endswith(tuple(FORBIDDEN_SUFFIXES))
+        or name.startswith("credentials") and name.endswith(".json")
         or name.startswith("lint-baseline")
-        or "screenshot" in name
+        or "screenshot" in name and PurePosixPath(name).suffix in SCREENSHOT_SUFFIXES
         or any("pairing" in part and "export" in part for part in parts)
-    ):
-        return ("P_PATH",)
-    return ()
+    )
+    if forbidden:
+        findings.append("P_PATH")
+    return tuple(findings)
+
+
+def _raw_lf_lines(blob):
+    if not blob:
+        return []
+    lines = blob.split(b"\n")
+    if blob.endswith(b"\n"):
+        lines.pop()
+    return lines
+
+
+def raw_line_changes(before, after):
+    """Count added/deleted LF-delimited lines and return added line ranges."""
+    old_lines = _raw_lf_lines(before)
+    new_lines = _raw_lf_lines(after)
+    added = deleted = 0
+    ranges = []
+    matcher = SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    for tag, old_start, old_end, new_start, new_end in matcher.get_opcodes():
+        if tag in ("insert", "replace"):
+            added += new_end - new_start
+            if new_start < new_end:
+                ranges.append((new_start, new_end))
+        if tag in ("delete", "replace"):
+            deleted += old_end - old_start
+    return added, deleted, ranges
+
+
+def raw_line_delta(before, after):
+    added, deleted, _ = raw_line_changes(before, after)
+    return added, deleted
+
+
+def is_opaque_binary(blob):
+    if not blob:
+        return False
+    if any(blob.startswith(signature) for signature in BINARY_SIGNATURES):
+        return True
+    try:
+        blob.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    controls = sum(byte < 32 and byte not in (9, 10, 12, 13) or byte == 127 for byte in blob)
+    return controls / len(blob) >= 0.05
 
 
 def _is_test_path(path):
