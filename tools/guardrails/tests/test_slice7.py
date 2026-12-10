@@ -118,6 +118,18 @@ class SliceSevenPrePushTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn(b"E_TERMS count=1", result.stderr)
 
+    def test_staged_missing_enrollment_fails_closed_outside_bootstrap(self):
+        self.git("config", "remote.upstream.url", "https://github.com/recloudstream/cloudstream.git")
+        self.git("update-ref", "refs/remotes/upstream/master", self.root_sha)
+
+        normal = self.run_checker("staged")
+        self.assertEqual(normal.returncode, 2)
+        self.assertEqual(normal.stderr, b"E_TERMS count=1\n")
+
+        self.git("config", "tvlink.bootstrap", "true")
+        bootstrap = self.run_checker("staged")
+        self.assertEqual(bootstrap.returncode, 0, bootstrap.stderr.decode("utf-8", "replace"))
+
     def test_prepush_checks_recorded_git_identity(self):
         from tools.guardrails.prepush import RefUpdate, audit_push_updates
 
