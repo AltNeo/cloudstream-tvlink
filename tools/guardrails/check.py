@@ -12,7 +12,7 @@ import sys
 
 from index import IndexFormatError, UnmergedIndexError, read_index_entries, run_git
 
-MODES = ("staged", "message", "commit", "range", "legacy")
+MODES = ("staged", "message", "commit", "range", "legacy", "pre-push")
 ADJACENT_CONTEXT_LINES = 2
 
 
@@ -148,7 +148,7 @@ def selftest():
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("selftest", "staged", "modes", "message", "legacy", "commit", "range"))
+    parser.add_argument("mode", choices=("selftest", "staged", "modes", "message", "legacy", "commit", "range", "pre-push"))
     parser.add_argument("operands", nargs="*")
     args = parser.parse_args(argv)
     if args.mode == "modes":
@@ -251,6 +251,34 @@ def main(argv=None):
                     error = "E_GIT"
                 print(f"{error} count=1", file=sys.stderr)
                 return 2
+            for finding, count in Counter(findings).items():
+                print(f"{finding} count={count}", file=sys.stderr)
+            return 1 if findings else 0
+        elif args.mode == "pre-push":
+            from prepush import (
+                PushPolicyError, audit_push_updates, fetch_upstream_snapshot,
+                parse_ref_records, validate_enrollment, validate_push_destination,
+            )
+            if len(args.operands) != 2:
+                print("E_USAGE count=1", file=sys.stderr)
+                return 2
+            root = os.fsdecode(run_git(".", "rev-parse", "--show-toplevel").stdout).strip()
+            enrollment = _read_enrollment(root)
+            if enrollment is None:
+                print("E_TERMS count=1", file=sys.stderr)
+                return 2
+            try:
+                enrollment = validate_enrollment(root, enrollment)
+                validate_push_destination(args.operands[1], enrollment["fork_url"])
+                updates = parse_ref_records(sys.stdin.buffer.read())
+                upstream_sha = fetch_upstream_snapshot(root)
+                findings = audit_push_updates(root, updates, enrollment, upstream_sha)
+            except PushPolicyError as exc:
+                code = str(exc)
+                if not re.fullmatch(r"[PE]_[A-Z_]+", code):
+                    code = "E_GIT"
+                print(f"{code} count=1", file=sys.stderr)
+                return 1 if code.startswith("P_") else 2
             for finding, count in Counter(findings).items():
                 print(f"{finding} count={count}", file=sys.stderr)
             return 1 if findings else 0
