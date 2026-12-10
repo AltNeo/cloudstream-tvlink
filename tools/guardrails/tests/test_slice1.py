@@ -81,6 +81,17 @@ class SliceOneTests(unittest.TestCase):
         path.write_text("unstaged\n")
         self.assertEqual(read_index_file(self.repo, "tracked.txt"), b"staged\n")
 
+    def test_index_file_uses_lexical_symlink_path(self):
+        from tools.guardrails.index import read_index_file
+
+        target = self.repo / "tracked.txt"
+        target.write_text("staged target contents\n")
+        git(self.repo, "add", "tracked.txt")
+        alias = self.repo / "alias.txt"
+        alias.symlink_to("tracked.txt")
+        git(self.repo, "add", "alias.txt")
+        self.assertEqual(read_index_file(self.repo, "alias.txt"), b"tracked.txt")
+
     def test_index_unmerged(self):
         from tools.guardrails.index import read_index_file, UnmergedIndexError
 
