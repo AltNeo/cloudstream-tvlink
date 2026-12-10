@@ -13,6 +13,10 @@ class CiError(RuntimeError):
     pass
 
 
+def validate_opus_approval(head_sha, owner_login, labels, comments, timeline):
+    raise NotImplementedError("TVLINK-RED:ci_approval_stale_head_rejected")
+
+
 def verify_merge_envelope(repo, merge_sha, base_sha, head_sha):
     raise NotImplementedError("TVLINK-RED:ci_merge_envelope")
 
