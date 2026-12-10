@@ -779,7 +779,7 @@ def _event(event_path):
         raise CiError("E_EVENT") from exc
 
 
-def run_report(event_path, policy_state, opus_state, owner_login):
+def run_report(event_path, policy_state, opus_state, owner_login, tested_head=None):
     event = _event(event_path)
     try:
         pull_event = event["pull_request"]
@@ -789,6 +789,10 @@ def run_report(event_path, policy_state, opus_state, owner_login):
         base_ref = pull_event["base"]["ref"]
     except (KeyError, TypeError, ValueError) as exc:
         raise CiError("E_EVENT") from exc
+    if (not isinstance(tested_head, str)
+            or not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", tested_head)
+            or tested_head.casefold() != head.casefold()):
+        raise CiError("P_HEAD")
     if policy_state not in ("success", "failure") or opus_state not in ("success", "failure"):
         raise CiError("E_STATUS")
     client = GitHubClient(repo_name, os.environ.get("GH_READ_TOKEN"), os.environ.get("APP_TOKEN"))
@@ -819,6 +823,7 @@ def main(argv=None):
     parser.add_argument("--event")
     parser.add_argument("--boundary")
     parser.add_argument("--head")
+    parser.add_argument("--tested-head")
     parser.add_argument("--output")
     parser.add_argument("--policy", default="failure")
     parser.add_argument("--opus", default="failure")
@@ -856,7 +861,8 @@ def main(argv=None):
                 return 1 if code.startswith("P_") else 2
         elif args.mode == "report":
             head = run_report(args.event, args.policy, args.opus,
-                              os.environ.get("TVLINK_OWNER_LOGIN", ""))
+                              os.environ.get("TVLINK_OWNER_LOGIN", ""),
+                              tested_head=args.tested_head)
             print(f"trusted statuses published for {head}")
             return 0
     except CiError as exc:
