@@ -146,6 +146,16 @@ class SliceSixHistoryTests(unittest.TestCase):
         self.assertIn(b"P_IP count=1", result.stderr)
         self.assertNotIn(private_ip.encode(), result.stderr)
 
+    def test_message_entrypoint_scans_privacy_terms(self):
+        self.enroll_checker()
+        private_ip = ".".join(("10", "201", "212", "223"))
+        message = self.root / ".git" / "message-fixture"
+        message.write_text(f"chore: fixture {private_ip}\n", encoding="utf-8")
+        result = self.run_checker("message", str(message))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"P_IP count=1", result.stderr)
+        self.assertNotIn(private_ip.encode(), result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
