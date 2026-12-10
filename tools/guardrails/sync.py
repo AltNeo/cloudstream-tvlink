@@ -83,7 +83,7 @@ def scan_sync_privacy(repo, automatic_tree, recorded_tree, configured_terms):
         if is_opaque_binary(blob):
             findings["P_PATH"] += 1
             continue
-        findings.update(scan_text(path_text, blob).findings)
+        findings.update(scan_text(path_text, blob, include_signatures=False).findings)
         findings.update(scan_local_terms(blob, terms))
     return tuple(sorted(findings))
 

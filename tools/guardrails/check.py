@@ -188,20 +188,19 @@ def main(argv=None):
                 print("E_TERMS count=1", file=sys.stderr)
                 return 2
             remote = run_git(".", "config", "--get", "remote.upstream.url", check=False)
-            if remote.returncode != 0 or remote.stdout.decode("utf-8", "replace").strip().rstrip("/") not in (
+            if remote.returncode != 0 or remote.stdout.decode("utf-8", "replace").strip().rstrip("/").casefold() not in (
                 "https://github.com/recloudstream/cloudstream.git",
                 "https://github.com/recloudstream/cloudstream",
             ):
                 print("E_BASE count=1", file=sys.stderr)
                 return 2
             upstream = run_git(".", "rev-parse", "--verify", "--quiet", "refs/remotes/upstream/master", check=False)
-            head = run_git(".", "rev-parse", "--verify", "--quiet", "HEAD", check=False)
-            if upstream.returncode or head.returncode:
+            if upstream.returncode:
                 print("E_BASE count=1", file=sys.stderr)
                 return 2
             try:
                 legacy_findings = scan_legacy_history(
-                    ".", args.operands[0], head.stdout.strip().decode(), upstream.stdout.strip().decode(),
+                    ".", args.operands[0], args.operands[0], upstream.stdout.strip().decode(),
                     enrollment["private_terms"], enrollment.get("public_ident_names", ()),
                     enrollment.get("trusted_bot_names", ()), enrollment.get("trusted_bot_emails", ()),
                 )
@@ -222,7 +221,7 @@ def main(argv=None):
                 return 2
             remote = run_git(".", "config", "--get", "remote.upstream.url", check=False)
             upstream = run_git(".", "rev-parse", "--verify", "--quiet", "refs/remotes/upstream/master", check=False)
-            if remote.returncode or remote.stdout.decode("utf-8", "replace").strip().rstrip("/") not in (
+            if remote.returncode or remote.stdout.decode("utf-8", "replace").strip().rstrip("/").casefold() not in (
                 "https://github.com/recloudstream/cloudstream.git",
                 "https://github.com/recloudstream/cloudstream",
             ) or upstream.returncode:
@@ -245,6 +244,9 @@ def main(argv=None):
                     )
             except (HistoryError, RuntimeError) as exc:
                 error = str(exc)
+                if error in ("P_MERGE", "P_MESSAGE"):
+                    print(f"{error} count=1", file=sys.stderr)
+                    return 1
                 if not re.fullmatch(r"E_[A-Z_]+", error):
                     error = "E_GIT"
                 print(f"{error} count=1", file=sys.stderr)
@@ -259,6 +261,7 @@ def main(argv=None):
             )
 
             root = os.fsdecode(run_git(".", "rev-parse", "--show-toplevel").stdout).strip()
+            preloaded_index = read_index_entries(root) if args.mode == "staged" else None
             if args.mode == "staged":
                 from budget import (
                     BudgetError, evaluate_upstream_hooks, find_upstream_collisions,
@@ -303,7 +306,7 @@ def main(argv=None):
                 "--no-textconv", "--name-only", "-z", "--", ":/",
             ).stdout
             changed_paths = {path for path in raw_paths.split(b"\0") if path}
-            indexed = {path: (mode, oid) for mode, oid, _, path in read_index_entries(root)}
+            indexed = {path: (mode, oid) for mode, oid, _, path in preloaded_index}
             head_entries = _head_entries(root)
             findings = Counter()
             waivers = Counter()
