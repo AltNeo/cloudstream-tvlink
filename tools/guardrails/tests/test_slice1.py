@@ -198,7 +198,7 @@ class SliceOneTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         hookdir = self.repo / ".git/hooks"
         self.assertTrue(os.access(hookdir / "pre-commit", os.X_OK))
-        self.assertFalse((hookdir / "commit-msg").exists())
+        self.assertTrue(os.access(hookdir / "commit-msg", os.X_OK))
         self.assertFalse((hookdir / "pre-push").exists())
         self.assertEqual(stat.S_IMODE((self.repo / ".git/info/tvlink-enrollment.json").stat().st_mode), 0o600)
         self.assertEqual(run_setup(self.repo).returncode, 0)
