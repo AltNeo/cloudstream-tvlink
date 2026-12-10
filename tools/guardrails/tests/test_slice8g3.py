@@ -4,7 +4,10 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import ast
+import inspect
 
+import ci
 from ci import CiError, run_policy, run_protected_push
 
 
@@ -35,35 +38,52 @@ class SliceEightG3Tests(unittest.TestCase):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(value, encoding="utf-8")
 
-    def commit(self, paths, subject, trailer=None):
+    def commit(self, paths, subject, trailer=None, identity=None):
         self.git("add", *paths)
         message = subject + ("\n\n" + trailer + "\n" if trailer else "\n")
         message_path = Path(self.temporary.name) / "message.txt"
         message_path.write_text(message, encoding="utf-8")
-        self.git("commit", "-F", str(message_path))
+        environment = dict(self.env, **(identity or {}))
+        result = subprocess.run(["git", "commit", "-F", str(message_path)],
+                                cwd=self.repo, env=environment,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
         return self.git("rev-parse", "HEAD")
 
-    def fixture(self, untagged_fork_commit=False):
+    def fixture(self, untagged_fork_commit=False, sync_only=False,
+                invalid_sync=False, ordinary_empty=False):
         common = self.git("rev-parse", "HEAD")
         self.git("checkout", "-qb", "upstream")
         self.write(".github/workflows/tvlink-guardrails.yml", "name: fixture upstream workflow\n")
         upstream = self.commit([".github/workflows/tvlink-guardrails.yml"],
-                               "ci: update upstream workflow")
+                               "ci: update upstream workflow", identity={
+                                   "GIT_AUTHOR_NAME": "Upstream Maintainer",
+                                   "GIT_AUTHOR_EMAIL": "maintainer@tv.example",
+                                   "GIT_COMMITTER_NAME": "Upstream Maintainer",
+                                   "GIT_COMMITTER_EMAIL": "maintainer@tv.example",
+                               })
         self.git("checkout", "-qb", "fork", common)
         self.write("design/lanlink/tasks/T00a-fixture.md",
                    "# Fixture\n\nStatus: approved\n\nScope: `app/src/main/java/com/lagradost/cloudstream3/tvlink/**`\n")
         self.write("tools/guardrails/ci.py", "trusted policy fixture\n")
         base = self.commit(["design/lanlink/tasks/T00a-fixture.md", "tools/guardrails/ci.py"],
                            "docs: fixture trusted policy base")
-        self.write("app/src/main/java/com/lagradost/cloudstream3/tvlink/Feature.kt", "package fixture\n")
-        task = self.commit(["app/src/main/java/com/lagradost/cloudstream3/tvlink/Feature.kt"],
-                           "feat: add fixture feature", "TvLink-Task: T00a")
+        if sync_only:
+            task = base
+        elif ordinary_empty:
+            self.git("commit", "--allow-empty", "-m", "chore: empty fixture", "-m", "TvLink-Task: T00a")
+            task = self.git("rev-parse", "HEAD")
+        else:
+            self.write("app/src/main/java/com/lagradost/cloudstream3/tvlink/Feature.kt", "package fixture\n")
+            task = self.commit(["app/src/main/java/com/lagradost/cloudstream3/tvlink/Feature.kt"],
+                               "feat: add fixture feature", "TvLink-Task: T00a")
         if untagged_fork_commit:
             self.write("app/src/main/java/com/lagradost/cloudstream3/tvlink/Other.kt", "package fixture\n")
             task = self.commit(["app/src/main/java/com/lagradost/cloudstream3/tvlink/Other.kt"],
                                "feat: untagged fork change")
         automatic = self.git("merge-tree", "--write-tree", task, upstream).splitlines()[0]
-        sync_message = f"chore: sync upstream {upstream}\n\nTvLink-Task: T00a\n"
+        subject = f"chore: sync upstream {upstream}" if not invalid_sync else f"fix: invalid sync {upstream}"
+        sync_message = f"{subject}\n\nTvLink-Task: T00a\n"
         sync = subprocess.run(["git", "commit-tree", automatic, "-p", task, "-p", upstream],
                               cwd=self.repo, env=self.env, input=sync_message.encode(),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout.decode().strip()
@@ -130,6 +150,32 @@ class SliceEightG3Tests(unittest.TestCase):
                             merge_sha=merge, fetch_objects=False,
                             selfscan_boundary=base, owner_login=owner)
         self.assertEqual(result.get("error"), "P_TASK")
+
+    def test_ci_clean_sync_only_pr_passes_but_empty_or_invalid_sync_fails(self):
+        base, upstream, _, merge, event, _, client, owner = self.fixture(sync_only=True)
+        result = run_policy(self.repo, str(event), client=client, upstream_sha=upstream,
+                            merge_sha=merge, fetch_objects=False,
+                            selfscan_boundary=base, owner_login=owner)
+        self.assertEqual(result["policy_state"], "success")
+
+        base, upstream, _, merge, event, _, client, owner = self.fixture(ordinary_empty=True)
+        empty = run_policy(self.repo, str(event), client=client, upstream_sha=upstream,
+                           merge_sha=merge, fetch_objects=False,
+                           selfscan_boundary=base, owner_login=owner)
+        self.assertEqual(empty.get("error"), "P_SCOPE")
+
+        base, upstream, _, merge, event, _, client, owner = self.fixture(sync_only=True, invalid_sync=True)
+        invalid = run_policy(self.repo, str(event), client=client, upstream_sha=upstream,
+                             merge_sha=merge, fetch_objects=False,
+                             selfscan_boundary=base, owner_login=owner)
+        self.assertIn(invalid.get("error"), ("P_MERGE", "P_MESSAGE"))
+
+    def test_ci_protected_push_red_stub_is_removed(self):
+        source_path = Path(inspect.getfile(ci))
+        tree = ast.parse(source_path.read_text(encoding="utf-8"))
+        definitions = [node for node in tree.body
+                       if isinstance(node, ast.FunctionDef) and node.name == "run_protected_push"]
+        self.assertEqual(len(definitions), 1)
 
 
 if __name__ == "__main__":
