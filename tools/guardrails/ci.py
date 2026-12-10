@@ -18,12 +18,6 @@ class CiError(RuntimeError):
     pass
 
 
-def run_protected_push(repo, event_path, client=None, upstream_sha=None,
-                       fetch_objects=True, selfscan_boundary=None, owner_login=None,
-                       public_names=()):
-    raise NotImplementedError("TVLINK-RED:ci_protected_push_audit")
-
-
 def evaluate_candidate_policy(repo, base_sha, head_sha, merge_sha, upstream_sha,
                               pull, comments, timeline, owner_login, public_names,
                               selfscan_boundary=None):
@@ -47,7 +41,8 @@ def evaluate_candidate_policy(repo, base_sha, head_sha, merge_sha, upstream_sha,
     if findings:
         raise CiError(findings[0])
     boundary = selfscan_boundary or "cbc7145bc9c99f11353058670aa4f474961c5bde"
-    scan_findings = selfscan_tool_history(repo, boundary, head_sha, public_names)
+    scan_findings = selfscan_tool_history(repo, boundary, head_sha, public_names,
+                                          upstream_sha=upstream_sha)
     if scan_findings:
         raise CiError(scan_findings[0])
     return {"policy_state": "success", "opus_state": opus_state, "head": head_sha}
@@ -368,14 +363,27 @@ def _final_trailer_block(message):
 
 
 def validate_tooling_approval(repo, base_sha, head_sha, head_approved, upstream_sha=None):
-    paths = (_task_changed_paths(repo, base_sha, head_sha, upstream_sha)
-             if upstream_sha else _changed_paths(repo, base_sha, head_sha))
-    if not paths:
-        raise CiError("P_SCOPE")
-    validate_task_history(repo, base_sha, head_sha, upstream_sha)
+    if upstream_sha:
+        validate_task_history(repo, base_sha, head_sha, upstream_sha)
+        paths = _task_changed_paths(repo, base_sha, head_sha, upstream_sha)
+        if not paths:
+            commits = _task_history_commits(repo, base_sha, head_sha, upstream_sha)
+            sync_only = bool(commits)
+            for commit in commits:
+                parents = _git(repo, "rev-list", "--parents", "-n", "1", commit).decode().split()
+                if len(parents) != 3 or _task_commit_paths(repo, commit, upstream_sha):
+                    sync_only = False
+                    break
+            if not sync_only:
+                raise CiError("P_SCOPE")
+    else:
+        paths = _changed_paths(repo, base_sha, head_sha)
+        if not paths:
+            raise CiError("P_SCOPE")
+        validate_task_history(repo, base_sha, head_sha)
     protected = any(path == ".github/workflows/tvlink-guardrails.yml"
                     or path.startswith("tools/guardrails/") for path in paths)
-    docs_enrollment = all(path.startswith(("design/lanlink/tasks/", "design/lanlink/reviews/"))
+    docs_enrollment = bool(paths) and all(path.startswith(("design/lanlink/tasks/", "design/lanlink/reviews/"))
                           for path in paths)
     if (protected or docs_enrollment) and not head_approved:
         raise CiError("P_TOOLING_APPROVAL")
@@ -537,7 +545,7 @@ def required_app_status_passes(statuses, tested_head, context, app_id):
 
 
 def selfscan_tool_history(repo, boundary, head, public_names=(), trusted_bot_names=("GitHub",),
-                          trusted_bot_emails=("noreply@github.com",)):
+                          trusted_bot_emails=("noreply@github.com",), upstream_sha=None):
     require_history(repo, boundary, head)
     if _git(repo, "rev-parse", "--is-shallow-repository").strip() == b"true":
         raise CiError("E_HISTORY")
@@ -546,7 +554,11 @@ def selfscan_tool_history(repo, boundary, head, public_names=(), trusted_bot_nam
     if ancestor.returncode:
         raise CiError("E_HISTORY")
     try:
-        commits = _git(repo, "rev-list", "--reverse", "--topo-order", head, "^" + boundary).decode().splitlines()
+        args = ["rev-list", "--reverse", "--topo-order", head, "^" + boundary]
+        if upstream_sha:
+            require_history(repo, upstream_sha)
+            args.append("^" + upstream_sha)
+        commits = _git(repo, *args).decode().splitlines()
     except UnicodeError as exc:
         raise CiError("E_HISTORY") from exc
     from privacy import is_opaque_binary, scan_blob_signatures, scan_path, scan_text, validate_git_ident
@@ -744,7 +756,8 @@ def run_protected_push(repo, event_path, client=None, upstream_sha=None,
         findings = _audit_ci_history(repo, before, after, upstream_sha, public_names)
         if findings:
             raise CiError(findings[0])
-        scanned = selfscan_tool_history(repo, boundary, after, public_names)
+        scanned = selfscan_tool_history(repo, boundary, after, public_names,
+                                        upstream_sha=upstream_sha)
         if scanned:
             raise CiError(scanned[0])
         return {"policy_state": "success", "head": after}
@@ -765,7 +778,8 @@ def run_protected_push(repo, event_path, client=None, upstream_sha=None,
     findings = _audit_ci_history(repo, before, second, upstream_sha, public_names)
     if findings:
         raise CiError(findings[0])
-    scanned = selfscan_tool_history(repo, boundary, after, public_names)
+    scanned = selfscan_tool_history(repo, boundary, after, public_names,
+                                    upstream_sha=upstream_sha)
     if scanned:
         raise CiError(scanned[0])
     return {"policy_state": "success", "head": after}
