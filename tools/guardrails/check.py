@@ -262,7 +262,7 @@ def main(argv=None):
             return 1 if findings else 0
         elif args.mode == "pre-push":
             from prepush import (
-                PushPolicyError, audit_push_updates, fetch_upstream_snapshot,
+                PushPolicyError, audit_push_updates, consume_remediation_authorization, fetch_upstream_snapshot,
                 parse_ref_records, remediate_push, validate_enrollment, validate_push_destination,
             )
             root = os.fsdecode(run_git(".", "rev-parse", "--show-toplevel").stdout).strip()
@@ -300,22 +300,11 @@ def main(argv=None):
                 updates = parse_ref_records(sys.stdin.buffer.read())
                 upstream_sha = fetch_upstream_snapshot(root)
                 allowed_rewrite = None
-                auth_text = os.environ.get("TVLINK_REMEDIATION_AUTH", "")
-                if auth_text:
-                    try:
-                        auth = json.loads(auth_text)
-                    except json.JSONDecodeError as exc:
-                        raise PushPolicyError("P_REMEDIATION") from exc
-                    if (
-                        not isinstance(auth, dict)
-                        or set(auth) != {"destination", "ref", "old", "new"}
-                        or len(updates) != 1
-                        or auth["destination"] != args.operands[1]
-                        or (auth["ref"], auth["old"], auth["new"])
-                        != (updates[0].remote_ref, updates[0].remote_sha, updates[0].local_sha)
-                    ):
-                        raise PushPolicyError("P_REMEDIATION")
-                    allowed_rewrite = (auth["ref"], auth["old"], auth["new"])
+                auth_token = os.environ.get("TVLINK_REMEDIATION_AUTH", "")
+                if auth_token and len(updates) == 1:
+                    allowed_rewrite = consume_remediation_authorization(
+                        root, auth_token, args.operands[1], updates[0],
+                    )
                 findings = audit_push_updates(
                     root, updates, enrollment, upstream_sha, allow_protected_rewrite=allowed_rewrite,
                 )

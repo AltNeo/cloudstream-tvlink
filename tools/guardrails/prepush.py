@@ -5,6 +5,8 @@ from collections import Counter
 import os
 import re
 import json
+import secrets
+import stat
 import subprocess
 from urllib.parse import urlsplit, urlunsplit
 
@@ -221,6 +223,66 @@ def remediation_confirmation(destination, ref, old_sha, new_sha):
     return f"REMEDIATE {destination} {ref} {old_sha} {new_sha}"
 
 
+def _remediation_auth_path(repo):
+    info = os.fsdecode(run_git(repo, "rev-parse", "--git-path", "info").stdout).strip()
+    if not os.path.isabs(info):
+        info = os.path.join(os.fspath(repo), info)
+    return os.path.join(info, "tvlink-remediation-auth.json")
+
+
+def consume_remediation_authorization(repo, token, destination, update):
+    if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{64}", token):
+        return None
+    auth_path = _remediation_auth_path(repo)
+    claim_path = auth_path + ".claim." + token
+    try:
+        os.rename(auth_path, claim_path)
+    except OSError:
+        return None
+    try:
+        info = os.lstat(claim_path)
+        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
+            return None
+        descriptor = os.open(claim_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(descriptor, "r", encoding="utf-8") as source:
+            value = json.load(source)
+        if not isinstance(value, dict) or set(value) != {"token", "destination", "ref", "old", "new"}:
+            return None
+        expected = (destination, update.remote_ref, update.remote_sha, update.local_sha)
+        actual = (value["destination"], value["ref"], value["old"], value["new"])
+        if value["token"] != token or actual != expected:
+            return None
+        return (update.remote_ref, update.remote_sha, update.local_sha)
+    except (OSError, UnicodeError, json.JSONDecodeError, AttributeError, TypeError):
+        return None
+    finally:
+        try:
+            os.unlink(claim_path)
+        except FileNotFoundError:
+            pass
+
+
+def _write_remediation_authorization(repo, destination, ref, old_sha, new_sha):
+    auth_path = _remediation_auth_path(repo)
+    token = secrets.token_hex(32)
+    payload = json.dumps({
+        "token": token, "destination": destination, "ref": ref, "old": old_sha, "new": new_sha,
+    }, separators=(",", ":")).encode("utf-8")
+    descriptor = os.open(auth_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as target:
+            target.write(payload)
+            target.flush()
+            os.fsync(target.fileno())
+    except OSError:
+        try:
+            os.unlink(auth_path)
+        except OSError:
+            pass
+        raise
+    return token, auth_path
+
+
 def remediate_push(repo, destination, ref, expected_old, replacement, confirmation, enrollment, upstream_sha):
     enrollment = validate_enrollment(repo, enrollment)
     validate_push_destination(destination, enrollment["fork_url"])
@@ -246,12 +308,14 @@ def remediate_push(repo, destination, ref, expected_old, replacement, confirmati
     if findings:
         raise PushPolicyError(findings[0])
     temporary_ref = update.local_ref
+    auth_path = None
+    token = None
     try:
         run_git(repo, "update-ref", temporary_ref, replacement)
-        auth = json.dumps({
-            "destination": destination, "ref": ref, "old": expected_old, "new": replacement,
-        }, separators=(",", ":"))
-        env = git_environment({**os.environ, "TVLINK_REMEDIATION_AUTH": auth})
+        token, auth_path = _write_remediation_authorization(
+            repo, destination, ref, expected_old, replacement,
+        )
+        env = git_environment({**os.environ, "TVLINK_REMEDIATION_AUTH": token})
         result = subprocess.run(
             ["git", "-C", str(repo), "push", f"--force-with-lease={ref}:{expected_old}",
              destination, f"{temporary_ref}:{ref}"],
@@ -262,5 +326,11 @@ def remediate_push(repo, destination, ref, expected_old, replacement, confirmati
     except OSError as exc:
         raise PushPolicyError("E_PUSH") from exc
     finally:
+        if auth_path:
+            for path in (auth_path, auth_path + ".claim." + token):
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
         run_git(repo, "update-ref", "-d", temporary_ref, check=False)
     return replacement
