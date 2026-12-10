@@ -19,6 +19,8 @@ class SliceTwoPrivacyTests(unittest.TestCase):
         allowed = " ".join((
             "192.0.2.4", "198.51.100.27", "203.0.113.9", "0.0.0.0",
             "127.0.0.1", "::", "::1", "2001:db8::4", "localhost",
+            ".".join(("192", "0", "2", "5")) + ":8765",
+            ".".join(("127", "0", "0", "1")) + ":8080",
             "fixture@tv.example", "report@example.com",
         ))
         result = self.scan("src/main/Example.kt", allowed)
@@ -27,14 +29,21 @@ class SliceTwoPrivacyTests(unittest.TestCase):
 
     def test_privacy_test_pragma_audited(self):
         private_ip = ".".join(("192", "168", "42", "7"))
-        plain = self.scan("src/test/kotlin/Fixture.kt", private_ip)
+        plain = self.scan("app/src/test/kotlin/Fixture.kt", private_ip)
         self.assertEqual(plain.findings, ("P_IP",))
         annotated = self.scan(
-            "src/test/kotlin/Fixture.kt",
+            "app/src/test/kotlin/Fixture.kt",
             f"val sample = {private_ip} // tvlink-privacy-allow: P_IP isolated fixture",
         )
         self.assertEqual(annotated.findings, ())
         self.assertEqual(annotated.waiver_count, 1)
+        link_local = ":".join(("fe80", "", "1"))
+        link_annotated = self.scan(
+            "lanlink/src/jvmTest/kotlin/Fixture.kt",
+            f"val sample = {link_local} // tvlink-privacy-allow: P_IP link local fixture",
+        )
+        self.assertEqual(link_annotated.findings, ())
+        self.assertEqual(link_annotated.waiver_count, 1)
         outside_test = self.scan(
             "src/main/kotlin/Fixture.kt",
             f"val sample = {private_ip} // tvlink-privacy-allow: P_IP isolated fixture",
@@ -46,11 +55,26 @@ class SliceTwoPrivacyTests(unittest.TestCase):
         )
         self.assertEqual(malformed.findings, ("P_IP",))
 
+    def test_privacy_link_local_test_pragma_is_audited(self):
+        link_local = ":".join(("fe80", "", "1"))
+        result = self.scan(
+            "lanlink/src/jvmTest/kotlin/Fixture.kt",
+            f"val sample = {link_local} // tvlink-privacy-allow: P_IP link local fixture",
+        )
+        self.assertEqual(result.findings, ())
+        self.assertEqual(result.waiver_count, 1)
+
+    def test_privacy_padded_ipv4_is_detected(self):
+        padded_ip = ".".join(("0010", "0000", "0000", "0001"))
+        self.assertEqual(self.scan("src/main/Example.kt", padded_ip).findings, ("P_IP",))
+
     def test_privacy_attribution_trailer_passes(self):
+        anthropic = "noreply" + "@" + "anthropic.com"
         text = (
             "Co-authored-by: Fixture Builder "
             "<987654+fixture@users.noreply.github.com>\n"
             "Contact: fixture@tv.example\n"
+            f"Co-authored-by: Claude <{anthropic}>\n"
         )
         result = self.scan("design/lanlink/notes.md", text)
         self.assertEqual(result.findings, ())
@@ -59,6 +83,13 @@ class SliceTwoPrivacyTests(unittest.TestCase):
         split_ip = "10" + " . " + "23" + " . " + "4" + " . " + "8"
         result = self.scan("src/main/res/raw/sample.txt", f"endpoint: {split_ip}")
         self.assertEqual(result.findings, ("P_IP",))
+        sentence_ip = ".".join(("10", "23", "4", "8"))
+        self.assertEqual(
+            self.scan("src/main/res/raw/sample.txt", f"reach it at {sentence_ip}.").findings,
+            ("P_IP",),
+        )
+        padded_ip = ".".join(("0010", "0000", "0000", "0001"))
+        self.assertEqual(self.scan("src/main/Example.kt", padded_ip).findings, ("P_IP",))
         multiline_ip = "\n".join(("10", ".23", ".4", ".8"))
         self.assertEqual(
             self.scan("src/main/res/raw/sample.txt", multiline_ip).findings,
@@ -101,6 +132,74 @@ class SliceTwoPrivacyTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def _new_fixture_repo(self, temporary):
+        root = Path(temporary) / "repo"
+        home = Path(temporary) / "home"
+        root.mkdir()
+        home.mkdir()
+        env = dict(
+            os.environ,
+            HOME=str(home),
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_CONFIG_SYSTEM=os.devnull,
+            GIT_CONFIG_NOSYSTEM="1",
+        )
+
+        def git(*args):
+            result = subprocess.run(
+                ["git", *args], cwd=root, env=env, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result
+
+        git("init", "-q", "-b", "master")
+        git("config", "user.name", "Fixture User")
+        git("config", "user.email", "fixture@tv.example")
+        return root, env, git
+
+    def test_privacy_kotlin_class_references_are_not_addresses(self):
+        result = self.scan(
+            "app/src/main/Example.kt",
+            "MainActivity" + "::" + "class\nType" + "::" + "class\nitems" + "::" + "iterator",
+        )
+        self.assertEqual(result.findings, ())
+
+    def test_privacy_staged_private_address_is_redacted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = self._new_fixture_repo(temporary)
+            private_ip = ".".join(("10", "1", "2", "3"))
+            path = root / "src/main/Fixture.kt"
+            path.parent.mkdir(parents=True)
+            path.write_text(f"reach it at {private_ip}.\n")
+            git("add", "src/main/Fixture.kt")
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/guardrails/check.py"), "staged"],
+                cwd=root, env=env, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr.strip(), "P_IP count=1")
+            self.assertNotIn(private_ip, result.stderr)
+
+    def test_privacy_staged_scans_introduced_text_not_old_lines(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = self._new_fixture_repo(temporary)
+            personal_email = "fixture" + "@" + "corp" + ".internal"
+            lines = [f"Contact: {personal_email}", "line two", "line three", "line four"]
+            path = root / "Existing.kt"
+            path.write_text("\n".join(lines) + "\n")
+            git("add", "Existing.kt")
+            git("commit", "-qm", "chore: fixture baseline")
+            path.write_text("\n".join(lines + ["new benign line"]) + "\n")
+            git("add", "Existing.kt")
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/guardrails/check.py"), "staged"],
+                cwd=root, env=env, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_privacy_home_path_anchored(self):
         home_path = "/" + "home" + "/fixture/.config/settings"
         absolute = self.scan("src/main/Example.kt", f"config={home_path}")
@@ -109,6 +208,8 @@ class SliceTwoPrivacyTests(unittest.TestCase):
         self.assertEqual(embedded.findings, ())
         file_url = "file://" + home_path
         self.assertEqual(self.scan("src/main/Example.kt", file_url).findings, ("P_HOME",))
+        escaped_windows = "C:" + "\\\\" + "Users" + "\\\\" + "fixture" + "\\\\" + "settings"
+        self.assertEqual(self.scan("src/main/Example.kt", escaped_windows).findings, ("P_HOME",))
 
 
 if __name__ == "__main__":
