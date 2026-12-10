@@ -443,6 +443,75 @@ class SliceTwoPrivacyTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_privacy_legacy_review_blobs_from_pinned_commit_pass(self):
+        legacy = "cbc7145bc9c99f11353058670aa4f474961c5bde"
+        paths = (
+            "design/lanlink/reviews/t00-opus-r2.md",
+            "design/lanlink/reviews/t00-opus.md",
+            "design/lanlink/decisions/D001-budget-and-t00-split.md",
+        )
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        for key in list(env):
+            if key in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT") or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+                env.pop(key)
+        for path in paths:
+            with self.subTest(path=path):
+                result = subprocess.run(
+                    ["git", "show", f"{legacy}:{path}"], cwd=ROOT, env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+                self.assertEqual(self.scan(path, result.stdout).findings, ())
+
+    def test_privacy_actual_pairing_scheme_and_secret_shapes(self):
+        token = "A9z_" * 7
+        lower_hex = "a1b2c3d4" * 5
+        samples = (
+            "cs" + "tvlink://pair?h=fixture&p=1234&psk=" + token,
+            "store" + "Password=" + token,
+            "key" + "Password=" + token,
+            "DB_" + "PASSWORD=" + token,
+            "KEYSTORE_" + "PASSWORD=" + token,
+            "my" + "ApiKey=" + token,
+            '"password": "' + token + '"',
+            "password: " + token,
+            "token=" + lower_hex,
+            "pwd=" + token,
+            "private" + "_key=" + token,
+            "auth=" + token,
+            "Authorization: Bearer " + token,
+        )
+        for sample in samples:
+            with self.subTest(sample=sample[:18]):
+                self.assertEqual(self.scan("fixture.txt", sample).findings, ("P_SECRET",))
+
+    def test_privacy_junit_suite_hostname_attribute(self):
+        host = "fixture-node-8.tv.example"
+        xml = f'<testsuite name="fixture" hostname="{host}"></testsuite>'
+        self.assertEqual(self.scan("report.txt", xml).findings, ("P_DEVICE_LOG",))
+
+    def test_privacy_private_key_variants_and_multiple_blocks(self):
+        body = "QWxhZGRpbjpPcGVuU2VzYW1l" * 2
+        begin = "-----BEGIN " + "PRIVATE KEY" + "-----"
+        end = "-----END " + "PRIVATE KEY" + "-----"
+        cases = (
+            "Example only: " + begin + "\nnot key text\n" + begin + "\n" + body + "\n" + end,
+            "-----BEGIN " + "ENCRYPTED PRIVATE KEY" + "-----\n" + body + "\n-----END " + "ENCRYPTED PRIVATE KEY" + "-----",
+            "-----BEGIN " + "PGP PRIVATE KEY BLOCK" + "-----\nVersion: fixture\n\n" + body,
+            "-----BEGIN " + "RSA PRIVATE KEY" + "-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,fixture\n" + body + "\n-----END " + "RSA PRIVATE KEY" + "-----",
+            begin + "\n" + body,
+        )
+        for sample in cases:
+            with self.subTest(sample=sample[:24]):
+                self.assertEqual(self.scan("note.txt", sample).findings, ("P_SECRET",))
+
+    def test_privacy_device_logs_without_section_header(self):
+        log_lines = "\n".join(
+            f"12-10 10:10:1{index}.123 123 456 I Fixture: message {index}"
+            for index in range(3)
+        )
+        self.assertEqual(self.scan("notes.txt", log_lines).findings, ("P_DEVICE_LOG",))
+
     def test_privacy_home_path_anchored(self):
         home_path = "/" + "home" + "/fixture/.config/settings"
         absolute = self.scan("src/main/Example.kt", f"config={home_path}")
