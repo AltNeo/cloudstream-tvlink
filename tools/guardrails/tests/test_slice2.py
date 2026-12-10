@@ -158,6 +158,13 @@ class SliceTwoPrivacyTests(unittest.TestCase):
         git("config", "user.email", "fixture@tv.example")
         return root, env, git
 
+    def _run_staged(self, root, env):
+        return subprocess.run(
+            [sys.executable, str(ROOT / "tools/guardrails/check.py"), "staged"],
+            cwd=root, env=env, text=True, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
     def test_privacy_kotlin_class_references_are_not_addresses(self):
         result = self.scan(
             "app/src/main/Example.kt",
@@ -527,32 +534,93 @@ class SliceTwoPrivacyTests(unittest.TestCase):
         )
         self.assertEqual(self.scan("notes.txt", log_lines).findings, ("P_DEVICE_LOG",))
 
-    def test_privacy_rename_and_copy_scan_both_endpoints(self):
+    def test_privacy_scrubbed_rename(self):
         private_ip = ".".join(("10", "21", "22", "23"))
+        content = "\n".join((f"endpoint: {private_ip}", *(f"stable line {n}" for n in range(12)))) + "\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = self._new_fixture_repo(temporary)
+            source = root / "logs" / "source.txt"
+            source.parent.mkdir()
+            source.write_text(content)
+            git("add", "logs/source.txt")
+            git("commit", "-qm", "chore: fixture baseline")
+            git("mv", "logs/source.txt", "safe.txt")
+            destination = root / "safe.txt"
+            destination.write_text(destination.read_text().replace(private_ip, "scrubbed"))
+            git("add", "safe.txt")
+            result = self._run_staged(root, env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_privacy_clean_copy_similar_source(self):
+        private_ip = ".".join(("10", "21", "22", "24"))
+        content = "\n".join((f"endpoint: {private_ip}", *(f"stable line {n}" for n in range(12)))) + "\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = self._new_fixture_repo(temporary)
+            source = root / "upstream-source.txt"
+            source.write_text(content)
+            git("add", source.name)
+            git("commit", "-qm", "chore: fixture baseline")
+            destination = root / "clean-copy.txt"
+            destination.write_text(content.replace(private_ip, "scrubbed"))
+            git("add", destination.name)
+            result = self._run_staged(root, env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_privacy_transfer_retained_destination_leak(self):
+        private_ip = ".".join(("10", "21", "22", "25"))
         content = "\n".join((f"endpoint: {private_ip}", *(f"stable line {n}" for n in range(12)))) + "\n"
         for operation in ("rename", "copy"):
             with self.subTest(operation=operation), tempfile.TemporaryDirectory() as temporary:
                 root, env, git = self._new_fixture_repo(temporary)
                 source = root / "source.txt"
                 source.write_text(content)
-                git("add", "source.txt")
+                git("add", source.name)
                 git("commit", "-qm", "chore: fixture baseline")
                 destination = root / f"{operation}.txt"
                 if operation == "rename":
-                    git("mv", "source.txt", destination.name)
+                    git("mv", source.name, destination.name)
                 else:
-                    destination.write_text(source.read_text())
+                    destination.write_text(content)
                     git("add", destination.name)
-                destination.write_text(destination.read_text().replace(private_ip, "removed"))
-                git("add", destination.name)
-                result = subprocess.run(
-                    [sys.executable, str(ROOT / "tools/guardrails/check.py"), "staged"],
-                    cwd=root, env=env, text=True, stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-                self.assertEqual(result.returncode, 1, result.stderr)
+                result = self._run_staged(root, env)
+                self.assertEqual(result.returncode, 1)
                 self.assertEqual(result.stderr.strip(), "P_IP count=1")
                 self.assertNotIn(private_ip, result.stderr)
+
+    def test_privacy_changed_surviving_source(self):
+        private_ip = ".".join(("10", "21", "22", "26"))
+        clean = "\n".join(("clean endpoint", *(f"stable line {n}" for n in range(12)))) + "\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = self._new_fixture_repo(temporary)
+            source = root / "source.txt"
+            source.write_text(clean)
+            git("add", source.name)
+            git("commit", "-qm", "chore: fixture baseline")
+            copy = root / "copy.txt"
+            copy.write_text(clean)
+            git("add", copy.name)
+            source.write_text(clean.replace("clean endpoint", f"endpoint: {private_ip}"))
+            git("add", source.name)
+            result = self._run_staged(root, env)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr.strip(), "P_IP count=1")
+            self.assertNotIn(private_ip, result.stderr)
+
+    def test_privacy_gitlink_to_regular_leak(self):
+        private_ip = ".".join(("10", "21", "22", "27"))
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = self._new_fixture_repo(temporary)
+            git("commit", "--allow-empty", "-qm", "chore: fixture baseline")
+            head = git("rev-parse", "HEAD").stdout.strip()
+            git("update-index", "--add", "--cacheinfo", f"160000,{head},module")
+            git("commit", "-qm", "chore: fixture gitlink")
+            module = root / "module"
+            module.write_text(f"endpoint: {private_ip}\n")
+            git("add", "module")
+            result = self._run_staged(root, env)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr.strip(), "P_IP count=1")
+            self.assertNotIn(private_ip, result.stderr)
 
     def test_privacy_home_path_anchored(self):
         home_path = "/" + "home" + "/fixture/.config/settings"
