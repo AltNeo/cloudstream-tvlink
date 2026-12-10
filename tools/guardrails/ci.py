@@ -2,6 +2,7 @@
 
 import os
 import argparse
+from datetime import datetime
 import fnmatch
 import json
 import re
@@ -153,6 +154,73 @@ def validate_pr_text(title, body):
     if findings:
         raise CiError(sorted(findings)[0])
     return True
+
+
+def validate_opus_approval(head_sha, owner_login, labels, comments, timeline):
+    if not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", head_sha):
+        raise CiError("P_APPROVAL")
+    if not isinstance(owner_login, str) or not owner_login.strip():
+        raise CiError("E_CONFIG")
+    if not any(isinstance(label, dict) and label.get("name") == "opus-approved" for label in labels):
+        raise CiError("P_APPROVAL")
+    markers = []
+    for comment in comments:
+        if not isinstance(comment, dict) or not isinstance(comment.get("body"), str):
+            continue
+        if "Opus-Reviewed-Head:" not in comment["body"]:
+            continue
+        matches = re.findall(r"(?m)^Opus-Reviewed-Head: ([0-9a-fA-F]{40}|[0-9a-fA-F]{64})\s*$", comment["body"])
+        created = _timestamp(comment.get("created_at"))
+        if len(matches) != 1 or created is None:
+            raise CiError("P_APPROVAL")
+        markers.append((created, comment, matches[0].casefold()))
+    if not markers:
+        raise CiError("P_APPROVAL")
+    markers.sort(key=lambda item: item[0])
+    marker_time, marker, marker_head = markers[-1]
+    if len(markers) > 1 and markers[-1][0] == markers[-2][0]:
+        raise CiError("P_APPROVAL")
+    marker_user = marker.get("user") or {}
+    if not _is_owner_actor(marker_user, owner_login):
+        raise CiError("P_APPROVAL")
+    if marker.get("updated_at") != marker.get("created_at") or marker_head != head_sha.casefold():
+        raise CiError("P_APPROVAL")
+    label_events = [event for event in timeline if isinstance(event, dict)
+                    and event.get("event") in ("labeled", "unlabeled")
+                    and isinstance(event.get("label"), dict)
+                    and event["label"].get("name") == "opus-approved"]
+    if not label_events:
+        raise CiError("P_APPROVAL")
+    event_times = [( _timestamp(event.get("created_at")), event) for event in label_events]
+    if any(stamp is None for stamp, _ in event_times):
+        raise CiError("P_APPROVAL")
+    event_times.sort(key=lambda item: item[0])
+    event_time, latest_event = event_times[-1]
+    if len(event_times) > 1 and event_times[-1][0] == event_times[-2][0]:
+        raise CiError("P_APPROVAL")
+    if latest_event.get("event") != "labeled" or not _is_owner_actor(latest_event.get("actor") or {}, owner_login):
+        raise CiError("P_APPROVAL")
+    if event_time <= marker_time:
+        raise CiError("P_APPROVAL")
+    return True
+
+
+def _timestamp(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _is_owner_actor(actor, owner_login):
+    if not isinstance(actor, dict):
+        return False
+    login = actor.get("login")
+    actor_type = actor.get("type")
+    return (isinstance(login, str) and login.casefold() == owner_login.casefold()
+            and actor_type != "Bot" and not login.casefold().endswith("[bot]"))
 
 
 def _approved_task_spec(repo, base_sha, task_id):
