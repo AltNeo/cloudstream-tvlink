@@ -14,6 +14,14 @@ class CiError(RuntimeError):
     pass
 
 
+def publish_statuses(client, pr_number, base_ref, tested_head, policy_state, opus_state):
+    raise NotImplementedError("TVLINK-RED:ci_status_targets_tested_head")
+
+
+def required_app_status_passes(statuses, tested_head, context, app_id):
+    raise NotImplementedError("TVLINK-RED:ci_status_from_actions_token_ignored")
+
+
 def validate_opus_approval(head_sha, owner_login, labels, comments, timeline):
     raise NotImplementedError("TVLINK-RED:ci_approval_stale_head_rejected")
 
