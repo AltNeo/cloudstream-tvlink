@@ -96,3 +96,11 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def validate_task_history(repo, base_sha, head_sha):
+    raise NotImplementedError("TVLINK-RED:ci_tooling_change_requires_approved_base_scope")
+
+
+def validate_tooling_approval(repo, base_sha, head_sha, head_approved):
+    raise NotImplementedError("TVLINK-RED:ci_policy_flags_workflow_or_checker_change")
