@@ -395,6 +395,54 @@ class SliceTwoPrivacyTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertEqual(result.stderr.strip(), "P_PATH count=1")
 
+    def test_privacy_disguised_signatures(self):
+        secret = "A9z_" * 7
+        private_key = "-----BEGIN " + "OPENSSH PRIVATE KEY" + "-----\n"
+        private_key += "QWxhZGRpbjpPcGVuU2VzYW1l" * 2
+        private_key += "\n-----END " + "OPENSSH PRIVATE KEY" + "-----"
+        label = "pass" + "word"
+        pairing_url = "tv" + "link" + "://pair?psk=" + secret
+        logcat = (
+            "--------- beginning of main\n"
+            "12-10 10:10:10.123 123 456 I Fixture: message\n"
+        )
+        host = "fixture-node-7.tv.example"
+        junit = (
+            '<testsuite><properties><property name="hostname" '
+            f'value="{host}"/></properties></testsuite>'
+        )
+        samples = (
+            (private_key, ("P_SECRET",)),
+            (bytes((254, 237, 254, 237)), ("P_SECRET",)),
+            (f"{label}={secret}", ("P_SECRET",)),
+            (pairing_url, ("P_SECRET",)),
+            (logcat, ("P_DEVICE_LOG",)),
+            (junit, ("P_DEVICE_LOG",)),
+        )
+        for sample, expected in samples:
+            with self.subTest(expected=expected):
+                self.assertEqual(self.scan("disguised.txt", sample).findings, expected)
+        self.assertEqual(self.scan("plain.txt", f"{label}=<redacted>").findings, ())
+        self.assertEqual(self.scan("plain.txt", f"{label}=").findings, ())
+
+    def test_privacy_legacy_r2_review_passes(self):
+        review = ROOT / "design/lanlink/reviews/t00-opus-r2.md"
+        findings = self.scan("reviews/t00-opus-r2.md", review.read_bytes()).findings
+        self.assertNotIn("P_SECRET", findings)
+        self.assertNotIn("P_DEVICE_LOG", findings)
+
+    def test_privacy_bmp_signature_requires_header(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = self._new_fixture_repo(temporary)
+            (root / "note.bin").write_bytes(b"BM means baseline metrics here\n")
+            git("add", "note.bin")
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/guardrails/check.py"), "staged"],
+                cwd=root, env=env, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_privacy_home_path_anchored(self):
         home_path = "/" + "home" + "/fixture/.config/settings"
         absolute = self.scan("src/main/Example.kt", f"config={home_path}")
