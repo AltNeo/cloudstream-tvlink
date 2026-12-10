@@ -118,6 +118,39 @@ def validate_tooling_approval(repo, base_sha, head_sha, head_approved):
     return paths
 
 
+def verify_merge_envelope(repo, merge_sha, base_sha, head_sha):
+    require_history(repo, merge_sha, base_sha, head_sha)
+    try:
+        record = _git(repo, "rev-list", "--parents", "-n", "1", merge_sha).decode().split()
+        merge_tree = _git(repo, "rev-parse", "--verify", merge_sha + "^{tree}").decode().strip()
+        head_tree = _git(repo, "rev-parse", "--verify", head_sha + "^{tree}").decode().strip()
+    except (CiError, UnicodeError) as exc:
+        raise CiError("E_HISTORY") from exc
+    if record != [merge_sha, base_sha, head_sha] or merge_tree != head_tree:
+        raise CiError("P_MERGE")
+    fields = _git(repo, "show", "-s", "--format=%B%x00%an%x00%ae%x00%cn%x00%ce", merge_sha).rstrip(b"\n").split(b"\0")
+    if len(fields) != 5:
+        raise CiError("E_HISTORY")
+    from privacy import scan_text, validate_git_ident
+    findings = list(scan_text("merge-message", fields[0]).findings)
+    for name, email in ((fields[1], fields[2]), (fields[3], fields[4])):
+        findings.extend(validate_git_ident(os.fsdecode(name), os.fsdecode(email)))
+        findings.extend(scan_text("merge-ident", name + b" <" + email + b">").findings)
+    if findings:
+        raise CiError(sorted(findings)[0])
+    return head_sha
+
+
+def validate_pr_text(title, body):
+    if not isinstance(title, str) or not isinstance(body, str):
+        raise CiError("E_EVENT")
+    from privacy import scan_text
+    findings = [*scan_text("pr-title", title).findings, *scan_text("pr-body", body).findings]
+    if findings:
+        raise CiError(sorted(findings)[0])
+    return True
+
+
 def _approved_task_spec(repo, base_sha, task_id):
     if task_id not in ("T00a", "T00b", "T00c"):
         raise CiError("P_TASK")
