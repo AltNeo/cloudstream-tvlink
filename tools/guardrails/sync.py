@@ -58,6 +58,11 @@ def sync_resolution_delta(repo, automatic_tree, recorded_tree):
     return added, deleted
 
 
+def sync_resolution_paths(repo, automatic_tree, recorded_tree):
+    before, after = _tree_entries(repo, automatic_tree), _tree_entries(repo, recorded_tree)
+    return tuple(path for path in sorted(set(before) | set(after)) if before.get(path) != after.get(path))
+
+
 def scan_sync_privacy(repo, automatic_tree, recorded_tree, configured_terms):
     before, after = _tree_entries(repo, automatic_tree), _tree_entries(repo, recorded_tree)
     terms = effective_local_terms(configured_terms)

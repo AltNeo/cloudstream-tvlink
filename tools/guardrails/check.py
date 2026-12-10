@@ -12,7 +12,7 @@ import sys
 
 from index import IndexFormatError, UnmergedIndexError, read_index_entries, run_git
 
-MODES = ("staged",)
+MODES = ("staged", "message", "commit", "range", "legacy")
 ADJACENT_CONTEXT_LINES = 2
 
 
@@ -148,7 +148,7 @@ def selftest():
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("selftest", "staged", "modes", "message", "legacy"))
+    parser.add_argument("mode", choices=("selftest", "staged", "modes", "message", "legacy", "commit", "range"))
     parser.add_argument("operands", nargs="*")
     args = parser.parse_args(argv)
     if args.mode == "modes":
@@ -203,6 +203,47 @@ def main(argv=None):
             for finding, count in Counter(legacy_findings).items():
                 print(f"{finding} count={count}", file=sys.stderr)
             return 1 if legacy_findings else 0
+        elif args.mode in ("commit", "range"):
+            from history import HistoryError, check_commit_policy, check_range
+            if (args.mode == "commit" and len(args.operands) != 1) or (args.mode == "range" and len(args.operands) != 2):
+                print("E_USAGE count=1", file=sys.stderr)
+                return 2
+            enrollment = _read_enrollment(".")
+            if enrollment is None or not enrollment.get("private_terms"):
+                print("E_TERMS count=1", file=sys.stderr)
+                return 2
+            remote = run_git(".", "config", "--get", "remote.upstream.url", check=False)
+            upstream = run_git(".", "rev-parse", "--verify", "--quiet", "refs/remotes/upstream/master", check=False)
+            if remote.returncode or remote.stdout.decode("utf-8", "replace").strip().rstrip("/") not in (
+                "https://github.com/recloudstream/cloudstream.git",
+                "https://github.com/recloudstream/cloudstream",
+            ) or upstream.returncode:
+                print("E_BASE count=1", file=sys.stderr)
+                return 2
+            upstream_sha = upstream.stdout.strip().decode("ascii")
+            names = enrollment.get("public_ident_names", ())
+            bots = enrollment.get("trusted_bot_names", ())
+            bot_emails = enrollment.get("trusted_bot_emails", ())
+            try:
+                if args.mode == "commit":
+                    findings = check_commit_policy(
+                        ".", args.operands[0], upstream_sha, enrollment["private_terms"],
+                        names, bots, bot_emails,
+                    )
+                else:
+                    findings = check_range(
+                        ".", args.operands[0], args.operands[1], upstream_sha,
+                        enrollment["private_terms"], names, bots, bot_emails,
+                    )
+            except (HistoryError, RuntimeError) as exc:
+                error = str(exc)
+                if not re.fullmatch(r"E_[A-Z_]+", error):
+                    error = "E_GIT"
+                print(f"{error} count=1", file=sys.stderr)
+                return 2
+            for finding, count in Counter(findings).items():
+                print(f"{finding} count={count}", file=sys.stderr)
+            return 1 if findings else 0
         else:
             from privacy import (
                 effective_local_terms, is_opaque_binary, scan_blob_signatures,

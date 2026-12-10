@@ -112,21 +112,47 @@ def check_commit(repo, commit, configured_terms, public_names=(), trusted_bot_na
     findings.update(scan_local_terms(message, terms))
     findings.update(scan_local_terms(author_name + b" <" + author_email + b">", terms))
     findings.update(scan_local_terms(committer_name + b" <" + committer_email + b">", terms))
-    tree = _git(repo, "rev-parse", commit + "^{tree}").stdout.strip().decode("ascii")
-    for path, (mode, kind, oid) in _tree_entries(repo, tree).items():
-        path_text = os.fsdecode(path)
-        findings.update(scan_path(path_text, False))
-        findings.update(scan_local_terms(path, terms))
-        if mode in ("120000", "160000") or kind != "blob":
-            findings["P_PATH"] += 1
-            continue
-        blob = _git(repo, "cat-file", "blob", oid).stdout
-        findings.update(scan_blob_signatures(blob))
-        if is_opaque_binary(blob):
-            findings["P_PATH"] += 1
-            continue
-        findings.update(scan_text(path_text, blob).findings)
-        findings.update(scan_local_terms(blob, terms))
+    findings.update(scan_commit_delta(repo, commit, configured_terms))
+    return tuple(sorted(findings))
+
+
+def check_commit_policy(repo, commit, upstream, configured_terms, public_names=(), trusted_bot_names=(), trusted_bot_emails=()):
+    parents = _git(repo, "rev-list", "--parents", "-n", "1", commit).stdout.split()
+    if len(parents) != 3:
+        return check_commit(repo, commit, configured_terms, public_names, trusted_bot_names, trusted_bot_emails)
+    try:
+        from sync import (
+            automatic_merge_tree, scan_sync_privacy, sync_resolution_delta, sync_resolution_paths,
+            validate_presync_collisions, validate_sync_shape,
+        )
+    except ImportError:
+        from .sync import (
+            automatic_merge_tree, scan_sync_privacy, sync_resolution_delta, sync_resolution_paths,
+            validate_presync_collisions, validate_sync_shape,
+        )
+    first, second = validate_sync_shape(repo, commit, upstream)
+    baseline = _git(repo, "merge-base", first, upstream).stdout.strip().decode("ascii")
+    baseline_tree = _git(repo, "rev-parse", baseline + "^{tree}").stdout.strip().decode("ascii")
+    fork_tree = _git(repo, "rev-parse", first + "^{tree}").stdout.strip().decode("ascii")
+    upstream_tree = _git(repo, "rev-parse", upstream + "^{tree}").stdout.strip().decode("ascii")
+    recorded_tree = _git(repo, "rev-parse", commit + "^{tree}").stdout.strip().decode("ascii")
+    findings = Counter(check_commit(repo, commit, configured_terms, public_names, trusted_bot_names, trusted_bot_emails))
+    findings.update(validate_presync_collisions(repo, baseline_tree, fork_tree, upstream_tree))
+    automatic = automatic_merge_tree(repo, first, second)
+    added, deleted = sync_resolution_delta(repo, automatic, recorded_tree)
+    if len(sync_resolution_paths(repo, automatic, recorded_tree)) > 12 or added + deleted > 350:
+        findings["P_BUDGET"] += 1
+    findings.update(scan_sync_privacy(repo, automatic, recorded_tree, configured_terms))
+    return tuple(sorted(findings))
+
+
+def check_range(repo, boundary, head, upstream, configured_terms, public_names=(), trusted_bot_names=(), trusted_bot_emails=()):
+    commits = range_commits(repo, boundary, head, upstream)
+    findings = Counter()
+    for commit in commits:
+        findings.update(check_commit_policy(
+            repo, commit, upstream, configured_terms, public_names, trusted_bot_names, trusted_bot_emails,
+        ))
     return tuple(sorted(findings))
 
 
