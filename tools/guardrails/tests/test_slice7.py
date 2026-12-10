@@ -50,7 +50,7 @@ class SliceSevenPrePushTests(unittest.TestCase):
         from tools.guardrails.prepush import protected_update_is_fast_forward
 
         old = self.root_sha
-        new = self.git("commit-tree", self.git("rev-parse", "HEAD^{tree}").stdout.strip(),
+        new = self.git("commit-tree", self.git("rev-parse", "HEAD^{tree}").stdout.strip(), "-p", old,
                        input=b"chore: descendant\n").stdout.decode().strip()
         other = self.git("commit-tree", self.git("rev-parse", "HEAD^{tree}").stdout.strip(),
                          input=b"chore: replacement\n").stdout.decode().strip()
