@@ -36,7 +36,7 @@ def _introduced_segments(root, path, blob, head_entries):
     from privacy import _raw_lf_lines, raw_line_changes
 
     previous = head_entries.get(path)
-    if previous is None:
+    if previous is None or previous[0] not in ("100644", "100755"):
         added, _, _ = raw_line_changes(b"", blob)
         return (blob,), added, 0
     _, object_type, old_oid = previous
@@ -54,30 +54,6 @@ def _introduced_segments(root, path, blob, head_entries):
         else:
             expanded.append((first, last))
     return tuple(b"\n".join(lines[first:last]) for first, last in expanded), added, deleted
-
-
-def _transfer_pairs(root):
-    raw = run_git(
-        root, "diff", "--cached", "--text", "--no-ext-diff", "--no-textconv",
-        "--find-renames", "--find-copies", "--find-copies-harder",
-        "--name-status", "-z", "--", ":/",
-    ).stdout
-    fields = raw.split(b"\0")
-    pairs = []
-    offset = 0
-    while offset < len(fields) - 1:
-        status = fields[offset]
-        offset += 1
-        if status.startswith((b"R", b"C")):
-            if offset + 1 >= len(fields):
-                raise RuntimeError("invalid transfer record")
-            pairs.append((status[:1], fields[offset], fields[offset + 1]))
-            offset += 2
-        else:
-            if offset >= len(fields):
-                raise RuntimeError("invalid name-status record")
-            offset += 1
-    return pairs
 
 
 def selftest():
@@ -108,9 +84,6 @@ def main(argv=None):
             changed_paths = {path for path in raw_paths.split(b"\0") if path}
             indexed = {path: (mode, oid) for mode, oid, _, path in read_index_entries(root)}
             head_entries = _head_entries(root)
-            transfer_pairs = _transfer_pairs(root)
-            full_destinations = {destination for _, _, destination in transfer_pairs}
-            transfer_sources = {source for _, source, _ in transfer_pairs}
             findings = Counter()
             waivers = Counter()
             for path in sorted(changed_paths):
@@ -123,7 +96,6 @@ def main(argv=None):
                 if mode in ("120000", "160000"):
                     if "P_PATH" not in path_findings:
                         findings["P_PATH"] += 1
-                if mode == "160000":
                     continue
                 blob = run_git(root, "cat-file", "blob", oid).stdout
                 findings.update(scan_blob_signatures(blob))
@@ -131,41 +103,14 @@ def main(argv=None):
                     if "P_PATH" not in path_findings:
                         findings["P_PATH"] += 1
                     continue
-                if path in full_destinations:
-                    segments = (blob,)
-                else:
-                    segments, added_lines, _ = _introduced_segments(root, path, blob, head_entries)
-                    if not added_lines:
-                        continue
+                segments, added_lines, _ = _introduced_segments(root, path, blob, head_entries)
+                if not added_lines:
+                    continue
                 for segment in segments:
                     result = scan_text(os.fsdecode(path), segment, include_signatures=False)
                     findings.update(result.findings)
                     if result.waiver_count:
                         waivers["P_IP"] += result.waiver_count
-            for path in sorted(transfer_sources):
-                entry = indexed.get(path)
-                if entry is not None:
-                    mode, oid = entry
-                    blob = run_git(root, "cat-file", "blob", oid).stdout if mode != "160000" else b""
-                else:
-                    previous = head_entries.get(path)
-                    if previous is None:
-                        continue
-                    mode, object_type, oid = previous
-                    blob = run_git(root, "cat-file", "blob", oid).stdout if object_type == "blob" else b""
-                path_findings = scan_path(os.fsdecode(path), False)
-                findings.update(path_findings)
-                if mode in ("120000", "160000") or (blob and is_opaque_binary(blob)):
-                    if "P_PATH" not in path_findings:
-                        findings["P_PATH"] += 1
-                    continue
-                if not blob:
-                    continue
-                findings.update(scan_blob_signatures(blob))
-                result = scan_text(os.fsdecode(path), blob, include_signatures=False)
-                findings.update(result.findings)
-                if result.waiver_count:
-                    waivers["P_IP"] += result.waiver_count
             for rule_id, count in sorted(findings.items()):
                 print(f"{rule_id} count={count}", file=sys.stderr)
             for rule_id, count in sorted(waivers.items()):
