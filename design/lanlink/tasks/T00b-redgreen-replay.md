@@ -8,7 +8,7 @@ Requires T00a. Owner authorizes after Opus spec review. Each red or green commit
 
 ## Evidence rules
 
-Reuse T00a’s protected-base trailer and scope gate for evidence classification. Require a `TvLink-Task: <task-id>` trailer on each task commit. Resolve the ID to its unique spec on the protected base, require `Status: approved`, and check each changed path against the spec's `Scope` globs. Reject ambiguous IDs and candidate edits used as authorization. Land task approval and scope through a prior docs PR. For that docs-only enrollment PR, require current Opus approval and limit changes to task specs and review notes. The first T00a seed follows its exact-SHA bootstrap audit. Evidence scopes are `:lanlink`, app TV Link plus its H hooks, guardrails and flow tooling. Use executable tests in each affected scope and affected dependents. For product device regressions use a deterministic host check for replay plus a scripted device regression for merge approval.
+Reuse T00a’s protected-base trailer and scope gate for evidence classification. Evidence scopes are `:lanlink`, app TV Link plus its H hooks, guardrails and flow tooling. Use executable tests in each affected scope and affected dependents. For product device regressions use a deterministic host check for replay plus a scripted device regression for merge approval.
 
 | Prefix | Rule |
 |---|---|
