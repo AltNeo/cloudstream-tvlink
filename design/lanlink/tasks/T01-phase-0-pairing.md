@@ -1,0 +1,58 @@
+# T01 · Phase 0 phone-to-TV pairing
+
+Status: proposed
+
+Scope: `lanlink/**`, `tools/flows/**`, `app/src/main/java/com/lagradost/cloudstream3/tvlink/**`, `app/src/test/java/com/lagradost/cloudstream3/tvlink/**`, `app/src/androidTest/java/com/lagradost/cloudstream3/tvlink/**`, `settings.gradle.kts`, `app/build.gradle.kts`, `app/src/main/java/com/lagradost/cloudstream3/MainActivity.kt`, `app/src/main/java/com/lagradost/cloudstream3/ui/settings/SettingsFragmentScreen.kt`, `app/src/main/AndroidManifest.xml`
+
+Base local development on the verified T00a candidate `d7f3ae24`. The owner authorized local Stage 1 after the timeboxed privacy, hook budget, test-path lock and JDK 17 gate. Track tagged behavioral red/green evidence manually while automated replay is deferred. Use read-only test and interface paths and a scoped production-only pre-commit check for each green. Owner enrollment and protected-branch setup remain publication prerequisites. Update this spec through a separate docs change. Device mutation automation remains deferred and real reboot or network changes require authorization.
+
+## User flow
+
+Open **Settings → TV Link → Pair a phone** on the foreground TV. It advertises `_cstvlink._tcp` when enabled and discoverable and displays a single-use, five-minute QR. The phone uses the pairing URI to authenticate the TV and both sides store trust. Pairing has no additional TV approval prompt. The phone shows **Ready** after authentication and **Open CloudStream on TV** when the receiver is unavailable. Returning to the app reconnects to the pinned peer, cached endpoint first and NSD second. Manual IP supplies an endpoint for an already paired TV. Forget removes trust and closes its session. Keep the Settings UI Compose/MVI and focusable with a TV remote.
+
+Architecture §13 puts Direct handoff and the TV profile gate in P1, and playback controls, the player port and phone media bar in P2. Phase 0 sends only pairing, session and readiness traffic. Keep PIN pairing in P6 and retain all Architecture §2 restrictions.
+
+## P0.1 · Standalone JVM deliverable
+
+Add one separate `include(":lanlink")` line in `settings.gradle.kts` (H1). Keep the existing include line intact. Use the existing Kotlin JVM and serialization plugin aliases and test dependencies in `lanlink/build.gradle.kts`. Keep Android, app wiring and Noise dependency resolution out of this slice. A minimal build and H1 can accompany the first compile-safe behavioral red as its test prerequisite. Verify `./gradlew :lanlink:test` and the affected suites. The test harness runs in-process or over loopback with synthetic payloads, an injected monotonic clock and bounded waits.
+
+- **Frame codec.** Encode a four-byte unsigned big-endian length followed by opaque bytes. Accept payload lengths 1 through 262144 bytes inclusive, excluding the header. Expose the limit as `MAX_FRAME` in the Sol-owned contract. Use synchronous `FrameSource` and `FrameSink` interfaces with positive partial progress, and reject zero progress rather than spinning. Return null only at clean EOF before a header. Reject zero and larger lengths before allocation or body read and reject truncated header or payload. Clean EOF is valid between frames. Read and write complete frames despite partial socket reads, without interpreting the opaque payload.
+- **Transport limits and keepalive.** Use a bounded inbound queue of 64 frames. A receiver at capacity stops draining the socket until space is available, and cancellation or close wakes blocked operations. Enable TCP keepalive and enforce the separate five-second handshake and 45-second receive-idle deadlines with monotonic time. Successful incoming frames refresh receive-idle time. TCP keepalive does not extend it. Exercise these behaviors with a fake socket or clock. P0.1 defines no application heartbeat message.
+- **Wire types.** Model §5's versioned JSON envelope and typed `Hello` and `Bye` without Android or app classes. Round-trip known DTOs, ignore unknown message types under a supported major, and surface the version-mismatch result used to send `Bye(version)`. Reject malformed required fields. P0.2 binds this codec to authenticated Noise sessions. The 256 KiB frame ceiling does not override Noise's own per-message limit.
+
+## Ordered red/green pairs
+
+Each row is one behavioral red followed by its green. Estimates are per commit in paths and added plus deleted lines. Stop and revise the slice if its estimate would be exceeded. Red cases must fail for the named behavior and green must pass the same assertions. Run affected suites and dependents per pair and `./gradlew assemblePrereleaseDebug lint check` on the final head.
+
+| Slice and named evidence | Green scope | Estimate |
+|---|---|---:|
+| P0.1a · `frame_round_trip_partial_reads`, `frame_length_bound_before_body`, `frame_eof_and_truncation` | JVM module, H1, opaque framing | 6/220 |
+| P0.1b · `transport_queue_backpressure_and_close`, `transport_keepalive_and_deadlines` | Queue, keepalive and deadlines | 6/250 |
+| P0.1c · `wire_hello_bye_round_trip`, `wire_unknown_type_and_major_mismatch`, `wire_rejects_malformed_envelope` | Pure JVM wire DTOs and dispatch outcomes | 6/240 |
+| P0.2a · `noise_xxpsk3_vector`, `pair_rejects_wrong_psk_and_tv_key` | Reviewed Noise dependency and authenticated QR handshake | 7/300 |
+| P0.2b · `pair_expired_replayed_and_concurrent_redemption` | Atomic single-use pairing window | 6/240 |
+| P0.2c · `noise_ik_vector`, `ik_requires_both_pinned_keys`, `session_reestablishes_at_limits` | IK reconnect and session lifetime bounds | 7/300 |
+| P0.3a · `trust_survives_relaunch`, `forget_closes_session`, `restore_mismatch_requires_repair` | App module use (H2), private trust and identity state | 7/300 |
+| P0.3b · `wrapped_identity_key_loss_fails_closed`, `api23_fresh_keystore_fallback`, `tvlink_state_excluded_from_backups` | API 23 wrapping and fallback, backup checks | 7/300 |
+| P0.4a · `nsd_serial_resolves_pre34`, `nsd_prefers_ipv4`, `discovery_cached_endpoint_fallback` | NSD resolve and endpoint selection | 7/300 |
+| P0.4b · `browse_foreground_paired_only`, `multicast_lock_released_on_stop`, `ik_rejects_discovery_impostor` | Browse lifetime and authenticated discovery integration | 7/300 |
+| P0.4c · `receiver_ready_across_settings`, `settings_cold_restore_restarts_receiver`, `receiver_background_stops_within_deadline`, `no_background_fgs_start` | Foreground lifecycle and receiver service after C3 | 7/320 |
+| P0.5a · `pairing_settings_state_and_focus`, `pairing_uri_entry_uses_shared_parser` | Settings entry, QR display and approved phone entry after C1 | 8/320 |
+| P0.5b · `phase0_relaunch_and_foreground`, `phase0_same_peer_after_reboot` | T00c product flow cases and fixtures | 8/320 |
+| P0.5c · `phase0_same_peer_after_address_change`, `phase0_api23_idle_footprint` | T00c address-change cases, impostor fixture and footprint measurement | 8/320 |
+
+Use `noBackupFilesDir/tvlink/` for identity and trust. Check exclusion from both BackupUtils export and Android Auto Backup. An existing wrapped identity whose Keystore key cannot decrypt requires re-pairing. The private-file fallback is for fresh provisioning when Keystore is unavailable. Exercise both on API 23.
+
+## Council decisions
+
+- **C1 · Phone QR entry, before P0.5a.** The app has a QR generator and no existing phone scanner dependency. Options are to amend H2 for a GMS scanner line, amend H6 for a system-camera `cstvlink://pair` link, or allow manual pairing-URI paste in P0. Recommend the system-camera route for QR-capable phones with or without GMS. Council must approve any hook change and the expected non-GMS path. Physical camera and phone entry acceptance depend on the ruling. Keep camera-based acceptance subject to D004 and the device procedure below.
+- **C2 · Noise provenance, before P0.2a.** Verify whether a reviewed upstream artifact is available and pin its provenance and version. If no suitable artifact exists, ask council to decide on vendoring with the pinned upstream commit and license recorded. Declare or vendor it inside `lanlink/**`. The version catalog is outside H1–H6. P0.1 uses opaque bytes and can proceed while this is resolved.
+- **C3 · Receiver foreground ownership, before P0.4c.** Under a MainActivity-only lifetime the receiver can stop when `TvLinkSettingsActivity` takes over. Recommend an application-level started-activity tracker registered by idempotent `attach`. Settings calls `attach` too, so direct restoration after process death works. Council must reconcile this with §11's MainActivity-only FGS start rule. Gate service startup, Settings foreground continuity and the linked device exit cases on that ruling. For the Home transition, close the receiver when the app goes to background and require the phone to show unavailable within the 45-second receive-idle bound. Never attempt FGS start from the background.
+
+## Device exit and budget
+
+Use the same APK on a phone AVD and real TV. Verify manual-address fallback first. For QR, feed the TV screen capture into the AVD virtual camera and scan from the visible phone UI. Record a local gap if camera injection is infeasible. Drive navigation with UI hierarchy inspection and input events. Keep device selectors and checkpoint screenshots local. Use the D004 device-check fallback if needed. Test app relaunch, opening Settings without readiness loss, Settings restore after process death, Home then foreground, and a real TV reboot. Capture only redacted evidence and the tested SHA.
+
+For reboot and address-change cases, compare the authenticated static-key fingerprint in memory, assert unchanged peer count and trust entry, and verify pinned IK with no new XXpsk3 pairing. Reboot must exercise decryption of the existing wrapped identity. After an authorized operator-performed DHCP or router change, assert the obsolete endpoint fails, NSD resolves the replacement address, and pinned IK succeeds there. Simulate endpoint change on an emulator with a port or interface change. A second emulator advertising the same name and `kid` with another static key must fail IK. Run a separate API 23 idle heap comparison against the architecture target of under 3 MB.
+
+Track the ledger per commit. P0.1 is H1 only at one line. Project H1 1 + H2 1 + H3 2 + H5 about 9 + H6 about 8 for approximately 21 changed upstream lines, or 22 if the permitted test dependency is needed. Reserve about 13 for H4 in P2 (about 34–35 total). A council-approved H6 camera link estimated at three additional lines would put the projection at 37–38. Verify actual additions plus deletions against §2's 6-file/40-line cap and check the fork-only inventory. Architecture §2 grants no scanner or deep-link budget today.
