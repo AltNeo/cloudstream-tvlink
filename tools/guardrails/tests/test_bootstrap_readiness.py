@@ -97,3 +97,20 @@ class BootstrapReadinessTests(unittest.TestCase):
             outcome.stdout.strip(), "TV Link Fixture",
             "TVLINK-RED:staged_hook_preserves_caller_git_identity",
         )
+
+    def test_bootstrap_opt_in_ignores_caller_git_config(self):
+        self.set_checker(json.dumps({"staged": ["privacy"]}))
+        setup = run_setup(self.repo)
+        self.assertEqual(setup.returncode, 0, setup.stderr)
+        git(self.repo, "config", "--local", "--unset", "tvlink.bootstrap")
+        config = self.repo.parent / "fixture.gitconfig"
+        config.write_text("[tvlink]\n    bootstrap = true\n", encoding="utf-8")
+        env = fixture_env(self.repo)
+        env["GIT_CONFIG_GLOBAL"] = str(config)
+        env["GIT_CONFIG_PARAMETERS"] = "'tvlink.bootstrap'='true'"
+        outcome = subprocess.run(
+            [str(self.hook)], cwd=self.repo, env=env,
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(outcome.returncode, 2, outcome.stderr)
+        self.assertNotIn("fixture staged validation", outcome.stderr)
