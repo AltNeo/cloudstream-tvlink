@@ -7,3 +7,4 @@ Record one line per invariant with the executable guard that enforces it.
 - Bootstrap registry entries conform to the declared schema and use unique test IDs. Guarded by `test_bootstrap_registry.py`.
 - The Android gate runs only with JDK 17, a resolvable SDK and a full clone. Guarded by `tools/guardrails/android_gate.py` and `test_android_gate.py`.
 - Noise consumers receive only the verified private artifact. Guarded by `noise_runtime_wiring_ignores_stale_legacy_jar`.
+- Independent Noise fixture records are hash-pinned and read with their own prologue keys. Guarded by `noise_xxpsk3_vector` and `noise_transport_matches_independent_vectors`.
