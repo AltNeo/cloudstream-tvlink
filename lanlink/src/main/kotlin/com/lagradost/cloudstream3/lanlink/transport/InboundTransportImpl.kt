@@ -9,10 +9,12 @@ private const val MAX_QUEUED_FRAMES = 64
 internal fun createInboundTransport(source: InboundFrameSource): InboundTransport =
     InboundTransportImpl(source)
 
-private class InboundTransportImpl(
-    private val source: InboundFrameSource,
+private class InboundTransportImpl(source: InboundFrameSource) : InboundTransportCore(source)
+
+internal open class InboundTransportCore(
+    protected val source: InboundFrameSource,
 ) : InboundTransport {
-    private val lock = ReentrantLock()
+    protected val lock = ReentrantLock()
     private val available = lock.newCondition()
     private val capacity = lock.newCondition()
     private val queue = ArrayDeque<ByteArray>()
@@ -24,6 +26,8 @@ private class InboundTransportImpl(
 
     override val end: InboundEnd?
         get() = terminal
+
+    protected fun isTerminal(): Boolean = terminal != null
 
     override fun runReceiver(): InboundEnd {
         while (true) {
@@ -54,6 +58,9 @@ private class InboundTransportImpl(
                 return finish(InboundEnd.PEER_EOF)
             }
 
+            val stopAfter = beforeEnqueue(frame)
+            if (stopAfter != null) return finish(stopAfter)
+
             val rejected = lock.withLock {
                 if (terminal != null) {
                     terminal
@@ -66,6 +73,13 @@ private class InboundTransportImpl(
             if (rejected != null) return finish(rejected)
         }
     }
+
+    protected open fun beforeEnqueue(frame: ByteArray): InboundEnd? = null
+
+    protected open fun discardsQueue(reason: InboundEnd): Boolean =
+        reason == InboundEnd.LOCAL_CLOSE || reason == InboundEnd.CANCELLED
+
+    protected open fun onTerminal(reason: InboundEnd) {}
 
     override fun take(): ByteArray? {
         lock.withLock {
@@ -92,20 +106,25 @@ private class InboundTransportImpl(
         finish(InboundEnd.LOCAL_CLOSE)
     }
 
-    private fun finish(reason: InboundEnd): InboundEnd {
-        val result = lock.withLock {
-            if (terminal == null) {
-                terminal = reason
-                if (reason == InboundEnd.LOCAL_CLOSE || reason == InboundEnd.CANCELLED) {
-                    queue.clear()
-                }
-                available.signalAll()
-                capacity.signalAll()
-            }
-            terminal ?: reason
-        }
+    protected fun markTerminalLocked(reason: InboundEnd): Boolean {
+        if (terminal != null) return false
+        terminal = reason
+        if (discardsQueue(reason)) queue.clear()
+        available.signalAll()
+        capacity.signalAll()
+        return true
+    }
+
+    protected fun completeTerminal(reason: InboundEnd, first: Boolean): InboundEnd {
+        val result = terminal ?: reason
+        if (first) onTerminal(result)
         closeSource()
         return result
+    }
+
+    protected fun finish(reason: InboundEnd): InboundEnd {
+        val first = lock.withLock { markTerminalLocked(reason) }
+        return completeTerminal(reason, first)
     }
 
     private fun closeSource() {
