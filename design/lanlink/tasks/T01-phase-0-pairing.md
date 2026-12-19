@@ -18,7 +18,7 @@ Add one separate `include(":lanlink")` line in `settings.gradle.kts` (H1). Keep 
 
 - **Frame codec.** Encode a four-byte unsigned big-endian length followed by opaque bytes. Accept payload lengths 1 through 262144 bytes inclusive, excluding the header. Expose the limit as `MAX_FRAME` in the Sol-owned contract. Use synchronous `FrameSource` and `FrameSink` interfaces with positive partial progress, and reject zero progress rather than spinning. Return null only at clean EOF before a header. Reject zero and larger lengths before allocation or body read and reject truncated header or payload. Clean EOF is valid between frames. Read and write complete frames despite partial socket reads, without interpreting the opaque payload.
 - **Transport limits and keepalive.** Use a bounded inbound queue of 64 frames. A receiver at capacity stops draining the socket until space is available, and cancellation or close wakes blocked operations. Enable TCP keepalive and enforce the separate five-second handshake and 45-second receive-idle deadlines with monotonic time. Successful incoming frames refresh receive-idle time. TCP keepalive does not extend it. Exercise these behaviors with a fake socket or clock. P0.1 defines no application heartbeat message.
-- **Wire types.** Model §5's versioned JSON envelope and typed `Hello` and `Bye` without Android or app classes. Round-trip known DTOs, ignore unknown message types under a supported major, and surface the version-mismatch result used to send `Bye(version)`. Reject malformed required fields. P0.2 binds this codec to authenticated Noise sessions. The 256 KiB frame ceiling does not override Noise's own per-message limit.
+- **Wire types.** Model §5's versioned JSON envelope and typed `Hello` and `Bye` without Android or app classes. Round-trip known DTOs, ignore unknown message types under a supported major, and surface the version-mismatch result used to send `Bye(version)`. Reject malformed required fields. P0.2 binds this codec to authenticated Noise sessions. The `MAX_FRAME` frame ceiling does not override Noise's own per-message limit.
 
 ## Ordered red/green pairs
 
@@ -37,11 +37,14 @@ Each row is one behavioral red followed by its green. Estimates are per commit i
 | P0.4a · `nsd_serial_resolves_pre34`, `nsd_prefers_ipv4`, `discovery_cached_endpoint_fallback` | NSD resolve and endpoint selection | 7/300 |
 | P0.4b · `browse_foreground_paired_only`, `multicast_lock_released_on_stop`, `ik_rejects_discovery_impostor` | Browse lifetime and authenticated discovery integration | 7/300 |
 | P0.4c · `receiver_ready_across_settings`, `settings_cold_restore_restarts_receiver`, `receiver_background_stops_within_deadline`, `no_background_fgs_start` | Foreground lifecycle and receiver service after C3 | 7/320 |
+| P0.4d · `manual_endpoint_accepts_numeric_addresses`, `manual_endpoint_rejects_ambiguous_input`, `manual_endpoint_reconnect_requires_pinned_peer` | Manual saved-TV address entry and authenticated reconnect | 7/280 |
 | P0.5a · `pairing_settings_state_and_focus`, `pairing_uri_entry_uses_shared_parser` | Settings entry, QR display and approved phone entry after C1 | 8/320 |
 | P0.5b · `phase0_relaunch_and_foreground`, `phase0_same_peer_after_reboot` | T00c product flow cases and fixtures | 8/320 |
 | P0.5c · `phase0_same_peer_after_address_change`, `phase0_api23_idle_footprint` | T00c address-change cases, impostor fixture and footprint measurement | 8/320 |
 
 Use `noBackupFilesDir/tvlink/` for identity and trust. Check exclusion from both BackupUtils export and Android Auto Backup. An existing wrapped identity whose Keystore key cannot decrypt requires re-pairing. The private-file fallback is for fresh provisioning when Keystore is unavailable. Exercise both on API 23.
+
+Manual saved-TV endpoints accept numeric IPv4 or bracketed IPv6, with an optional decimal port from 1 through 65535 and default 46910. Reject schemes, userinfo, paths, CIDR, zone identifiers and unbracketed IPv6. This fallback supplies a network hint for pinned reconnect. Use RFC 5737 and RFC 3849 fixtures.
 
 ## Council decisions
 
