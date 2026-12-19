@@ -9,6 +9,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     alias(libs.plugins.kotlin.jvm)
+    alias(libs.plugins.kotlin.serialization)
 }
 
 kotlin {
@@ -87,9 +88,9 @@ val verifyRawX25519Artifact by tasks.registering(Exec::class) {
 }
 
 dependencies {
+    implementation(libs.kotlinx.serialization.json)
     implementation(files(rawX25519Artifact).builtBy(verifyRawX25519Artifact))
     testImplementation(libs.junit)
-    testImplementation(libs.kotlinx.serialization.json)
 }
 
 tasks.test {
