@@ -1,36 +1,73 @@
 package com.lagradost.cloudstream3.lanlink.session
 
+import com.lagradost.cloudstream3.lanlink.noise.NoiseEngineFactory
+import com.lagradost.cloudstream3.lanlink.noise.NoiseException
 import com.lagradost.cloudstream3.lanlink.noise.NoiseHandshake
+import com.lagradost.cloudstream3.lanlink.noise.NoiseRole
 
 class PinnedIkReconnect(
-    @Suppress("UNUSED_PARAMETER") localStaticPrivateKey: ByteArray?,
-    @Suppress("UNUSED_PARAMETER") peerStaticPublicKey: ByteArray?,
+    localStaticPrivateKey: ByteArray?,
+    peerStaticPublicKey: ByteArray?,
 ) : AutoCloseable {
-    @Suppress("UNUSED_PARAMETER")
-    fun newPhoneHandshake(prologue: ByteArray): NoiseHandshake =
-        throw NotImplementedError("TVLINK-RED:noise_ik_vector|ik_requires_both_pinned_keys")
+    private val localPrivate = localStaticPrivateKey?.copyOf()
+    private val peerPublic = peerStaticPublicKey?.copyOf()
+    private var closed = false
 
-    @Suppress("UNUSED_PARAMETER")
-    fun beginPhoneHandshake(prologue: ByteArray): PhoneIkStart =
-        throw NotImplementedError("TVLINK-RED:noise_ik_vector|ik_requires_both_pinned_keys")
+    init {
+        if (localPrivate?.size != KEY_SIZE || peerPublic?.size != KEY_SIZE) {
+            throw NoiseException("IK reconnect requires both pinned static keys")
+        }
+    }
 
-    override fun close(): Unit =
-        throw NotImplementedError("TVLINK-RED:ik_requires_both_pinned_keys")
+    @Synchronized
+    fun newPhoneHandshake(prologue: ByteArray): NoiseHandshake {
+        if (closed) throw NoiseException("IK reconnect pins are closed")
+        return requireNotNull(NoiseEngineFactory.create(IK)).newHandshake(
+            NoiseRole.INITIATOR,
+            prologue,
+            requireNotNull(localPrivate),
+            requireNotNull(peerPublic),
+        )
+    }
+
+    fun beginPhoneHandshake(prologue: ByteArray): PhoneIkStart {
+        val handshake = newPhoneHandshake(prologue)
+        return PhoneIkStart(handshake, handshake.writeMessage(ByteArray(0)))
+    }
+
+    @Synchronized
+    override fun close() {
+        localPrivate?.fill(0)
+        peerPublic?.fill(0)
+        closed = true
+    }
+
+    private companion object {
+        const val KEY_SIZE = 32
+        const val IK = "Noise_IK_25519_ChaChaPoly_SHA256"
+    }
 }
 
 data class PhoneIkStart(val handshake: NoiseHandshake, val messageOne: ByteArray)
 
 class IkSessionLifetime(
-    @Suppress("UNUSED_PARAMETER") private val nowMillis: () -> Long = { System.nanoTime() / NANOS_PER_MILLI },
+    private val nowMillis: () -> Long = { System.nanoTime() / NANOS_PER_MILLI },
 ) {
+    private val establishedAt = nowMillis()
+    private var authenticatedMessages = 0L
+
+    @Synchronized
     fun needsReconnect(): Boolean =
-        throw NotImplementedError("TVLINK-RED:session_reestablishes_at_limits")
+        nowMillis() - establishedAt >= MAX_AGE_MILLIS || authenticatedMessages >= MAX_MESSAGES
 
-    fun recordAuthenticatedMessage(): Boolean =
-        throw NotImplementedError("TVLINK-RED:session_reestablishes_at_limits")
+    @Synchronized
+    fun recordAuthenticatedMessage(): Boolean {
+        if (needsReconnect()) return false
+        authenticatedMessages++
+        return true
+    }
 
-    internal fun fresh(): IkSessionLifetime =
-        throw NotImplementedError("TVLINK-RED:session_reestablishes_at_limits")
+    internal fun fresh(): IkSessionLifetime = IkSessionLifetime(nowMillis)
 
     companion object {
         const val MAX_AGE_MILLIS = 60 * 60 * 1000L
