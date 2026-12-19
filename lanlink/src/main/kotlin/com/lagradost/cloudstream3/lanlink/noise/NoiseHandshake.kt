@@ -49,6 +49,25 @@ class NoiseHandshake internal constructor(
         clearHandshakeSecrets()
     }
 
+    @Suppress("UNUSED_PARAMETER")
+    fun writeMessage(payload: ByteArray): ByteArray =
+        throw NotImplementedError("TVLINK-RED:noise_xxpsk3_vector|noise_ik_vector|pair_rejects_wrong_psk_and_tv_key")
+
+    @Suppress("UNUSED_PARAMETER")
+    fun readMessage(ciphertext: ByteArray): ByteArray =
+        throw NotImplementedError("TVLINK-RED:noise_xxpsk3_vector|noise_ik_vector|pair_rejects_wrong_psk_and_tv_key")
+
+    fun handshakeHash(): ByteArray =
+        throw NotImplementedError("TVLINK-RED:noise_xxpsk3_vector|noise_ik_vector")
+
+    @Suppress("UNUSED_PARAMETER")
+    fun requireRemoteKeyId(kid: ByteArray): Unit =
+        throw NotImplementedError("TVLINK-RED:noise_xxpsk3_vector|pair_rejects_wrong_psk_and_tv_key")
+
+    @Suppress("UNUSED_PARAMETER")
+    fun requireRemoteStaticPublicKey(expected: ByteArray): ByteArray =
+        throw NotImplementedError("TVLINK-RED:noise_ik_vector|pair_rejects_wrong_psk_and_tv_key")
+
     private fun clearHandshakeSecrets() {
         localStaticPrivate.fill(0)
         preSharedKeys.forEach { it.fill(0) }

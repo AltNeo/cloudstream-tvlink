@@ -89,6 +89,7 @@ val verifyRawX25519Artifact by tasks.registering(Exec::class) {
 dependencies {
     implementation(files(rawX25519Artifact).builtBy(verifyRawX25519Artifact))
     testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.serialization.json)
 }
 
 tasks.test {
