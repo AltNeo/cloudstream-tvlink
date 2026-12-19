@@ -10,6 +10,9 @@ enum class InboundEnd {
     CANCELLED,
     PEER_EOF,
     FRAME_ERROR,
+    HANDSHAKE_TIMEOUT,
+    IDLE_TIMEOUT,
+    SOCKET_ERROR,
 }
 
 interface InboundTransport : AutoCloseable {
