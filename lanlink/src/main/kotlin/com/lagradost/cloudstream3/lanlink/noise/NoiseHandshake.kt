@@ -194,6 +194,12 @@ class NoiseHandshake internal constructor(
         return actual.copyOf()
     }
 
+    fun toTransport(): NoiseTransport =
+        throw NotImplementedError("TVLINK-RED:noise_transport_matches_independent_vectors|noise_clears_owned_secrets")
+
+    internal fun ownedKeyMaterialClearedForTest(includeTranscript: Boolean = false): Boolean =
+        throw NotImplementedError("TVLINK-RED:noise_clears_owned_secrets")
+
     private fun checkNotFailed() {
         if (failed) throw NoiseException("Noise handshake has failed")
     }
@@ -297,6 +303,38 @@ class NoiseException(message: String, cause: Throwable? = null) : IllegalArgumen
 private enum class Token { E, S, EE, ES, SE, SS, PSK }
 
 private data class MessagePattern(val sender: NoiseRole, val tokens: List<Token>)
+
+class NoiseTransport internal constructor(
+    @Suppress("UNUSED_PARAMETER") private val writeKey: ByteArray,
+    @Suppress("UNUSED_PARAMETER") private val readKey: ByteArray,
+) {
+    @Suppress("unused") private var writeNonce = 0L
+    @Suppress("unused") private var readNonce = 0L
+
+    fun close(): Unit =
+        throw NotImplementedError("TVLINK-RED:noise_clears_owned_secrets")
+
+    @Suppress("UNUSED_PARAMETER")
+    internal fun ownedKeysClearedForTest(): Boolean =
+        throw NotImplementedError("TVLINK-RED:noise_clears_owned_secrets")
+
+    @Suppress("UNUSED_PARAMETER")
+    fun writeMessage(payload: ByteArray): ByteArray =
+        throw NotImplementedError("TVLINK-RED:noise_transport_matches_independent_vectors|noise_transport_rejects_reserved_nonce")
+
+    @Suppress("UNUSED_PARAMETER")
+    fun readMessage(ciphertext: ByteArray): ByteArray =
+        throw NotImplementedError("TVLINK-RED:noise_transport_matches_independent_vectors|noise_transport_rejects_reserved_nonce")
+}
+
+internal class PskHashTemporary(private val bytes: ByteArray) {
+    @Suppress("UNUSED_PARAMETER")
+    fun mixInto(mix: (ByteArray) -> Unit): Unit =
+        throw NotImplementedError("TVLINK-RED:noise_clears_owned_secrets")
+
+    internal fun isClearedForTest(): Boolean =
+        throw NotImplementedError("TVLINK-RED:noise_clears_owned_secrets")
+}
 
 private fun privateKeyCopy(bytes: ByteArray): ByteArray {
     require(bytes.size == 32) { "invalid X25519 private key" }
