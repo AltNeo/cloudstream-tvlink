@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "suite": "guardrails-unittest",
+      "path": "tools/guardrails/tests/test_bootstrap_readiness.py",
+      "id": "setup_precommit_activates_with_green_privacy_and_budget",
+      "scope": "guardrails"
+    },
+    {
+      "suite": "guardrails-unittest",
+      "path": "tools/guardrails/tests/test_bootstrap_readiness.py",
+      "id": "setup_precommit_readiness_errors_fail_closed",
+      "scope": "guardrails"
+    }
+  ]
+}
