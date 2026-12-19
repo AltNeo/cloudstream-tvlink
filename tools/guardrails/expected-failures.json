@@ -1,4 +1,11 @@
 {
   "version": 1,
-  "entries": []
+  "entries": [
+    {
+      "suite": "guardrails-unittest",
+      "path": "tools/guardrails/tests/test_bootstrap_readiness.py",
+      "id": "staged_hook_preserves_caller_git_identity",
+      "scope": "guardrails"
+    }
+  ]
 }

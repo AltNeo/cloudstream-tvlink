@@ -69,3 +69,31 @@ class BootstrapReadinessTests(unittest.TestCase):
                     "TVLINK-RED:setup_precommit_readiness_errors_fail_closed",
                 )
                 self.assertNotIn("fixture staged validation", result.stderr)
+
+    def test_staged_hook_preserves_caller_git_identity(self):
+        config = self.repo.parent / "fixture.gitconfig"
+        config.write_text("[user]\n    name = TV Link Fixture\n", encoding="utf-8")
+        self.set_checker(json.dumps({"staged": ["privacy", "budget"]}))
+        script = self.checker.read_text()
+        script = script[:script.index("elif command == 'staged':")]
+        self.checker.write_text(
+            script
+            + "elif command == 'staged':\n"
+            + "    import subprocess\n"
+            + "    identity = subprocess.run(['git', 'config', '--global', '--get', "
+              "'user.name'], capture_output=True, text=True)\n"
+            + "    print(identity.stdout.strip())\n"
+        )
+        setup = run_setup(self.repo)
+        self.assertEqual(setup.returncode, 0, setup.stderr)
+        env = fixture_env(self.repo)
+        env["GIT_CONFIG_GLOBAL"] = str(config)
+        outcome = subprocess.run(
+            [str(self.hook)], cwd=self.repo, env=env,
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+        self.assertEqual(
+            outcome.stdout.strip(), "TV Link Fixture",
+            "TVLINK-RED:staged_hook_preserves_caller_git_identity",
+        )
