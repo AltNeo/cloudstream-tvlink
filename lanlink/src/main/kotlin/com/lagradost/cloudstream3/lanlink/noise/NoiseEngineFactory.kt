@@ -1,20 +1,45 @@
 package com.lagradost.cloudstream3.lanlink.noise
 
+/** A Noise protocol selection that has passed the product's allowlist. */
 class NoiseEngine internal constructor(val protocolName: String) {
-    @Suppress("UNUSED_PARAMETER")
     fun newHandshake(
         role: NoiseRole,
         prologue: ByteArray,
         localStaticPrivateKey: ByteArray,
         remoteStaticPublicKey: ByteArray? = null,
         preSharedKeys: List<ByteArray> = emptyList(),
-    ): NoiseHandshake = throw NotImplementedError("TVLINK-RED:noise_constructor_checks_keys_before_handshake")
+    ): NoiseHandshake = constructHandshake {
+        NoiseHandshake(protocolName, role, prologue, localStaticPrivateKey, remoteStaticPublicKey, preSharedKeys, null)
+    }
+
+    internal fun newHandshakeForTest(
+        role: NoiseRole,
+        prologue: ByteArray,
+        localStaticPrivateKey: ByteArray,
+        remoteStaticPublicKey: ByteArray? = null,
+        preSharedKeys: List<ByteArray> = emptyList(),
+        ephemeralPrivateKey: ByteArray,
+    ): NoiseHandshake = constructHandshake {
+        NoiseHandshake(protocolName, role, prologue, localStaticPrivateKey, remoteStaticPublicKey, preSharedKeys, ephemeralPrivateKey)
+    }
+}
+
+private inline fun constructHandshake(create: () -> NoiseHandshake): NoiseHandshake = try {
+    create()
+} catch (failure: NoiseException) {
+    throw failure
+} catch (failure: Exception) {
+    throw NoiseException("Noise handshake input rejected", failure)
 }
 
 object NoiseEngineFactory {
-    @Suppress("UNUSED_PARAMETER")
+    private val supportedProtocols = setOf(
+        "Noise_XXpsk3_25519_ChaChaPoly_SHA256",
+        "Noise_IK_25519_ChaChaPoly_SHA256",
+    )
+
     fun create(protocolName: String): NoiseEngine? =
-        throw NotImplementedError("TVLINK-RED:noise_factory_accepts_only_qualified_protocol_names")
+        if (protocolName in supportedProtocols) NoiseEngine(protocolName) else null
 }
 
 enum class NoiseRole { INITIATOR, RESPONDER }
