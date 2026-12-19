@@ -25,16 +25,17 @@ Add one separate `include(":lanlink")` line in `settings.gradle.kts` (H1). Keep 
 
 ## Ordered red/green pairs
 
-Each row is one behavioral red followed by its green. Estimates are per commit in paths and added plus deleted lines. Stop and revise the slice if its estimate would be exceeded. Red cases must fail for the named behavior and green must pass the same assertions. Run affected suites and dependents per pair and `./gradlew assemblePrereleaseDebug lint check` on the final head.
+Each row is one behavioral red followed by its green unless a row calls for bounded historical slices. After the deadline slice, prioritize pairing and saved TVs, discovery with manual address fallback, then the minimum phone and TV UI. Additional transport hardening moves to BACKLOG.md. Estimates are per commit in paths and added plus deleted lines. Stop and revise the slice if its estimate would be exceeded. Red cases must fail for the named behavior and green must pass the same assertions. Run affected suites and dependents per pair and `./gradlew assemblePrereleaseDebug lint check` on the final head.
 
 | Slice and named evidence | Green scope | Estimate |
 |---|---|---:|
 | P0.1a · `frame_round_trip_partial_reads`, `frame_length_bound_before_body`, `frame_eof_and_truncation` | JVM module, H1, opaque framing | 6/220 |
 | P0.1b.1 · `transport_queue_backpressure_and_close`, `transport_cancel_wakes_waiters` | Bounded queue and shutdown | 6/250 |
 | P0.1b.2 · `transport_keepalive_and_deadlines`, `transport_idle_expires_with_full_queue` | Keepalive and monotonic deadlines | 6/250 |
-| P0.1b.3 · `transport_distinguishes_terminal_outcomes`, `transport_receiver_failure_wakes_consumer`, `transport_rejects_second_receiver` | Terminal results and single receive ownership | 6/250 |
 | P0.1c · `wire_hello_bye_round_trip`, `wire_unknown_type_and_major_mismatch`, `wire_rejects_malformed_envelope` | Pure JVM wire DTOs and dispatch outcomes | 6/240 |
-| P0.2a · `noise_xxpsk3_vector`, `pair_rejects_wrong_psk_and_tv_key` | Reviewed Noise dependency and authenticated QR handshake | 7/300 |
+| P0.2a.1 · `noise_private_artifact_reproducible`, `noise_private_artifact_rejects_changed_input` | Import the exact approved standalone transformer through D005. The red suite resolves the pinned input solely for CLI tests. | 6/320 |
+| P0.2a.2 · `noise_runtime_wiring_ignores_stale_legacy_jar`, `noise_build_reuses_configuration_cache`, `noise_closure_retains_descriptor_only_classes` | Artifact wiring and previously reviewed packaging guards | 7/300 |
+| P0.2a.3 · `noise_xxpsk3_vector`, `pair_rejects_wrong_psk_and_tv_key` | Carry the qualified engine and exercise authenticated QR handshake in bounded historical slices | 7/300 |
 | P0.2b · `pair_expired_replayed_and_concurrent_redemption` | Atomic single-use pairing window | 6/240 |
 | P0.2c · `noise_ik_vector`, `ik_requires_both_pinned_keys`, `session_reestablishes_at_limits` | IK reconnect and session lifetime bounds | 7/300 |
 | P0.3a · `trust_survives_relaunch`, `forget_closes_session`, `restore_mismatch_requires_repair` | App module use (H2), private trust and identity state | 7/300 |
@@ -53,9 +54,7 @@ Manual saved-TV endpoints accept numeric IPv4 or bracketed IPv6, with an optiona
 
 ## Council decisions
 
-- **C1 · Phone QR entry, before P0.5a.** The app has a QR generator and no existing phone scanner dependency. Options are to amend H2 for a GMS scanner line, amend H6 for a system-camera `cstvlink://pair` link, or allow manual pairing-URI paste in P0. Recommend the system-camera route for QR-capable phones with or without GMS. Council must approve any hook change and the expected non-GMS path. Physical camera and phone entry acceptance depend on the ruling. Keep camera-based acceptance subject to D004 and the device procedure below.
-- **C2 · Noise provenance, before P0.2a.** Verify whether a reviewed upstream artifact is available and pin its provenance and version. If no suitable artifact exists, ask council to decide on vendoring with the pinned upstream commit and license recorded. Declare or vendor it inside `lanlink/**`. The version catalog is outside H1–H6. P0.1 uses opaque bytes and can proceed while this is resolved.
-- **C3 · Receiver foreground ownership, before P0.4c.** Under a MainActivity-only lifetime the receiver can stop when `TvLinkSettingsActivity` takes over. Recommend an application-level started-activity tracker registered by idempotent `attach`. Settings calls `attach` too, so direct restoration after process death works. Council must reconcile this with §11's MainActivity-only FGS start rule. Gate service startup, Settings foreground continuity and the linked device exit cases on that ruling. For the Home transition, close the receiver when the app goes to background and require the phone to show unavailable within the 45-second receive-idle bound. Never attempt FGS start from the background.
+Apply the previously approved C1 URI entry, C2 qualified engine and C3-Rfinal receiver lifecycle as recorded in [D005](../decisions/D005-stage-one-pairing.md). The minimum stage flow displays the TV QR and supports shared-parser phone entry. Track a local camera acceptance gap if the camera path cannot be exercised. Use the pinned artifact and independent interoperability vectors before integrating the engine into app runtime.
 
 ## Device exit and budget
 

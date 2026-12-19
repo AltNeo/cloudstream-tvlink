@@ -14,7 +14,7 @@ Branch `lan-mobile-control` · original design baseline `4e4ab084` · reviews: `
 | C1 | Minimal upstream surgery | ≤ 6 upstream hook files and ≤ 40 additions plus deletions against the derived upstream base, plus a fixed fork-only inventory (§2) |
 | C2 | Zero-touch first | Runtime action registration, fragment-lifecycle callbacks, prefs listener, existing view holders |
 | C3 | Upstream direction (COMPOSE.md) | Pure-Kotlin protocol/merge core, Compose UI, MVI state |
-| C4 | minSdk 23 / targetSdk 36 | No Keystore ECDH (API 31+); no FGS start from background; reviewed pure-Java crypto |
+| C4 | minSdk 23 / targetSdk 36 | No Keystore ECDH (API 31+); no FGS start from background; qualified Kotlin Noise engine (D005) |
 | C5 | Same APK both sides | Role decided at runtime (TV layout ⇒ Receiver) |
 
 ---
@@ -24,7 +24,7 @@ Branch `lan-mobile-control` · original design baseline `4e4ab084` · reviews: `
 ```
 :lanlink   (NEW, pure Kotlin/JVM — no Android types, unit-testable on JVM)
  ├─ wire/        versioned DTOs (WireLink, WireSub, WireEpisode, PlayerState, PlayerCmd, Sync*, Ext*)
- ├─ noise/       thin wrapper over noise-java (Noise_IK / Noise_XXpsk, 25519, ChaChaPoly, SHA256)
+ ├─ noise/       qualified Noise engine (Noise IK / XXpsk3, X25519, ChaChaPoly, SHA256)
  ├─ transport/   length-prefixed frames over a raw TCP socket, limits, keepalive
  ├─ sync/        logical records, per-origin sequence log, HLC for conflict order, digests
  └─ ext/         plugin diff planner keyed by (repoUrl, internalName)
@@ -42,7 +42,7 @@ app/src/main/java/com/lagradost/cloudstream3/tvlink/   (NEW package, Android glu
  └─ ui/                        MediaBar, RemoteSheet, TvLinkSettingsActivity (Compose), Pairing screens
 ```
 
-**Dependencies:** `noise-java` (rweather, pure Java, ~100 KB; Curve25519 in software ⇒ works on API 23). **No Ktor, no WebSocket** — Noise needs framed bytes only. QR generation reuses the existing `qrcode-kotlin` (already in `:app`). QR scanning: `play-services-code-scanner` *only if GMS present*, else PIN path. (`:lanlink` DTOs are our own — no dependency on app types; mapping lives in app.)
+**Dependencies:** The qualified Kotlin Noise engine uses a pinned private Bouncy Castle closure scoped to `:lanlink` ([D005](decisions/D005-stage-one-pairing.md)). Noise uses framed TCP. QR generation reuses the app's existing `qrcode-kotlin`. The phone accepts the pairing URI through the shared parser for the minimum flow. (`:lanlink` DTOs are our own — no dependency on app types; mapping lives in app.)
 
 ---
 
@@ -72,7 +72,7 @@ Dropped vs v0.1: Application-level init, nav-graph destination, overlay ComposeV
 - **Fork-only inventory.** New regular files may occur only at root `CLAUDE.md`, root `AGENTS.md`, `.github/workflows/tvlink-guardrails.yml`, `tools/**`, `design/**`, `lanlink/**` and `app/src/{main,test,androidTest}/java/com/lagradost/cloudstream3/tvlink/**` (three source sets). This inventory has no aggregate line cap. Privacy, review and per-commit caps apply. Keep `CLAUDE.md` a one-line `@AGENTS.md` pointer. Fail on collisions with the fetched upstream tip. On sync also compare the first parent's fork-only inventory against the incoming tip before reclassification.
 - **Sync.** Use the protected fork boundary to select replay candidates. Skip only commits reachable from the trusted upstream tip. Check each remaining commit, including sync merge messages and merge-introduced content, against its own upstream ancestry. The per-commit cap measures resolution changes against the automatic merge tree, as specified in [T00a](tasks/T00a-hooks-privacy-budget.md). The final tree still passes both ledgers. Hook, allowlist, canonical upstream and budget changes require committee approval.
 
-Declare noise-java as an internal dependency of `:lanlink`. Keep v1 UI strings in the allowlisted TV Link code. Drive device UI via existing instrumentation or framework UiAutomation in the allowlisted Android test package.
+Keep the Noise engine and its private runtime dependency internal to `:lanlink`. Keep v1 UI strings in the allowlisted TV Link code. Drive device UI via existing instrumentation or framework UiAutomation in the allowlisted Android test package.
 
 ---
 
@@ -102,7 +102,7 @@ Declare noise-java as an internal dependency of `:lanlink`. Keep v1 UI strings i
 - Phone browses whenever the app is foreground *and* ≥ 1 TV is paired (fixes the "media bar never appears" deadlock). Manual IP entry is also supported.
 
 ### 4.2 Identity & storage
-- Static X25519 keypair via noise-java (software). Stored in `noBackupFilesDir/tvlink/identity`. On API 23+ it's wrapped with a Keystore AES-GCM key (AES is supported on 23) and falls back to `MODE_PRIVATE` if Keystore is flaky.
+- Static X25519 keypair through the qualified Noise engine's software implementation. Stored in `noBackupFilesDir/tvlink/identity`. On API 23+ it's wrapped with a Keystore AES-GCM key (AES is supported on 23) and falls back to `MODE_PRIVATE` if Keystore is flaky.
 - Store trust, sync epochs and settings in app-private files under `noBackupFilesDir/tvlink/`. Keep them out of upstream BackupUtils export, Android Auto Backup and product sync. Test export exclusion and restore behavior.
 - On restore/identity mismatch, fail closed: peers are forgotten and must re-pair.
 
@@ -360,17 +360,17 @@ How they're executed:
 
 | Topic | Decision |
 |---|---|
-| FGS start | Only from `MainActivity` onStart (foreground). Never from `Application.onCreate` (it would throw `ForegroundServiceStartNotAllowedException` on cold background starts, e.g. from WorkManager). Type `connectedDevice` with its Android 14 prerequisites (`CHANGE_NETWORK_STATE`/`CHANGE_WIFI_MULTICAST_STATE`) |
+| TV receiver FGS | Start from an eligible `MainActivity` or non-exported `TvLinkSettingsActivity` foreground start after upstream account authorization. Type `connectedDevice` with its Android 14 prerequisites (`CHANGE_NETWORK_STATE`/`CHANGE_WIFI_MULTICAST_STATE`). See D005. |
 | TV receiving | v1: app must be open on the TV. v1.1: optional "keep receiving" with a user-visible notification. Launching playback from the background stays unsupported; the phone shows "Open CloudStream on TV" |
 | Phone background | FGS keeps the session and notification alive while a TV session is active |
 | Network change | Socket closes, then backoff reconnect (1→30 s) by authenticated `kid`, cached IP first |
-| Low-RAM TV boxes | Raw TCP + noise-java, no server framework. Benchmark the idle footprint at P0 (target < 3 MB heap) |
+| Low-RAM TV boxes | Raw TCP and the qualified Noise engine, no server framework. Benchmark the idle footprint at P0 (target < 3 MB heap) |
 | Logging | Opaque ids and structured errors only. URLs, cookies and headers are never logged at any level by tvlink. Upstream's own logs are out of scope, which is documented |
 
 ---
 
 ## 12. Security summary
-- QR pairing via Noise XXpsk3; sessions via Noise IK; reviewed library, no hand-rolled crypto.
+- QR pairing uses Noise XXpsk3. Reconnect uses Noise IK. D005 records engine provenance, interoperability fixtures and integrated qualification gates.
 - Per-peer grants on every message, controller lease, resource limits, revocation closes sessions.
 - Credentials (cookies/UA) are host-scoped and never follow redirects. The relay is deferred.
 - Extensions: suggestions only; installs need TV-side approval and come from repos already trusted on the TV.
@@ -402,7 +402,7 @@ The Phase 0 feature task owns its scripted cases and fixtures. Run them on a pho
 2. Hosts binding stream tokens to the client (TLS fingerprint etc.) — these show as `requiresPhone` / "won't play on TV" until the relay ships.
 3. Sibling rebuild via `APIRepository.load` duplicates one page load per handoff. It's cached, but slow providers still pay for it once.
 4. v1 handoff waits for all upstream extractors (upstream loading dialog). Progressive handoff is P6.
-5. `noise-java` maintenance is low-activity. It's small enough to vendor and audit; alternative: Tink-backed TLS with pinned keys.
+5. The qualified Noise engine and private artifact require upkeep. Apply D005's platform and footprint checks to each integrated candidate.
 
 ---
 
@@ -412,7 +412,7 @@ The Phase 0 feature task owns its scripted cases and fixtures. Run them on a pho
 |---|---|---|
 | PIN SAS unauthenticated / grindable | Sol C | QR-only in v1; PIN v1.1 uses commitment-based NC + approve (§4.4) |
 | Extension sync = remote code install | Sol C, Hyd H3 | Suggestions only; TV approval; TV's own repo copy; no push/uninstall (§9) |
-| Hand-rolled handshake weaker than IK | Sol H | noise-java IK/XXpsk3 (§4.5) |
+| Hand-rolled handshake weaker than IK | Sol H | Qualified Noise IK/XXpsk3 engine (§4.5 and D005) |
 | Grants, lease, resource limits | Sol H | §3, §4.5 |
 | Cookie/relay boundary, SSRF | Sol H, Hyd H4 | Host-scoped creds, interceptor/verifier detection on MainAPI, relay deferred (§6.2, §6.5) |
 | `setKey` double-encodes | Sol H | Raw editor apply (§8.4) |
@@ -437,7 +437,7 @@ The Phase 0 feature task owns its scripted cases and fixtures. Run them on a pho
 | Backup leakage of tvlink state | Sol M, Hyd H6 | App-private no-backup files plus export and restore tests (§4.2, §10) |
 | Hook count undercounted; nav/updateNavBar | Sol M, Hyd H6 | Settings as Activity, bar in cast holder, CI budget (§2) |
 | Overlay ComposeView clash | Hyd M1 | `cast_mini_controller_holder` (§7.2) |
-| QR deps (zxing redundant, GMS scanner) | Hyd M2 | qrcode-kotlin; GMS scanner optional (§1) |
+| QR deps (zxing redundant, GMS scanner) | Hyd M2 | qrcode-kotlin and shared pairing-URI entry (§1 and D005) |
 | NSD reliability, discovery deadlock | Sol L, Hyd M3 | Serialised resolve, IPv4, MulticastLock, ip cache, browse while foreground (§4.1) |
 | Missing quality/speed/resize; CEC volume; approval friction | Hyd M4 | Added to state/cmds; REMOTE playback type; no approval for QR (§7) |
 | Volume/logging overpromise | Sol L | §7.2, §11 |
