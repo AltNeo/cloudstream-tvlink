@@ -44,7 +44,7 @@ Before dispatching green work, make worker test directories read-only with `chmo
 
 QC rejects hardcoded results or special cases aimed at test inputs. Record an incident when found. Reject any assertion weakening immediately and record an incident.
 
-A DeepSeek worker verifies each feature with the phone AVD on the emulation host and the real TV. Read the TV selector from `TVLINK_TV_SERIAL` or local config. Use `uiautomator dump` to locate UI elements and drive visible controls with `input tap` and `input keyevent`. Take screenshots at outcome checkpoints. Keep reports and screenshots local.
+A DeepSeek worker verifies each feature with the phone AVD on the emulation host and the real TV. If DeepSeek cannot start on that host, use the owner-approved Luna fallback in D004 for device checks only. Read the TV selector from `TVLINK_TV_SERIAL` or local config. Use `uiautomator dump` to locate UI elements and drive visible controls with `input tap` and `input keyevent`. Take screenshots at outcome checkpoints. Keep reports and screenshots local.
 
 Verify manual-address pairing first. For QR pairing, capture the TV screen with `adb -s "$TVLINK_TV_SERIAL" exec-out screencap -p > tv.png` in local storage, feed it into the emulator virtual scene or a virtual camera, and scan through the phone UI. If camera injection is infeasible, record the QR result as a gap in the local report. A failed flow starts the incident, guard and fix loop.
 
