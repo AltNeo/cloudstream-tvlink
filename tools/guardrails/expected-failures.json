@@ -1,17 +1,4 @@
 {
   "version": 1,
-  "entries": [
-    {
-      "suite": "guardrails-unittest",
-      "path": "tools/guardrails/tests/test_bootstrap_registry.py",
-      "id": "registry_reads_pending_assertions",
-      "scope": "guardrails"
-    },
-    {
-      "suite": "guardrails-unittest",
-      "path": "tools/guardrails/tests/test_bootstrap_registry.py",
-      "id": "registry_rejects_malformed_or_duplicate_entries",
-      "scope": "guardrails"
-    }
-  ]
+  "entries": []
 }
