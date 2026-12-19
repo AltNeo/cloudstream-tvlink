@@ -35,7 +35,9 @@ Each row is one behavioral red followed by its green unless a row calls for boun
 | P0.1c · `wire_hello_bye_round_trip`, `wire_unknown_type_and_major_mismatch`, `wire_rejects_malformed_envelope` | Pure JVM wire DTOs and dispatch outcomes | 6/240 |
 | P0.2a.1 · `noise_private_artifact_reproducible`, `noise_private_artifact_rejects_changed_input` | Import the exact approved standalone transformer through D005. The red suite resolves the pinned input solely for CLI tests. | 6/320 |
 | P0.2a.2 · `noise_runtime_wiring_ignores_stale_legacy_jar`, `noise_build_reuses_configuration_cache`, `noise_closure_retains_descriptor_only_classes` | Artifact wiring and previously reviewed packaging guards | 7/300 |
-| P0.2a.3 · `noise_xxpsk3_vector`, `pair_rejects_wrong_psk_and_tv_key` | Carry the qualified engine and exercise authenticated QR handshake in bounded historical slices | 7/300 |
+| P0.2a.3a · `noise_factory_accepts_only_qualified_protocol_names`, `noise_constructor_checks_keys_before_handshake` | Carry exact factory, validated handshake construction, early peer visibility and close | 6/320 |
+| P0.2a.3b · `noise_xxpsk3_vector`, `noise_ik_vector`, `pair_rejects_wrong_psk_and_tv_key` | Carry exact handshake methods and pinning, using independent Cacophony and Snow vectors | 6/320 |
+| P0.2a.3c · `noise_transport_matches_independent_vectors`, `noise_transport_rejects_reserved_nonce`, `noise_clears_owned_secrets` | Carry the remaining exact split, transport and secret cleanup behavior | 6/320 |
 | P0.2b · `pair_expired_replayed_and_concurrent_redemption` | Atomic single-use pairing window | 6/240 |
 | P0.2c · `noise_ik_vector`, `ik_requires_both_pinned_keys`, `session_reestablishes_at_limits` | IK reconnect and session lifetime bounds | 7/300 |
 | P0.3a · `trust_survives_relaunch`, `forget_closes_session`, `restore_mismatch_requires_repair` | App module use (H2), private trust and identity state | 7/300 |
@@ -53,6 +55,8 @@ Use `noBackupFilesDir/tvlink/` for identity and trust. Check exclusion from both
 Manual saved-TV endpoints accept numeric IPv4 or bracketed IPv6, with an optional decimal port from 1 through 65535 and default 46910. Reject schemes, userinfo, paths, CIDR, zone identifiers and unbracketed IPv6. This fallback supplies a network hint for pinned reconnect. Use RFC 5737 and RFC 3849 fixtures.
 
 ## Council decisions
+
+During P0.2a.3 keep the module standalone and preserve tagged stubs until each corresponding green. Verify both D005 source blobs at the final engine head. App consumers and H2 require the fully assembled engine and D005's API 23 and runtime qualification.
 
 Apply the previously approved C1 URI entry, C2 qualified engine and C3-Rfinal receiver lifecycle as recorded in [D005](../decisions/D005-stage-one-pairing.md). The minimum stage flow displays the TV QR and supports shared-parser phone entry. Track a local camera acceptance gap if the camera path cannot be exercised. Use the pinned artifact and independent interoperability vectors before integrating the engine into app runtime.
 
