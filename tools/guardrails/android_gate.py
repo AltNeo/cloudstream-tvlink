@@ -65,6 +65,7 @@ def main() -> int:
         return fail("Android gate requires a full clone with a Git directory.")
     env = dict(os.environ, JAVA_HOME=str(java_home), ANDROID_HOME=str(sdk.resolve()))
     env["PATH"] = str(java_home / "bin") + os.pathsep + env.get("PATH", "")
+    env["TZ"] = "UTC"
     try:
         return subprocess.run(["./gradlew", *GRADLE_TASKS], cwd=repo, env=env).returncode
     except OSError:
