@@ -1,4 +1,6 @@
 import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFile
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
@@ -18,15 +20,28 @@ tasks.withType<JavaCompile>().configureEach {
     options.release.set(libs.versions.jvmTarget.get().toInt())
 }
 
-dependencies {
-    testImplementation(libs.junit)
-}
-
-private val noiseBcInput by configurations.creating {
+val noiseBcInput by configurations.creating {
     isCanBeConsumed = false
     isTransitive = false
 }
 dependencies.add(noiseBcInput.name, "org.bouncycastle:bcprov-jdk18on:1.87")
+
+abstract class NoiseBcArguments : CommandLineArgumentProvider {
+    @get:Input
+    abstract val inputPath: Property<String>
+
+    @get:Input
+    abstract val outputPath: Property<String>
+
+    override fun asArguments(): Iterable<String> = listOf(inputPath.get(), outputPath.get())
+}
+
+abstract class NoiseVerifyArguments : CommandLineArgumentProvider {
+    @get:Input
+    abstract val artifactPath: Property<String>
+
+    override fun asArguments(): Iterable<String> = listOf("--verify-final-artifact", artifactPath.get())
+}
 
 abstract class NoiseArtifactTestArguments : CommandLineArgumentProvider {
     @get:InputFile
@@ -41,6 +56,39 @@ abstract class NoiseArtifactTestArguments : CommandLineArgumentProvider {
         "-Dnoise.bc.input=${sourceJar.get().asFile.absolutePath}",
         "-Dnoise.bc.transformer=${transformer.get().asFile.absolutePath}",
     )
+}
+
+val rawX25519Artifact = layout.buildDirectory.file("generated/noise/bc-raw-x25519-final.jar")
+val noiseBcInputFile = noiseBcInput.elements.map { files -> files.single().asFile }
+val noiseBcTransformer = layout.projectDirectory.file("tools/MinimizeBc.java")
+val javaExecutable = File(System.getProperty("java.home"), "bin/java").absolutePath
+
+val generateRawX25519Artifact by tasks.registering(Exec::class) {
+    inputs.file(noiseBcInputFile)
+    inputs.file(noiseBcTransformer)
+    outputs.file(rawX25519Artifact)
+    executable(javaExecutable)
+    args(noiseBcTransformer.asFile.absolutePath, "--final-artifact")
+    argumentProviders.add(objects.newInstance<NoiseBcArguments>().apply {
+        inputPath.set(noiseBcInputFile.map { it.absolutePath })
+        outputPath.set(rawX25519Artifact.map { it.asFile.absolutePath })
+    })
+}
+
+val verifyRawX25519Artifact by tasks.registering(Exec::class) {
+    dependsOn(generateRawX25519Artifact)
+    inputs.file(rawX25519Artifact)
+    inputs.file(noiseBcTransformer)
+    executable(javaExecutable)
+    args(noiseBcTransformer.asFile.absolutePath)
+    argumentProviders.add(objects.newInstance<NoiseVerifyArguments>().apply {
+        artifactPath.set(rawX25519Artifact.map { it.asFile.absolutePath })
+    })
+}
+
+dependencies {
+    implementation(files(rawX25519Artifact).builtBy(verifyRawX25519Artifact))
+    testImplementation(libs.junit)
 }
 
 tasks.test {
