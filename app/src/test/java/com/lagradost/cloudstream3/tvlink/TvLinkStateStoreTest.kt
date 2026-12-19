@@ -1,0 +1,108 @@
+package com.lagradost.cloudstream3.tvlink
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicInteger
+
+class TvLinkStateStoreTest {
+    @Test
+    fun trust_survives_relaunch() {
+        val directory = Files.createTempDirectory("tvlink-state").toFile()
+        val peerKey = ByteArray(32) { (it + 7).toByte() }
+        val peer = TvLinkPeer("tv-1", "Living Room TV", peerKey, "192.0.2.10:46910", setOf("play", "control"))
+        val store = TvLinkStateStore(directory, SyntheticRandom(1))
+        store.trustPeer(peer)
+        val localKey = store.localPublicKey()
+        val keyId = store.localKeyId()
+        assertArrayEquals(MessageDigest.getInstance("SHA-256").digest(localKey).copyOfRange(0, 16), keyId)
+
+        val reopened = TvLinkStateStore(directory, SyntheticRandom(99))
+        assertFalse(reopened.requiresRepair)
+        assertArrayEquals(localKey, reopened.localPublicKey())
+        assertArrayEquals(keyId, reopened.localKeyId())
+        val loaded = reopened.peer("tv-1")
+        assertNotNull(loaded)
+        assertEquals("Living Room TV", loaded!!.name)
+        assertArrayEquals(peerKey, loaded.staticPublicKey)
+        assertEquals("192.0.2.10:46910", loaded.endpoint)
+        assertEquals(setOf("play", "control"), loaded.grants)
+
+        val expectedKey = peerKey.copyOf()
+        peerKey.fill(0)
+        assertArrayEquals("trusted key must be copied", expectedKey, reopened.peer("tv-1")!!.staticPublicKey)
+        val returned = reopened.peer("tv-1")!!.staticPublicKey
+        returned[0] = (returned[0].toInt() xor 1).toByte()
+        assertArrayEquals("returned key must be a defensive copy", expectedKey, reopened.peer("tv-1")!!.staticPublicKey)
+    }
+
+    @Test
+    fun forget_closes_session() {
+        val directory = Files.createTempDirectory("tvlink-state").toFile()
+        val closed = ArrayList<String>()
+        val store = TvLinkStateStore(directory, SyntheticRandom(2)) { closed += it }
+        store.trustPeer(TvLinkPeer("tv-1", "Living Room TV", ByteArray(32) { 1 }, "192.0.2.10:46910"))
+        store.trustPeer(TvLinkPeer("tv-2", "Bedroom TV", ByteArray(32) { 2 }, "192.0.2.11:46910"))
+        assertTrue(store.forgetPeer("tv-1"))
+        assertNull(store.peer("tv-1"))
+        assertNotNull(store.peer("tv-2"))
+        assertEquals(listOf("tv-1"), closed)
+        assertFalse(store.forgetPeer("tv-1"))
+        assertEquals(listOf("tv-1"), closed)
+
+        val reopened = TvLinkStateStore(directory, SyntheticRandom(9))
+        assertNull(reopened.peer("tv-1"))
+        assertNotNull(reopened.peer("tv-2"))
+
+        assertThrows(IllegalArgumentException::class.java) {
+            reopened.trustPeer(TvLinkPeer("bad-31", "Bad", ByteArray(31)))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            reopened.trustPeer(TvLinkPeer("bad-33", "Bad", ByteArray(33)))
+        }
+        assertNull(reopened.peer("bad-31"))
+        assertNull(reopened.peer("bad-33"))
+    }
+
+    @Test
+    fun restore_mismatch_requires_repair() {
+        val original = Files.createTempDirectory("tvlink-state").toFile()
+        val source = TvLinkStateStore(original, SyntheticRandom(3))
+        source.trustPeer(TvLinkPeer("tv-1", "Living Room TV", ByteArray(32) { 5 }, "192.0.2.10:46910"))
+
+        val restored = Files.createTempDirectory("tvlink-state").toFile()
+        TvLinkStateStore(restored, SyntheticRandom(4))
+        File(restored, TvLinkStateStore.TRUST_FILE).writeBytes(File(original, TvLinkStateStore.TRUST_FILE).readBytes())
+        val store = TvLinkStateStore(restored, SyntheticRandom(5))
+        assertTrue(store.requiresRepair)
+        assertNull(store.peer("tv-1"))
+        assertTrue(store.peers().isEmpty())
+
+        val repaired = TvLinkStateStore(restored, SyntheticRandom(6))
+        assertFalse(repaired.requiresRepair)
+        assertNull(repaired.peer("tv-1"))
+        assertTrue(repaired.peers().isEmpty())
+
+        val corrupted = Files.createTempDirectory("tvlink-state").toFile()
+        File(corrupted, TvLinkStateStore.TRUST_FILE).writeBytes(byteArrayOf(1, 2, 3, 4))
+        val corruptStore = TvLinkStateStore(corrupted, SyntheticRandom(7))
+        assertTrue(corruptStore.requiresRepair)
+        assertTrue(corruptStore.peers().isEmpty())
+    }
+
+    private class SyntheticRandom(seed: Int) : SecureRandom() {
+        private val next = AtomicInteger(seed)
+        override fun nextBytes(bytes: ByteArray) {
+            bytes.indices.forEach { bytes[it] = next.getAndIncrement().toByte() }
+        }
+    }
+}
