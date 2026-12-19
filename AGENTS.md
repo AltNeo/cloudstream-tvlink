@@ -32,7 +32,7 @@ This fork is published on a **public** branch. Rules for any agent (or human) wo
 
 The owner configures agent write scopes locally in untracked permissions. CI validates repository policy. Opus reviews the final diff, and the owner records exact-head approval as specified in T00a. Local role checks are advisory. Only the owner holds push credentials.
 
-Per-task pipeline: **Sol spec and test plan → Opus spec review → Sol red commit → Opus red review → DeepSeek green commit → Sol QC → Opus final diff review → device verification where applicable → merge.**
+Per-task pipeline: **Sol spec and test plan → [Opus review where required by D006] → Sol red commit → [Opus red review where required by D006] → DeepSeek green commit → Sol QC → [Opus final diff review where required by D006] → device verification where applicable → merge.** Opus reviews are sparse per [D006](design/lanlink/decisions/D006-sparse-opus-review.md): only security-critical code (red and final diff), architecture/decision changes, the end-of-stage final diff, and 3-strike or suspected test-weakening escalations; other slices use Gatekeeper/QC only.
 
 Dispatch DeepSeek via Paseo using `pi/deepseek-scheduled/deepseek-smart` with high thinking. Keep one worker active when eligible work is available and use up to three for independent tasks. Return rejected diffs with specific reasons. Dispatch the adversarial reviewer via Paseo using `claude/claude-opus-5-5` with low thinking.
 
