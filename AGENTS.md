@@ -24,15 +24,21 @@ This fork is published on a **public** branch. Rules for any agent (or human) wo
 ## 4. Roles & pipeline
 | Role | Model | Does | Never does |
 |---|---|---|---|
-| Orchestrator | Claude (Sonnet) | Plans, writes task specs in `design/`, dispatches, runs read-only verification, merges docs | Writes or edits code/tests/build files. |
-| Decider / spec author | GPT-6.2-Sol | Task specs, test plans, decisions | Ships its own decisions unreviewed |
+| Orchestrator | Claude (Opus) | Plans, decides, dispatches Sol, and runs read-only verification | Writes or edits code/tests/build files. |
+| Gatekeeper / QC | GPT-6.2-Sol | Writes task specs, test plans and red tests. Dispatches workers and verifies tests, privacy, hook budget and commit limits for every diff. | Writes production code |
 | Adversarial reviewer | Claude Opus | Attacks every Sol decision and every diff before merge | Implements |
 | Architecture committee | Gemini Hydrogen + GPT-6.2-Sol + Claude Opus | Any change to `ARCHITECTURE.md` decisions | |
-| Implementer | GPT-6-Luna | TDD implementation of an approved task spec | Changes the spec, skips tests |
+| Implementer | DeepSeek Smart | Implements approved specs in green commits. | Changes the spec or behavioral assertions |
 
 The owner configures agent write scopes locally in untracked permissions. CI validates repository policy. Opus reviews the final diff, and the owner records exact-head approval as specified in T00a. Local role checks are advisory. Only the owner holds push credentials.
 
-Per-task pipeline: **Sol spec + test plan → Opus attack → fixes → Luna red commit (failing tests) → Luna green commit → Opus diff review → user-flow verification on device where applicable → merge.**
+Per-task pipeline: **Sol spec and test plan → Opus spec review → Sol red commit → DeepSeek green commit → Sol QC → Opus final diff review → device verification where applicable → merge.**
+
+Dispatch DeepSeek via Paseo using `pi/deepseek-scheduled/deepseek-smart` with high thinking. Keep one worker active when eligible work is available and use up to three for independent tasks. Return rejected diffs with specific reasons. Dispatch the adversarial reviewer via Paseo using `claude/claude-opus-5-5` with low thinking.
+
+Record each bug or instance of bad agent behavior in a numbered file under `design/lanlink/incidents/`. Close it only after verifying a regression test, lint or CI check, or pre-commit guard.
+
+A DeepSeek worker verifies each feature by inspecting the phone AVD and real TV screens and driving the visible UI with input events. Read device selectors from local config or the environment. Keep reports and screenshots local. A failed flow starts the incident, guard and fix loop.
 
 ## 5. Engineering rules
 - **TDD:** `feat:` and `fix:` require a committed behavioral red test before the green fix or implementation. Behavior-changing tooling follows the same rule. Other prefixes follow the T00b path and evidence rules. Every product regression gets an executable test.
