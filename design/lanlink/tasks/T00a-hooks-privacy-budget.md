@@ -16,6 +16,15 @@ Land first under [D001](../decisions/D001-budget-and-t00-split.md). Owner author
 6. Run normal pre-push checks explicitly over the exact bootstrap head and all outgoing refs, including historical privacy and the final ledgers. Owner and Opus review that exact SHA, manual red/green evidence and workflow replacement tests. With protection temporarily absent, the owner creates `lan-mobile-control` at that SHA using the installed hook. Publish only that ref. This seeds the base workflow before any PR depends on it.
 7. Disable local bootstrap mode, rerun full setup and enable protection on the seeded branch. Open a compliant verification PR and confirm the trusted workflow posts policy and Opus statuses on its head. Make both statuses required and pin each to the dedicated App before admitting regular PRs. During setup the owner keeps the branch closed to other writes and merges. Replay activation follows T00b.
 
+## Local gate and pending owner actions
+
+Run `python3 tools/guardrails/android_gate.py` from a full clone with JDK 17 and the local Android SDK. This wrapper checks the environment before running the required Gradle task set.
+
+- [ ] Owner completes private fork and identity enrollment and records the legacy audit.
+- [ ] Owner provisions the status App and protected Environment, seeds the audited head, and enables branch protection.
+
+These actions gate publication and protected-base enrollment. Local T00b and T00c work may continue in parallel.
+
 ## Contract
 
 - `tools/githooks/setup` installs checkout hooks idempotently and refuses conflicting config. Support Linux/macOS with Git and Python 3.11+. Store local enrollment in Git's private info directory with mode 0600. Pre-commit checks the index. Commit-msg checks the whole message and commit shape. Use NUL-delimited Git plumbing, raw blobs and argv subprocesses. Reject an unmerged index. Read policy inputs from the index or trusted config.
