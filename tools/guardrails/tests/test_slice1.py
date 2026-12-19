@@ -273,6 +273,7 @@ class SliceOneTests(unittest.TestCase):
             "#!/usr/bin/env python3\nimport os, sys\n"
             "mode = sys.argv[1]\n"
             "if mode == 'modes': print('staged')\n"
+            "elif mode == 'capabilities': print('{\"staged\":[\"privacy\",\"budget\"]}')\n"
             "elif mode == 'red-test':\n print('TVLINK-RED:index_partial_stage', file=sys.stderr); raise SystemExit(1)\n"
             "elif mode == 'staged': open(os.environ['TVLINK_MARKER'], 'w').write('ran')\n"
         )
