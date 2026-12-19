@@ -1,3 +1,7 @@
 # TV Link invariants
 
 Record one line per invariant with the executable guard that enforces it.
+
+- Prepared pre-commit activates only after both staged capabilities are ready and refuses invalid readiness. Guarded by `test_bootstrap_readiness.py`.
+- Staged validation sees the caller Git identity while bootstrap remains a checkout-local opt-in. Guarded by `test_staged_hook_preserves_caller_git_identity` and `test_bootstrap_opt_in_ignores_caller_git_config`.
+- Bootstrap registry entries conform to the declared schema and use unique test IDs. Guarded by `test_bootstrap_registry.py`.

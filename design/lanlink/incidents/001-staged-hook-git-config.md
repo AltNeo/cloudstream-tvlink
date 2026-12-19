@@ -4,4 +4,4 @@ Opus rejected the D003 green diff because the prepared hook passed its isolated 
 
 The guard is a Sol-authored regression test that uses a fixture global Git config and checks that staged validation sees the caller's configured name. The readiness query keeps its isolated configuration.
 
-Status: open pending the regression pass and final review.
+Status: closed. The regression failed at the named assertion on `a8b17f12` and passed after `c5e282da`. Opus reviewed the green diff. The independent host suite passed all 200 tests on `bb36aecd`.
