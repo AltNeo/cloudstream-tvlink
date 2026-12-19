@@ -4,7 +4,7 @@ Status: proposed
 
 Scope: `tools/flows/**`, `design/lanlink/**`
 
-Requires T00a and T00b. Owner authorizes after Opus spec review. Luna adds fake-driver tests first. Limit each red or green commit to 12 paths and 350 added plus deleted lines. Stop for a spec revision if a slice exceeds either cap.
+Requires T00a and T00b. Owner authorizes after Opus spec review. Sol adds fake-driver tests first. DeepSeek implements the green slices. Limit each red or green commit to 12 paths and 350 added plus deleted lines. Stop for a spec revision if a slice exceeds either cap.
 
 ## Runner contract
 
