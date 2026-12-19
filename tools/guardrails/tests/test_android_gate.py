@@ -28,7 +28,7 @@ class AndroidGateTests(unittest.TestCase):
         self.env.pop("ANDROID_SDK_ROOT", None)
         gradle = self.repo / "gradlew"
         gradle.write_text(
-            '#!/bin/sh\nprintf "%s\\n" "$@" > invocation\nexit 7\n',
+            '#!/bin/sh\nprintf "%s\\n" "$@" > invocation\nprintf "%s\\n" "$TZ" > zone\nexit 7\n',
             encoding="utf-8",
         )
         gradle.chmod(0o700)
@@ -76,3 +76,11 @@ printf '%s\\n' 'openjdk version "{major}.0.1"' >&2
                 self.env["ANDROID_HOME"] = str(self.sdk)
                 (self.repo / ".git").rmdir()
                 (self.repo / ".git").write_text("gitdir: fixture\n", encoding="utf-8")
+
+
+
+    def test_android_gate_uses_utc_for_gradle(self):
+        self.env["TZ"] = "Asia/Kolkata"
+        self.assertEqual(self.run_gate().returncode, 7)
+        self.assertEqual((self.repo / "zone").read_text().strip(), "UTC",
+                         "TVLINK-RED:android_gate_uses_utc_for_gradle")
