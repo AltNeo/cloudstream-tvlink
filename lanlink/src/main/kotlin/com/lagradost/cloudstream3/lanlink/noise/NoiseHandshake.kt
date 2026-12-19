@@ -37,15 +37,20 @@ class NoiseHandshake internal constructor(
     private var cipherNonce = 0L
     private var messageIndex = 0
     private var failed = false
+    private var splitConsumed = false
     private var remoteKeyVerified = false
-    private val patterns = if (xx) listOf(
-        MessagePattern(NoiseRole.INITIATOR, listOf(Token.E)),
-        MessagePattern(NoiseRole.RESPONDER, listOf(Token.E, Token.EE, Token.S, Token.ES)),
-        MessagePattern(NoiseRole.INITIATOR, listOf(Token.S, Token.SE, Token.PSK)),
-    ) else listOf(
-        MessagePattern(NoiseRole.INITIATOR, listOf(Token.E, Token.ES, Token.S, Token.SS)),
-        MessagePattern(NoiseRole.RESPONDER, listOf(Token.E, Token.EE, Token.SE)),
-    )
+    private val patterns = if (xx) {
+        listOf(
+            MessagePattern(NoiseRole.INITIATOR, listOf(Token.E)),
+            MessagePattern(NoiseRole.RESPONDER, listOf(Token.E, Token.EE, Token.S, Token.ES)),
+            MessagePattern(NoiseRole.INITIATOR, listOf(Token.S, Token.SE, Token.PSK)),
+        )
+    } else {
+        listOf(
+            MessagePattern(NoiseRole.INITIATOR, listOf(Token.E, Token.ES, Token.S, Token.SS)),
+            MessagePattern(NoiseRole.RESPONDER, listOf(Token.E, Token.EE, Token.SE)),
+        )
+    }
 
     init {
         require(protocolName == XXPSK3 || protocolName == IK) { "unsupported Noise protocol" }
@@ -65,19 +70,20 @@ class NoiseHandshake internal constructor(
         }
     }
 
-    fun writeMessage(payload: ByteArray): ByteArray = checkUsable {
-        check(messageIndex < patterns.size && patterns[messageIndex].sender == role) { "unexpected Noise write" }
-        if (xx && initiator && messageIndex == 2 && !remoteKeyVerified) {
-            throw NoiseException("Noise peer key has not been verified")
-        }
-        if (!xx && role == NoiseRole.RESPONDER && messageIndex == 1 && !remoteKeyVerified) {
-            failed = true
-            clearHandshakeSecrets()
-            throw NoiseException("Noise peer key has not been verified")
-        }
-        if (wireLength(patterns[messageIndex], payload.size) > MAX_MESSAGE_SIZE) {
-            throw NoiseException("Noise message exceeds wire limit")
-        }
+    fun writeMessage(payload: ByteArray): ByteArray {
+        checkUsable {
+            check(messageIndex < patterns.size && patterns[messageIndex].sender == role) { "unexpected Noise write" }
+            if (xx && initiator && messageIndex == 2 && !remoteKeyVerified) {
+                throw NoiseException("Noise peer key has not been verified")
+            }
+            if (!xx && role == NoiseRole.RESPONDER && messageIndex == 1 && !remoteKeyVerified) {
+                failed = true
+                clearHandshakeSecrets()
+                throw NoiseException("Noise peer key has not been verified")
+            }
+            if (wireLength(patterns[messageIndex], payload.size) > MAX_MESSAGE_SIZE) {
+                throw NoiseException("Noise message exceeds wire limit")
+            }
         val output = ByteArrayOutputStream()
         patterns[messageIndex].tokens.forEach { token ->
             when (token) {
@@ -92,10 +98,12 @@ class NoiseHandshake internal constructor(
         }
         output.write(encryptAndHash(payload))
         messageIndex++
-        output.toByteArray()
+        return output.toByteArray()
+        }
     }
 
-    fun readMessage(ciphertext: ByteArray): ByteArray = checkUsable {
+    fun readMessage(ciphertext: ByteArray): ByteArray {
+        checkUsable {
         check(messageIndex < patterns.size && patterns[messageIndex].sender != role) { "unexpected Noise read" }
         if (ciphertext.size > MAX_MESSAGE_SIZE) throw NoiseException("Noise message exceeds wire limit")
         var cursor = 0
@@ -119,7 +127,8 @@ class NoiseHandshake internal constructor(
         }
         val payload = decryptAndHash(ciphertext.copyOfRange(cursor, ciphertext.size))
         messageIndex++
-        payload
+        return payload
+        }
     }
 
     private fun wireLength(pattern: MessagePattern, payloadLength: Int): Int {
@@ -127,7 +136,10 @@ class NoiseHandshake internal constructor(
         var length = 0
         pattern.tokens.forEach { token ->
             when (token) {
-                Token.E -> { length += KEY_SIZE; if (xx) encrypted = true }
+                Token.E -> {
+                    length += KEY_SIZE
+                    if (xx) encrypted = true
+                }
                 Token.S -> length += KEY_SIZE + if (encrypted) TAG_SIZE else 0
                 Token.EE, Token.ES, Token.SE, Token.SS, Token.PSK -> encrypted = true
             }
@@ -137,7 +149,11 @@ class NoiseHandshake internal constructor(
 
     private inline fun <T> checkUsable(operation: () -> T): T {
         if (failed) throw NoiseException("Noise handshake has failed")
-        return try { operation() } catch (failure: NoiseException) { throw failure } catch (failure: Exception) {
+        return try {
+            operation()
+        } catch (failure: NoiseException) {
+            throw failure
+        } catch (failure: Exception) {
             failed = true
             clearHandshakeSecrets()
             throw NoiseException("Noise handshake failed", failure)
@@ -145,13 +161,24 @@ class NoiseHandshake internal constructor(
     }
 
     fun handshakeHash(): ByteArray {
-        checkNotFailed(); check(messageIndex == patterns.size) { "Noise handshake is incomplete" }
+        checkNotFailed()
+        check(messageIndex == patterns.size) { "Noise handshake is incomplete" }
         return hash.copyOf()
     }
 
     fun close() {
         failed = true
         clearHandshakeSecrets()
+    }
+
+    internal fun ownedKeyMaterialClearedForTest(includeTranscript: Boolean = false): Boolean {
+        val cleared = localStaticPrivate.all { it == 0.toByte() } &&
+            localEphemeralPrivate.all { it == 0.toByte() } &&
+            preSharedKeys.all { key -> key.all { it == 0.toByte() } } &&
+            chainingKey.all { it == 0.toByte() } &&
+            cipherKey?.all { it == 0.toByte() } != false &&
+            remoteEphemeralPublic?.all { it == 0.toByte() } != false
+        return cleared && (!includeTranscript || hash.all { it == 0.toByte() })
     }
 
     fun remoteStaticPublicKey(): ByteArray? {
@@ -178,6 +205,12 @@ class NoiseHandshake internal constructor(
         remoteKeyVerified = true
     }
 
+    fun authenticatedInitiatorStaticPublicKeyForLookup(): ByteArray? {
+        checkNotFailed()
+        if (xx || role != NoiseRole.RESPONDER || messageIndex != 1) return null
+        return remoteStaticPublic?.copyOf()
+    }
+
     fun requireRemoteStaticPublicKey(expected: ByteArray): ByteArray {
         checkNotFailed()
         val beforeIkResponse = !xx && role == NoiseRole.RESPONDER && messageIndex == 1
@@ -194,11 +227,18 @@ class NoiseHandshake internal constructor(
         return actual.copyOf()
     }
 
-    fun toTransport(): NoiseTransport =
-        throw NotImplementedError("TVLINK-RED:noise_transport_matches_independent_vectors|noise_clears_owned_secrets")
-
-    internal fun ownedKeyMaterialClearedForTest(includeTranscript: Boolean = false): Boolean =
-        throw NotImplementedError("TVLINK-RED:noise_clears_owned_secrets")
+    fun toTransport(): NoiseTransport {
+        checkNotFailed()
+        check(messageIndex == patterns.size) { "Noise handshake is incomplete" }
+        if (splitConsumed) throw NoiseException("Noise split has already been consumed")
+        val keys = deriveKeys(chainingKey, ByteArray(0), 2)
+        val first = if (initiator) keys[0] else keys[1]
+        val second = if (initiator) keys[1] else keys[0]
+        splitConsumed = true
+        val transport = NoiseTransport(first, second)
+        clearHandshakeKeyMaterial()
+        return transport
+    }
 
     private fun checkNotFailed() {
         if (failed) throw NoiseException("Noise handshake has failed")
@@ -206,20 +246,32 @@ class NoiseHandshake internal constructor(
 
     private fun clearHandshakeSecrets() {
         clearHandshakeKeyMaterial()
-        hash.fill(0); remoteStaticPublic?.fill(0); remoteStaticPublic = null; remoteKeyVerified = false
+        hash.fill(0)
+        remoteStaticPublic?.fill(0)
+        remoteStaticPublic = null
+        remoteKeyVerified = false
     }
 
     private fun clearHandshakeKeyMaterial() {
-        chainingKey.fill(0); cipherKey?.fill(0); cipherKey = null
-        remoteEphemeralPublic?.fill(0); remoteEphemeralPublic = null
-        preSharedKeys.forEach { it.fill(0) }; localStaticPrivate.fill(0); localEphemeralPrivate.fill(0)
+        chainingKey.fill(0)
+        cipherKey?.fill(0)
+        cipherKey = null
+        remoteEphemeralPublic?.fill(0)
+        remoteEphemeralPublic = null
+        preSharedKeys.forEach { it.fill(0) }
+        localStaticPrivate.fill(0)
+        localEphemeralPrivate.fill(0)
     }
 
     private fun writeEphemeral(output: ByteArrayOutputStream) {
-        output.write(localEphemeralPublic); mixHash(localEphemeralPublic); if (xx) mixKey(localEphemeralPublic)
+        output.write(localEphemeralPublic)
+        mixHash(localEphemeralPublic)
+        if (xx) mixKey(localEphemeralPublic)
     }
 
-    private fun writeStatic(output: ByteArrayOutputStream) { output.write(encryptAndHash(localStaticPublic)) }
+    private fun writeStatic(output: ByteArrayOutputStream) {
+        output.write(encryptAndHash(localStaticPublic))
+    }
 
     private fun mixDh(privateScalar: ByteArray, publicBytes: ByteArray) {
         val shared = ByteArray(KEY_SIZE)
@@ -234,22 +286,35 @@ class NoiseHandshake internal constructor(
         }
     }
 
-    private fun mixEs() = if (initiator) mixDh(localEphemeralPrivate, remoteStaticPublic!!) else mixDh(localStaticPrivate, remoteEphemeralPublic!!)
+    private fun mixEs() {
+        if (initiator) mixDh(localEphemeralPrivate, remoteStaticPublic!!)
+        else mixDh(localStaticPrivate, remoteEphemeralPublic!!)
+    }
 
-    private fun mixSe() = if (initiator) mixDh(localStaticPrivate, remoteEphemeralPublic!!) else mixDh(localEphemeralPrivate, remoteStaticPublic!!)
+    private fun mixSe() {
+        if (initiator) mixDh(localStaticPrivate, remoteEphemeralPublic!!)
+        else mixDh(localEphemeralPrivate, remoteStaticPublic!!)
+    }
 
     private fun mixSs() = mixDh(localStaticPrivate, remoteStaticPublic!!)
 
     private fun mixKey(input: ByteArray) {
         val output = deriveKeys(chainingKey, input, 2)
-        chainingKey.fill(0); chainingKey = output[0]; cipherKey?.fill(0); cipherKey = output[1]; cipherNonce = 0
+        chainingKey.fill(0)
+        chainingKey = output[0]
+        cipherKey?.fill(0)
+        cipherKey = output[1]
+        cipherNonce = 0
     }
 
     private fun mixKeyAndHash(input: ByteArray) {
         val output = deriveKeys(chainingKey, input, 3)
-        chainingKey.fill(0); chainingKey = output[0]
-        try { mixHash(output[1]) } finally { output[1].fill(0) }
-        cipherKey?.fill(0); cipherKey = output[2]; cipherNonce = 0
+        chainingKey.fill(0)
+        chainingKey = output[0]
+        PskHashTemporary(output[1]).mixInto(::mixHash)
+        cipherKey?.fill(0)
+        cipherKey = output[2]
+        cipherNonce = 0
     }
 
     private fun mixHash(input: ByteArray) {
@@ -305,35 +370,83 @@ private enum class Token { E, S, EE, ES, SE, SS, PSK }
 private data class MessagePattern(val sender: NoiseRole, val tokens: List<Token>)
 
 class NoiseTransport internal constructor(
-    @Suppress("UNUSED_PARAMETER") private val writeKey: ByteArray,
-    @Suppress("UNUSED_PARAMETER") private val readKey: ByteArray,
+    private val writeKey: ByteArray,
+    private val readKey: ByteArray,
 ) {
-    @Suppress("unused") private var writeNonce = 0L
-    @Suppress("unused") private var readNonce = 0L
+    private var writeNonce = 0L
+    private var readNonce = 0L
+    private var failed = false
 
-    fun close(): Unit =
-        throw NotImplementedError("TVLINK-RED:noise_clears_owned_secrets")
+    fun close() {
+        failed = true
+        clearKeys()
+    }
 
-    @Suppress("UNUSED_PARAMETER")
-    internal fun ownedKeysClearedForTest(): Boolean =
-        throw NotImplementedError("TVLINK-RED:noise_clears_owned_secrets")
+    internal fun ownedKeysClearedForTest(): Boolean = writeKey.all { it == 0.toByte() } && readKey.all { it == 0.toByte() }
 
-    @Suppress("UNUSED_PARAMETER")
-    fun writeMessage(payload: ByteArray): ByteArray =
-        throw NotImplementedError("TVLINK-RED:noise_transport_matches_independent_vectors|noise_transport_rejects_reserved_nonce")
+    fun writeMessage(payload: ByteArray): ByteArray {
+        return protect {
+        if (payload.size > MAX_MESSAGE_SIZE - TAG_SIZE) throw NoiseException("Noise message exceeds wire limit")
+        rejectReservedNonce(writeNonce)
+        val message = aead(true, writeKey, writeNonce, ByteArray(0), payload)
+        writeNonce++
+        message
+        }
+    }
 
-    @Suppress("UNUSED_PARAMETER")
-    fun readMessage(ciphertext: ByteArray): ByteArray =
-        throw NotImplementedError("TVLINK-RED:noise_transport_matches_independent_vectors|noise_transport_rejects_reserved_nonce")
+    fun readMessage(ciphertext: ByteArray): ByteArray {
+        return protect {
+        if (ciphertext.size > MAX_MESSAGE_SIZE) throw NoiseException("Noise message exceeds wire limit")
+        rejectReservedNonce(readNonce)
+        val message = aead(false, readKey, readNonce, ByteArray(0), ciphertext)
+        readNonce++
+        message
+        }
+    }
+
+    private fun rejectReservedNonce(nonce: Long) {
+        if (nonce == RESERVED_NONCE) {
+            failed = true
+            clearKeys()
+            throw NoiseException("Noise transport nonce exhausted")
+        }
+    }
+
+    private fun clearKeys() {
+        writeKey.fill(0)
+        readKey.fill(0)
+    }
+
+    private inline fun <T> protect(operation: () -> T): T {
+        if (failed) throw NoiseException("Noise transport has failed")
+        return try {
+            operation()
+        } catch (failure: NoiseException) {
+            throw failure
+        } catch (failure: Exception) {
+            failed = true
+            clearKeys()
+            throw NoiseException("Noise transport failed", failure)
+        }
+    }
+
+    companion object {
+        private const val MAX_MESSAGE_SIZE = 65_535
+        private const val TAG_SIZE = 16
+        private const val RESERVED_NONCE = -1L
+    }
 }
 
 internal class PskHashTemporary(private val bytes: ByteArray) {
-    @Suppress("UNUSED_PARAMETER")
-    fun mixInto(mix: (ByteArray) -> Unit): Unit =
-        throw NotImplementedError("TVLINK-RED:noise_clears_owned_secrets")
+    fun mixInto(mix: (ByteArray) -> Unit) {
+        try {
+            mix(bytes)
+        } finally {
+            bytes.fill(0)
+        }
+    }
 
-    internal fun isClearedForTest(): Boolean =
-        throw NotImplementedError("TVLINK-RED:noise_clears_owned_secrets")
+    internal fun isClearedForTest(): Boolean = bytes.all { it == 0.toByte() }
 }
 
 private fun privateKeyCopy(bytes: ByteArray): ByteArray {
