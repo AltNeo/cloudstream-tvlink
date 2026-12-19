@@ -13,6 +13,7 @@ import sys
 from index import IndexFormatError, UnmergedIndexError, read_index_entries, run_git
 
 MODES = ("staged", "message", "commit", "range", "legacy", "pre-push")
+STAGED_CAPABILITIES = ("privacy", "budget")
 ADJACENT_CONTEXT_LINES = 2
 
 
@@ -152,13 +153,16 @@ def selftest():
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("selftest", "staged", "modes", "message", "legacy", "commit", "range", "pre-push"))
+    parser.add_argument("mode", choices=("selftest", "staged", "modes", "capabilities", "message", "legacy", "commit", "range", "pre-push"))
     parser.add_argument("operands", nargs="*")
     parser.add_argument("--explain", action="store_true")
     parser.add_argument("--remediate", action="store_true")
     args = parser.parse_args(argv)
     if args.mode == "modes":
         print("\n".join(MODES))
+        return 0
+    if args.mode == "capabilities":
+        print(json.dumps({"staged": list(STAGED_CAPABILITIES)}, separators=(",", ":")))
         return 0
     try:
         if args.mode == "selftest":
