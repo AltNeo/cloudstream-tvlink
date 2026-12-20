@@ -14,6 +14,7 @@ class TvLinkUiReducerTest {
         assertEquals(1, (first.effect as TvLinkUiEffect.RequestQr).generation)
         val ready = DefaultTvLinkUiReducer.reduce(first.state, TvLinkUiEvent.QrIssued(1, TvLinkQrPayload("first")))
         assertEquals("first", ready.state.qr?.value)
+        assertFalse(ready.state.status == TvLinkUiStatus.READY)
         assertFalse(ready.state.toString().contains("first"))
         val reissued = DefaultTvLinkUiReducer.reduce(ready.state, TvLinkUiEvent.IssueQr)
         assertNull(reissued.state.qr)
