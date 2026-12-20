@@ -44,3 +44,9 @@ The loopback tests `receiver_accepts_authorized_xxpsk3_peer_over_tcp` and `recei
 ### Android receiver service wiring
 
 Register a non-exported connected-device foreground service using H6. Start it only from the existing foreground callback gate and upstream-authorized TV app hosts. Use the service-facing listener factory and its failure callback to stop the service and report failure. Close the live listener, sessions and outstanding pairing offer when eligibility is fenced or the last eligible host stops. Use the qualified Noise wire paths and production trust from the TV Link app. Android API 23 compatibility and the existing H3 and H6 budgets apply. An unknown authorization state must keep the receiver stopped.
+
+<a id="receiver-live-authorization"></a>
+
+### Live receiver authorization
+
+A cold-restored Settings activity cannot obtain receiver authorization from a persisted account record alone. Start from an upstream-authorized Main activity in the current process before Settings may retain the receiver. Fence the current authorization when account selection starts, when account authorization changes, or when receiver eligibility ends. Pin an admission attempt to the authorization it started with. Linearize trust writes with fencing so a late handshake cannot create trust under a newer or fenced authorization. Keep replacement runtimes isolated from stale failure callbacks.
