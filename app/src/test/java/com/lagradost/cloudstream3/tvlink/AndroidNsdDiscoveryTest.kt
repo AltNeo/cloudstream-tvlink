@@ -1,0 +1,55 @@
+package com.lagradost.cloudstream3.tvlink
+
+import com.lagradost.cloudstream3.lanlink.discovery.ManualEndpoint
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class AndroidNsdDiscoveryTest {
+    @Test
+    fun android_nsd_browses_and_resolves() {
+        val operations = FakeNsd()
+        val received = mutableListOf<Pair<String, List<ManualEndpoint>>>()
+        val discovery = AndroidNsdDiscovery(33, operations) { id, addresses -> received += id to addresses }
+        discovery.acquireMulticastLock()
+        discovery.startBrowse()
+        assertEquals("_cstvlink._tcp", operations.serviceType)
+        operations.found!!("Living Room TV")
+        assertEquals(listOf("Living Room TV"), operations.resolving)
+        val ipv6 = ManualEndpoint("2001:db8::1", 46910)
+        val ipv4 = ManualEndpoint("192.0.2.10", 46910)
+        operations.results.removeFirst()(listOf(ipv6, ipv4))
+        assertEquals(listOf("Living Room TV" to listOf(ipv4, ipv6)), received)
+        discovery.stopBrowse()
+        discovery.releaseMulticastLock()
+        assertEquals(listOf("acquire", "start", "stop", "release"), operations.calls)
+    }
+
+    @Test
+    fun android_nsd_discards_late_results() {
+        val operations = FakeNsd()
+        val received = mutableListOf<String>()
+        val discovery = AndroidNsdDiscovery(33, operations) { id, _ -> received += id }
+        discovery.startBrowse()
+        operations.found!!("Living Room TV")
+        discovery.stopBrowse()
+        operations.results.removeFirst()(listOf(ManualEndpoint("192.0.2.10", 46910)))
+        assertEquals(emptyList<String>(), received)
+    }
+
+    private class FakeNsd : NsdOperations {
+        val calls = mutableListOf<String>()
+        val resolving = mutableListOf<String>()
+        val results = ArrayDeque<(List<ManualEndpoint>) -> Unit>()
+        var serviceType: String? = null
+        var found: ((String) -> Unit)? = null
+        override fun acquireMulticastLock() { calls += "acquire" }
+        override fun releaseMulticastLock() { calls += "release" }
+        override fun startBrowse(serviceType: String, onFound: (String) -> Unit) {
+            calls += "start"; this.serviceType = serviceType; found = onFound
+        }
+        override fun stopBrowse() { calls += "stop" }
+        override fun resolve(serviceId: String, onResult: (List<ManualEndpoint>) -> Unit) {
+            resolving += serviceId; results.addLast(onResult)
+        }
+    }
+}
