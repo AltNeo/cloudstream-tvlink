@@ -101,3 +101,8 @@ The binding adopts an accepted socket with its monotonic start timestamp and sch
 - **P0.2 wire start.** With a real socket peer, assert the first framed payload is the qualified Noise handshake message. Validate it with the existing handshake engine.
 
 The Stage 1 exit gate requires P0.4c.2, P0.4c.3 and P0.4c.4 to be green.
+<a id="android-discovery-endpoint-handoff"></a>
+
+### Android discovery endpoint handoff
+
+Publish framework-resolved endpoints from app discovery as untrusted hints for the reconnect owner. Keep at most eight recent services, replace a service's older endpoints on a new resolution, deduplicate candidates and clear them when foreground discovery stops. Ignore resolutions while the app is backgrounded or no peer is paired, so callbacks already in flight cannot repopulate cleared hints. An empty resolution removes that service. The phone must verify the existing peer key with P0.2c before changing readiness or persisting an endpoint. This slice supplies in-memory hints only.
