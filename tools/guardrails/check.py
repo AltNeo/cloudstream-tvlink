@@ -173,6 +173,7 @@ def main(argv=None):
                 return 2
             from history import validate_message_shape, validate_role_trailers
             from privacy import effective_local_terms, scan_local_terms, scan_text
+            from red_spec_policy import check_red_spec
             try:
                 message = Path(args.operands[0]).read_bytes()
             except OSError:
@@ -186,6 +187,11 @@ def main(argv=None):
             message_findings.update(scan_text("commit-message", message).findings)
             terms = effective_local_terms(enrollment["private_terms"])
             message_findings.update(scan_local_terms(message, terms))
+            root = os.fsdecode(run_git(".", "rev-parse", "--show-toplevel").stdout).strip()
+            head = run_git(root, "rev-parse", "--verify", "--quiet", "HEAD^{tree}", check=False)
+            baseline_tree = head.stdout.strip().decode("ascii") if head.returncode == 0 else None
+            index_tree = run_git(root, "write-tree").stdout.strip().decode("ascii")
+            message_findings.update(check_red_spec(root, baseline_tree, index_tree, message))
             for finding, count in message_findings.items():
                 print(f"{finding} count={count}", file=sys.stderr)
             return 1 if message_findings else 0

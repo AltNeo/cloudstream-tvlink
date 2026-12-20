@@ -12,6 +12,7 @@ try:
     )
     from pairing_dns_lint import check_pairing_dns, is_production_lanlink_source
     from privacy import effective_local_terms, is_opaque_binary, scan_blob_signatures, scan_local_terms, scan_path, scan_text, validate_git_ident
+    from red_spec_policy import check_red_spec
 except ImportError:
     from .budget import (
         BudgetError, _git, _tree_entries, evaluate_upstream_hooks, find_upstream_collisions,
@@ -19,6 +20,7 @@ except ImportError:
     )
     from .pairing_dns_lint import check_pairing_dns, is_production_lanlink_source
     from .privacy import effective_local_terms, is_opaque_binary, scan_blob_signatures, scan_local_terms, scan_path, scan_text, validate_git_ident
+    from .red_spec_policy import check_red_spec
 
 
 class HistoryError(RuntimeError):
@@ -186,7 +188,14 @@ def check_commit(repo, commit, configured_terms, public_names=(), trusted_bot_na
         raise HistoryError("E_GIT")
     message, author_name, author_email, committer_name, committer_email = fields
     paths, added, deleted = _commit_delta(repo, commit)
+    parents = _git(repo, "rev-list", "--parents", "-n", "1", commit).stdout.split()
+    baseline_tree = (
+        _git(repo, "rev-parse", parents[1].decode("ascii") + "^{tree}").stdout.strip().decode("ascii")
+        if len(parents) > 1 else None
+    )
+    candidate_tree = _git(repo, "rev-parse", commit + "^{tree}").stdout.strip().decode("ascii")
     findings = Counter(validate_message_shape(message, paths, added, deleted))
+    findings.update(check_red_spec(repo, baseline_tree, candidate_tree, message))
     findings.update(validate_git_ident(os.fsdecode(author_name), os.fsdecode(author_email), public_names, trusted_bot_names, trusted_bot_emails))
     findings.update(validate_git_ident(os.fsdecode(committer_name), os.fsdecode(committer_email), public_names, trusted_bot_names, trusted_bot_emails))
     metadata = message + b"\n" + author_name + b" <" + author_email + b">\n" + committer_name + b" <" + committer_email + b">"
