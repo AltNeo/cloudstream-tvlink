@@ -13,3 +13,4 @@ Record one line per invariant with the executable guard that enforces it.
 - The artifact transformer uses JDK 17 or rejects the host before running. Guarded by `test_transformer_jdk.py`.
 - Rejected handshake inputs leave no copied key material. Guarded by `handshake_constructor_does_not_leave_failed_key_copies`.
 - Invalid reconnect pins leave owned copies cleared and preserve caller buffers. Guarded by `ik_requires_both_pinned_keys`.
+- Artifact verification skips unchanged inputs, rejects tampering and allows output relocation. Guarded by `noise_verifier_is_up_to_date_and_detects_changed_artifact` and `noise_artifact_output_location_does_not_invalidate_build_cache`.
