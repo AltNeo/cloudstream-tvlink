@@ -46,7 +46,10 @@ Each row is one behavioral red followed by its green unless a row calls for boun
 | P0.3b · `wrapped_identity_key_loss_fails_closed`, `api23_fresh_keystore_fallback`, `tvlink_state_excluded_from_backups` | API 23 wrapping and fallback, backup checks | 7/300 |
 | P0.4a · `nsd_serial_resolves_pre34`, `nsd_prefers_ipv4`, `discovery_cached_endpoint_fallback` | NSD resolve and endpoint selection | 7/300 |
 | P0.4b · `browse_foreground_paired_only`, `multicast_lock_released_on_stop`, `ik_rejects_discovery_impostor` | Browse lifetime and authenticated discovery integration | 7/300 |
-| P0.4c · `receiver_ready_across_settings`, `settings_cold_restore_restarts_receiver`, `receiver_background_stops_within_deadline`, `no_background_fgs_start` | Foreground lifecycle and receiver service after C3 | 7/320 |
+| P0.4c · `receiver_ready_across_settings`, `settings_cold_restore_restarts_receiver`, `receiver_background_stops_within_deadline`, `no_background_fgs_start` | Authorized callback gate after C3. See [P0.4c](#p04c-receiver-foreground). | 7/320 |
+| P0.4c.2 · `receiver_releases_listener_and_sessions_in_background`, `receiver_accepts_authorized_peer_in_foreground` | Real LAN listener, foreground service and authenticated readiness. | 9/340 |
+| P0.4c.3 · `receiver_bounds_pending_connections`, `receiver_rejects_new_pairing_without_offer` | Bound inbound connection work and gate pairing admission. | 8/320 |
+| P0.4c.4 · `receiver_dispatch_requires_authorized_session` | Require current session and account authorization before each receiver action. | 8/320 |
 | P0.4d · `manual_endpoint_accepts_numeric_addresses`, `manual_endpoint_rejects_ambiguous_input`, `manual_endpoint_reconnect_requires_pinned_peer` | Manual saved-TV address entry and authenticated reconnect | 7/280 |
 | P0.5a · `pairing_settings_state_and_focus`, `pairing_uri_entry_uses_shared_parser` | Settings entry, QR display and approved phone entry after C1 | 8/320 |
 | P0.5b · `phase0_relaunch_and_foreground`, `phase0_same_peer_after_reboot` | T00c product flow cases and fixtures | 8/320 |
@@ -76,6 +79,16 @@ For reboot and address-change cases, compare the authenticated static-key finger
 
 Track the ledger per commit. P0.1 is H1 only at one line. Project H1 1 + H2 1 + H3 2 + H5 about 9 + H6 about 8 for approximately 21 changed upstream lines, or 22 if the permitted test dependency is needed. Reserve about 13 for H4 in P2 (about 34–35 total). A council-approved H6 camera link estimated at three additional lines would put the projection at 37–38. Verify actual additions plus deletions against §2's 6-file/40-line cap and check the fork-only inventory. Architecture §2 grants no scanner or deep-link budget today.
 
+<a id="p04c-receiver-foreground"></a>
+
+## P0.4c receiver foreground
+
+The first slice is a main-thread callback gate. Call it only with upstream-authorized MainActivity or TV Link Settings starts and matching stops. An unauthorized start or another host cannot start or keep the service. Overlapping eligible hosts share one receiver, including Main-to-Settings transition and Settings cold restore after authorization. The last eligible stop invalidates the offer and calls stop synchronously before returning. Account selection or locking fences authorization immediately and requires a fresh authorized start. Repeated events and stop without start do not duplicate work. Calls off the main thread fail before changing state.
+
+P0.4c.2 uses the qualified P0.2b pairing and P0.2c pinned reconnect over real TCP with persisted trust from P0.3a and the P0.4d manual endpoint path. The fixture must actually bind and accept an authorized peer in the foreground, then demonstrate that backgrounding closes the listener and active connections before the last eligible stop returns, and rejects any new background connection. Run rapid foreground toggles and confirm no listeners remain. Run corresponding device checks for Settings cold restore and Main-to-Settings handoff.
+
+P0.4c.3 caps active and pending inbound connections before starting a handshake. Excess sockets close promptly while existing sessions continue. New pairing requires a current offer; pinned reconnect still requires authenticated admission. P0.4c.4 tests that each action requires the current session and upstream account authorization and that fencing blocks actions immediately.
+
 ## Android TCP binding
 
 The binding adopts an accepted socket with its monotonic start timestamp and schedules the handshake alarm during adoption, before returning ownership. It enables TCP keepalive before the first read and uses the existing timed inbound transport and frame codec. Connecting and socket I/O run off the main thread. Each send holds a lock for the entire frame and writes through a coalesced frame buffer or flushes a buffered stream once per frame. A send I/O failure terminates the binding before any later frame can use the stream. TCP and the timed inbound transport share the handshake timeout defined in lanlink.
@@ -83,6 +96,8 @@ The binding adopts an accepted socket with its monotonic start timestamp and sch
 ## Receiver integration follow-ups
 
 - **LAN listener bind.** Select the LAN interface for the receiver socket and verify the listener is unavailable on an unrelated interface.
-- **Concurrent connection cap.** Bound pending connections and verify overload does not prevent an existing authenticated session from progressing.
+- **Concurrent connection cap.** Scheduled in P0.4c.3 as a Stage 1 denial-of-service guard.
 - **Pairing-window admission.** Admit new pairing handshakes only during an active offer. Keep previously pinned reconnect available under the receiver lifecycle.
 - **P0.2 wire start.** With a real socket peer, assert the first framed payload is the qualified Noise handshake message. Validate it with the existing handshake engine.
+
+The Stage 1 exit gate requires P0.4c.2, P0.4c.3 and P0.4c.4 to be green.
