@@ -48,6 +48,12 @@
       "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverForegroundTest.kt",
       "id": "receiver_foreground_gate_rejects_calls_off_main_before_changing_state",
       "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverForegroundTest.kt",
+      "id": "receiver_stops_when_only_ineligible_hosts_remain",
+      "scope": "app-tvlink"
     }
   ]
 }

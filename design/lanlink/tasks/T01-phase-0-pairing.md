@@ -99,3 +99,5 @@ The binding adopts an accepted socket with its monotonic start timestamp and sch
 - **Concurrent connection cap.** Scheduled in P0.4c.3 as a Stage 1 denial-of-service guard.
 - **Pairing-window admission.** Admit new pairing handshakes only during an active offer. Keep previously pinned reconnect available under the receiver lifecycle.
 - **P0.2 wire start.** With a real socket peer, assert the first framed payload is the qualified Noise handshake message. Validate it with the existing handshake engine.
+
+The Stage 1 exit gate requires P0.4c.2, P0.4c.3 and P0.4c.4 to be green.

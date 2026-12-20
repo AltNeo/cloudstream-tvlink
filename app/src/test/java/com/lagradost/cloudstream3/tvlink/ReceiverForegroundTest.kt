@@ -27,10 +27,10 @@ class ReceiverForegroundTest {
         val recorder = Recorder()
         val settings = Any()
         recorder.gate.started(settings, ReceiverHost.SETTINGS, authorized = false)
-        recorder.gate.stopped(settings)
         assertEquals(emptyList<String>(), recorder.events)
 
-        recorder.gate.started(settings, ReceiverHost.SETTINGS, authorized = true)
+        val restoredSettings = Any()
+        recorder.gate.started(restoredSettings, ReceiverHost.SETTINGS, authorized = true)
         assertEquals(listOf("start"), recorder.events)
     }
 
@@ -71,6 +71,21 @@ class ReceiverForegroundTest {
     }
 
     @Test
+    fun receiver_stops_when_only_ineligible_hosts_remain() {
+        for ((host, authorized) in listOf(ReceiverHost.SETTINGS to false, ReceiverHost.OTHER to true)) {
+            val recorder = Recorder()
+            val main = Any()
+            recorder.gate.started(main, ReceiverHost.MAIN, authorized = true)
+            recorder.gate.started(Any(), host, authorized)
+            assertEquals(listOf("start"), recorder.events)
+
+            recorder.gate.stopped(main)
+            assertEquals(listOf("start", "invalidate", "stop"), recorder.events)
+            assertEquals(0, recorder.activeReceivers)
+        }
+    }
+
+    @Test
     fun receiver_fence_requires_fresh_authorized_start() {
         val recorder = Recorder()
         val main = Any()
@@ -79,6 +94,8 @@ class ReceiverForegroundTest {
         recorder.gate.started(settings, ReceiverHost.SETTINGS, authorized = true)
 
         recorder.gate.fenceAuthorization()
+        assertEquals(listOf("start", "invalidate", "stop"), recorder.events)
+        assertEquals(0, recorder.activeReceivers)
         recorder.gate.fenceAuthorization()
         recorder.gate.stopped(main)
         recorder.gate.stopped(settings)
@@ -94,6 +111,7 @@ class ReceiverForegroundTest {
         val recorder = Recorder()
         val main = Any()
         recorder.mainThread = false
+        assertThrows(IllegalStateException::class.java) { recorder.gate.stopped(Any()) }
         assertThrows(IllegalStateException::class.java) {
             recorder.gate.started(main, ReceiverHost.MAIN, authorized = true)
         }
