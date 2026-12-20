@@ -323,6 +323,7 @@ def main(argv=None):
                 print(f"{finding} count={count}", file=sys.stderr)
             return 1 if findings else 0
         else:
+            from crypto_policy import scan_crypto_source
             from privacy import (
                 effective_local_terms, is_opaque_binary, scan_blob_signatures,
                 scan_local_terms, scan_path, scan_text, validate_git_ident,
@@ -403,6 +404,7 @@ def main(argv=None):
                 segments, added_lines, _, locations = _introduced_segments(root, path, blob, head_entries)
                 if not added_lines:
                     continue
+                findings.update(scan_crypto_source(os.fsdecode(path), blob.decode("utf-8", "replace")))
                 for segment_index, segment in enumerate(segments):
                     result = scan_text(os.fsdecode(path), segment, include_signatures=False)
                     findings.update(result.findings)
