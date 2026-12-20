@@ -35,6 +35,13 @@ class PairingWindow(
     }
 
     @Synchronized
+    internal fun isCurrent(token: ByteArray): Boolean {
+        val stored = currentToken ?: return false
+        if (monotonicMillis() >= currentDeadline) return false
+        return token.size == TOKEN_SIZE && MessageDigest.isEqual(stored, token)
+    }
+
+    @Synchronized
     fun redeem(token: ByteArray): ByteArray? {
         val stored = currentToken ?: return null
         if (monotonicMillis() >= currentDeadline) {

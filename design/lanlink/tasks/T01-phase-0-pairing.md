@@ -22,6 +22,8 @@ Add one separate `include(":lanlink")` line in `settings.gradle.kts` (H1). Keep 
 - **Deadline ownership.** Use an additive timed factory that takes a keepalive-capable frame source, a monotonic nanosecond clock and scheduler, and the connect/accept start timestamp. The Android owner injects elapsed realtime nanoseconds. Scheduler callbacks must be safe during a blocked read or full-queue wait. Local close and cancel retain the first terminal result when racing a deadline. A deadline expires inclusively, so a frame or handshake transition observed at the deadline does not advance it. Late or duplicate handshake completion is inert. A transport created after its handshake budget expires terminates immediately. Replacing or cancelling a timer invalidates a callback already queued. A keepalive setup failure closes the transport with a socket-error result. Fake clock tests advance due callbacks explicitly without real sleeps.
 - **Terminal results.** Drain queued frames after peer EOF or a framing error. Local close, cancellation, and deadline expiry discard the queue when they establish the terminal result. Socket I/O failure has a distinct result. An unexpected receiver failure wakes waiters, discards queued frames and propagates the exception or error to the receiver owner. A second receiver invocation fails before accessing the source.
 - **Wire types.** Model §5's versioned JSON envelope and typed `Hello` and `Bye` without Android or app classes. Round-trip known DTOs, ignore unknown message types under a supported major, and surface the version-mismatch result used to send `Bye(version)`. Reject malformed required fields. P0.2 binds this codec to authenticated Noise sessions. The `MAX_FRAME` frame ceiling does not override Noise's own per-message limit.
+- **Pairing exchange.** Use the qualified XXpsk3 engine for the three handshake messages. The phone verifies the QR key ID before sending its final message. The TV redeems the outstanding offer only after the final message succeeds and before returning an authenticated peer. Each successful side transfers its live Noise transport to the session owner. The offer secret is never sent as a raw frame. A successful handshake alone must not mark the phone ready before a subsequent authenticated acknowledgement.
+- Before processing the first message, the TV checks that the offered token is still current and unexpired without consuming it; final redemption remains authoritative. If final redemption fails, close the derived transport. An internal injectable handshake-to-transport function permits the cleanup regression to observe that transport. The phone transport remains provisional until authenticated acknowledgement; a PSK mismatch must not produce TV acceptance or trust.
 
 ## Ordered red/green pairs
 
@@ -55,6 +57,10 @@ Use `noBackupFilesDir/tvlink/` for identity and trust. Check exclusion from both
 H2 wiring must assert that the store receives the app's `noBackupFilesDir/tvlink/` directory and its state files are private to the app.
 
 Manual saved-TV endpoints accept numeric IPv4 or bracketed IPv6, with an optional decimal port from 1 through 65535 and default 46910. Reject schemes, userinfo, paths, CIDR, zone identifiers and unbracketed IPv6. This fallback supplies a network hint for pinned reconnect. Use RFC 5737 and RFC 3849 fixtures.
+
+The shared pairing URI encodes `kid` and `psk` as lowercase hexadecimal and `exp` as Unix epoch milliseconds. Its host is numeric; the parser rejects duplicate required fields, malformed values and expired offers. URI values must not appear in logs or diagnostic string representations.
+
+Reject URI input over 512 characters before decoding, names over 64 UTF-8 bytes or containing Unicode control or format characters, and expiry beyond the five-minute window. Canonicalize IPv6 to lowercase compressed form without DNS. Closing a parsed invite clears its owned secret.
 
 ## Council decisions
 

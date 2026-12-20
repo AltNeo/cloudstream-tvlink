@@ -25,3 +25,9 @@ Record one line per invariant with the executable guard that enforces it.
 - Discovery resolves are serial before API 34 and capped at eight thereafter. Guarded by `nsd_serial_resolves_pre34` and `nsd_modern_resolves_are_bounded`.
 - QR issuance alone never marks pairing ready. Guarded by `tv_pairing_qr_state`.
 - Foreground discovery releases its multicast lock on stop and on start or stop failure. Guarded by `ForegroundDiscoveryTest`.
+- Pairing URIs have bounded lengths and lifetimes, and production lanlink sources prohibit direct InetAddress references. Guarded by `pairing_uri_enforces_length_and_ttl_before_decoding`, `pairing_uri_accepts_exact_limits_and_rejects_multibyte_overflow`, and `test_pairing_dns_lint.py`; reflective access still requires review.
+- Pairing URI test helpers mutate the first and later query fields. Guarded by `pairing_uri_fixture_mutates_first_and_later_fields`.
+- Resolver lint inspects executable Kotlin string templates. Guarded by `test_forbids_resolver_calls_and_imports_in_codec_and_wrapper`.
+- Successful pairing transfers working transports for authenticated acknowledgement. Guarded by `pairing_exchange_authenticates_both_peers`.
+- Discovery resolve callbacks emit at most once per request and do not hold the discovery state lock. Guarded by `android_nsd_ignores_duplicate_resolve_callback` and `android_nsd_callback_does_not_hold_discovery_lock`.
+- TV Link state stays under the canonical no-backup directory. File mode relies on the app umask 077 with no explicit chmod. Guarded by `state_uses_no_backup_directory_and_private_permissions`, `backup_rules_do_not_name_tv_link_paths`, and `storage_sources_do_not_log`.
