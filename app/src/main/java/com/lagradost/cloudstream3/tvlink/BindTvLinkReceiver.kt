@@ -9,6 +9,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -33,6 +34,15 @@ internal fun bindTvLinkReceiver(
     require(maxConnections > 0) { "TV Link connection cap must be positive" }
     val address = chooseAddress()
     require(!address.isAnyLocalAddress) { "TV Link listener requires a concrete interface address" }
+    if (allowLoopbackForTest) {
+        require(address.isLoopbackAddress || address.isSiteLocalAddress) {
+            "TV Link listener requires a site-local address or explicit loopback fixture"
+        }
+    } else {
+        require(address.isSiteLocalAddress && !address.isLoopbackAddress) {
+            "TV Link listener requires a site-local, non-loopback address"
+        }
+    }
     val server = serverFactory()
     try {
         server.bind(InetSocketAddress(address, port))
@@ -40,7 +50,16 @@ internal fun bindTvLinkReceiver(
         closeQuietly(server)
         throw t
     }
-    return TvLinkReceiverListenerImpl(server, maxConnections, scheduler, executor, adopt, onConnection)
+    return TvLinkReceiverListenerImpl(
+        server,
+        maxConnections,
+        scheduler,
+        executor,
+        adopt,
+        awaitAcceptRetry,
+        onAcceptFailure,
+        onConnection,
+    )
 }
 
 private class TvLinkReceiverListenerImpl(
@@ -49,6 +68,8 @@ private class TvLinkReceiverListenerImpl(
     private val scheduler: TransportDeadlineScheduler,
     private val executor: Executor,
     private val adopt: (Socket, TransportDeadlineScheduler, Long) -> TvLinkSocket,
+    private val awaitAcceptRetry: ((Long) -> Unit)?,
+    private val onAcceptFailure: (IOException) -> Unit,
     private val onConnection: (TvLinkSocket) -> Unit,
 ) : TvLinkReceiverListener {
     private class Connection(
@@ -64,6 +85,7 @@ private class TvLinkReceiverListenerImpl(
 
     private val lock = ReentrantLock()
     private val acceptSettled = lock.newCondition()
+    private val retryWake = lock.newCondition()
     private val owned = LinkedHashSet<Connection>()
     private var admitted = 0
     private var inFlightAdmissions = 0
@@ -75,6 +97,7 @@ private class TvLinkReceiverListenerImpl(
         get() = server.localPort
 
     override fun runListener() {
+        var consecutiveFailures = 0
         while (true) {
             lock.withLock {
                 if (closed) return
@@ -82,13 +105,39 @@ private class TvLinkReceiverListenerImpl(
             }
             var settled = false
             try {
-                val raw = try {
+                val accepted = try {
                     server.accept()
                 } catch (e: IOException) {
-                    return
+                    settleAdmission()
+                    settled = true
+                    if (isClosed()) return
+                    consecutiveFailures += 1
+                    if (consecutiveFailures > ACCEPT_RETRY_DELAYS_MS.size) {
+                        if (isClosed()) return
+                        close()
+                        onAcceptFailure(e)
+                        return
+                    }
+                    val delayMillis = ACCEPT_RETRY_DELAYS_MS[consecutiveFailures - 1]
+                    val waiter = awaitAcceptRetry
+                    val completed = if (waiter != null) {
+                        waiter(delayMillis)
+                        true
+                    } else {
+                        awaitRetryDefault(delayMillis)
+                    }
+                    if (!completed || isClosed()) return
+                    null
                 }
-                val startedAt = scheduler.nowNanos()
-                val connection = admit(raw, startedAt)
+                if (accepted == null) continue
+                consecutiveFailures = 0
+                val startedAt = try {
+                    scheduler.nowNanos()
+                } catch (t: Throwable) {
+                    closeQuietly(accepted)
+                    throw t
+                }
+                val connection = admit(accepted, startedAt)
                 settleAdmission()
                 settled = true
                 if (connection != null) {
@@ -105,6 +154,23 @@ private class TvLinkReceiverListenerImpl(
             }
         }
     }
+
+    private fun awaitRetryDefault(delayMillis: Long): Boolean = lock.withLock {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delayMillis)
+        while (!closed) {
+            val remaining = deadline - System.nanoTime()
+            if (remaining <= 0L) return@withLock true
+            try {
+                retryWake.awaitNanos(remaining)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return@withLock false
+            }
+        }
+        false
+    }
+
+    private fun isClosed(): Boolean = lock.withLock { closed }
 
     private fun admit(raw: Socket, startedAt: Long): Connection? {
         var connection: Connection? = null
@@ -257,6 +323,7 @@ private class TvLinkReceiverListenerImpl(
         lock.withLock {
             if (closed) return
             closed = true
+            retryWake.signalAll()
             snapshot = owned.toList()
             owned.clear()
             for (connection in snapshot) {
@@ -282,6 +349,10 @@ private class TvLinkReceiverListenerImpl(
                 }
             }
         }
+    }
+
+    private companion object {
+        val ACCEPT_RETRY_DELAYS_MS = longArrayOf(25L, 50L, 100L, 100L, 100L)
     }
 }
 
