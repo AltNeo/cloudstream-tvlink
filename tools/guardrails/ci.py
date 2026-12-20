@@ -50,6 +50,10 @@ def evaluate_candidate_policy(repo, base_sha, head_sha, merge_sha, upstream_sha,
 
 def _portable_delta(repo, before_tree, after_tree, full_paths=False):
     from history import _tree_entries
+    try:
+        from pairing_dns_lint import check_pairing_dns, is_production_lanlink_source
+    except ImportError:
+        from .pairing_dns_lint import check_pairing_dns, is_production_lanlink_source
     from privacy import is_opaque_binary, raw_line_changes, scan_blob_signatures, scan_path, scan_text, _raw_lf_lines
 
     before, after = _tree_entries(repo, before_tree), _tree_entries(repo, after_tree)
@@ -86,6 +90,17 @@ def _portable_delta(repo, before_tree, after_tree, full_paths=False):
             segments = tuple(b"\n".join(lines[first:last]) for first, last in expanded)
         for segment in segments:
             findings.update(scan_text(path_text, segment, include_signatures=False).findings)
+    lanlink_sources = {}
+    for path, entry in after.items():
+        mode, kind, oid = entry
+        path_text = os.fsdecode(path)
+        if mode not in ("100644", "100755") or kind != "blob":
+            continue
+        if not is_production_lanlink_source(path_text):
+            continue
+        blob = _git(repo, "cat-file", "blob", oid)
+        lanlink_sources[path_text] = blob.decode("utf-8", "replace")
+    findings.update(check_pairing_dns(lanlink_sources))
     return findings
 
 

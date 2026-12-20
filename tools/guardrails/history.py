@@ -10,12 +10,14 @@ try:
         BudgetError, _git, _tree_entries, evaluate_upstream_hooks, find_upstream_collisions,
         raw_blob_delta, resolve_unique_merge_base, validate_fork_inventory,
     )
+    from pairing_dns_lint import check_pairing_dns, is_production_lanlink_source
     from privacy import effective_local_terms, is_opaque_binary, scan_blob_signatures, scan_local_terms, scan_path, scan_text, validate_git_ident
 except ImportError:
     from .budget import (
         BudgetError, _git, _tree_entries, evaluate_upstream_hooks, find_upstream_collisions,
         raw_blob_delta, resolve_unique_merge_base, validate_fork_inventory,
     )
+    from .pairing_dns_lint import check_pairing_dns, is_production_lanlink_source
     from .privacy import effective_local_terms, is_opaque_binary, scan_blob_signatures, scan_local_terms, scan_path, scan_text, validate_git_ident
 
 
@@ -164,6 +166,19 @@ def _commit_delta(repo, commit):
     return paths, added, deleted
 
 
+def _lanlink_dns_findings(repo, entries):
+    sources = {}
+    for path, entry in entries.items():
+        mode, kind, oid = entry
+        path_text = os.fsdecode(path)
+        if mode not in ("100644", "100755") or kind != "blob":
+            continue
+        if not is_production_lanlink_source(path_text):
+            continue
+        sources[path_text] = _git(repo, "cat-file", "blob", oid).stdout.decode("utf-8", "replace")
+    return check_pairing_dns(sources)
+
+
 def check_commit(repo, commit, configured_terms, public_names=(), trusted_bot_names=(), trusted_bot_emails=()):
     fmt = "%B%x00%an%x00%ae%x00%cn%x00%ce"
     fields = _git(repo, "show", "-s", "--format=" + fmt, commit).stdout.rstrip(b"\n").split(b"\0")
@@ -233,6 +248,7 @@ def check_commit_policy(repo, commit, upstream, configured_terms, public_names=(
     upstream_tree = _git(repo, "rev-parse", upstream + "^{tree}").stdout.strip().decode("ascii")
     recorded_tree = _git(repo, "rev-parse", commit + "^{tree}").stdout.strip().decode("ascii")
     findings = _check_sync_metadata(repo, commit, configured_terms, public_names, trusted_bot_names, trusted_bot_emails)
+    findings.update(_lanlink_dns_findings(repo, _tree_entries(repo, recorded_tree)))
     findings.update(validate_presync_collisions(repo, baseline_tree, fork_tree, upstream_tree))
     automatic = automatic_merge_tree(repo, first, second)
     added, deleted = sync_resolution_delta(repo, automatic, recorded_tree)
@@ -304,4 +320,5 @@ def scan_commit_delta(repo, commit, configured_terms):
         for segment in segments:
             findings.update(scan_text(path_text, segment).findings)
             findings.update(scan_local_terms(segment, terms))
+    findings.update(_lanlink_dns_findings(repo, after))
     return tuple(sorted(findings))
