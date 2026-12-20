@@ -1,7 +1,6 @@
 import org.gradle.api.file.RegularFileProperty
-import org.gradle.api.provider.Property
-import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.OutputFile
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.process.CommandLineArgumentProvider
@@ -28,20 +27,24 @@ val noiseBcInput by configurations.creating {
 dependencies.add(noiseBcInput.name, "org.bouncycastle:bcprov-jdk18on:1.87")
 
 abstract class NoiseBcArguments : CommandLineArgumentProvider {
-    @get:Input
-    abstract val inputPath: Property<String>
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val inputFile: RegularFileProperty
 
-    @get:Input
-    abstract val outputPath: Property<String>
+    @get:OutputFile
+    abstract val outputFile: RegularFileProperty
 
-    override fun asArguments(): Iterable<String> = listOf(inputPath.get(), outputPath.get())
+    override fun asArguments(): Iterable<String> =
+        listOf(inputFile.get().asFile.absolutePath, outputFile.get().asFile.absolutePath)
 }
 
 abstract class NoiseVerifyArguments : CommandLineArgumentProvider {
-    @get:Input
-    abstract val artifactPath: Property<String>
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val artifact: RegularFileProperty
 
-    override fun asArguments(): Iterable<String> = listOf("--verify-final-artifact", artifactPath.get())
+    override fun asArguments(): Iterable<String> =
+        listOf("--verify-final-artifact", artifact.get().asFile.absolutePath)
 }
 
 abstract class NoiseArtifactTestArguments : CommandLineArgumentProvider {
@@ -60,6 +63,7 @@ abstract class NoiseArtifactTestArguments : CommandLineArgumentProvider {
 }
 
 val rawX25519Artifact = layout.buildDirectory.file("generated/noise/bc-raw-x25519-final.jar")
+val rawX25519VerificationStamp = layout.buildDirectory.file("generated/noise/bc-raw-x25519-final.verified")
 val noiseBcInputFile = noiseBcInput.elements.map { files -> files.single().asFile }
 val noiseBcTransformer = layout.projectDirectory.file("tools/MinimizeBc.java")
 val hostJavaVersion = System.getProperty("java.specification.version")
@@ -69,26 +73,33 @@ if (hostJavaVersion != "17") {
 val javaExecutable = File(System.getProperty("java.home"), "bin/java").absolutePath
 
 val generateRawX25519Artifact by tasks.registering(Exec::class) {
-    inputs.file(noiseBcInputFile)
-    inputs.file(noiseBcTransformer)
+    inputs.file(noiseBcInputFile).withPathSensitivity(PathSensitivity.NONE)
+    inputs.file(noiseBcTransformer).withPathSensitivity(PathSensitivity.NONE)
     outputs.file(rawX25519Artifact)
     executable(javaExecutable)
     args(noiseBcTransformer.asFile.absolutePath, "--final-artifact")
     argumentProviders.add(objects.newInstance<NoiseBcArguments>().apply {
-        inputPath.set(noiseBcInputFile.map { it.absolutePath })
-        outputPath.set(rawX25519Artifact.map { it.asFile.absolutePath })
+        inputFile.fileProvider(noiseBcInputFile)
+        outputFile.set(rawX25519Artifact)
     })
 }
 
 val verifyRawX25519Artifact by tasks.registering(Exec::class) {
+    val verificationStamp = rawX25519VerificationStamp
     dependsOn(generateRawX25519Artifact)
-    inputs.file(rawX25519Artifact)
-    inputs.file(noiseBcTransformer)
+    inputs.file(rawX25519Artifact).withPathSensitivity(PathSensitivity.NONE)
+    inputs.file(noiseBcTransformer).withPathSensitivity(PathSensitivity.NONE)
+    outputs.file(verificationStamp)
     executable(javaExecutable)
     args(noiseBcTransformer.asFile.absolutePath)
     argumentProviders.add(objects.newInstance<NoiseVerifyArguments>().apply {
-        artifactPath.set(rawX25519Artifact.map { it.asFile.absolutePath })
+        artifact.set(rawX25519Artifact)
     })
+    doLast {
+        val stamp = verificationStamp.get().asFile
+        stamp.parentFile.mkdirs()
+        stamp.writeText("verified\n")
+    }
 }
 
 dependencies {
