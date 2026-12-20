@@ -4,4 +4,6 @@ Opus blocked the first pairing-effect red because it checked only failed reconne
 
 `DispatchTvLinkEffectTest` now checks both reconnect outcomes, both sides of the expiry boundary, cancellation and invite cleanup, dispatcher ownership, QR error mapping, and URI redaction.
 
-Status: open until replayed on green.
+The revised red failed the nine missing effect behaviors and passed the existing redaction check. All ten assertions passed at `a4f4cd7c`.
+
+Status: closed.
