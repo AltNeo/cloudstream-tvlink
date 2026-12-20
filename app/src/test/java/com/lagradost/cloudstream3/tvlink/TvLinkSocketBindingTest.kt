@@ -1,8 +1,6 @@
 package com.lagradost.cloudstream3.tvlink
 
 import com.lagradost.cloudstream3.lanlink.transport.InboundEnd
-import com.lagradost.cloudstream3.lanlink.transport.TransportAlarm
-import com.lagradost.cloudstream3.lanlink.transport.TransportDeadlineScheduler
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -18,7 +16,7 @@ import org.junit.Test
 class TvLinkSocketBindingTest {
     @Test
     fun tcp_round_trips_frames_and_enables_keepalive() {
-        val scheduler = ManualScheduler()
+        val scheduler = SocketTestScheduler()
         val receiver = Executors.newFixedThreadPool(2)
         try {
             withListener { listener ->
@@ -52,7 +50,7 @@ class TvLinkSocketBindingTest {
             withListener { listener ->
                 Socket(loopback, listener.localPort).use {
                     val accepted = listener.accept()
-                    adoptTvLinkSocket(accepted, ManualScheduler(), 0).use { server ->
+                    adoptTvLinkSocket(accepted, SocketTestScheduler(), 0).use { server ->
                         val worker = receiver.submit<InboundEnd> { server.runReceiver() }
                         try {
                             worker.get(100, TimeUnit.MILLISECONDS)
@@ -75,7 +73,7 @@ class TvLinkSocketBindingTest {
         withListener { listener ->
             Socket(loopback, listener.localPort).use {
                 val accepted = listener.accept()
-                val scheduler = ManualScheduler(now = TimeUnit.SECONDS.toNanos(5))
+                val scheduler = SocketTestScheduler(now = TimeUnit.SECONDS.toNanos(5))
                 adoptTvLinkSocket(accepted, scheduler, 0).use { server ->
                     assertEquals(InboundEnd.HANDSHAKE_TIMEOUT, receiverResult { server.runReceiver() })
                     assertTrue(accepted.isClosed)
@@ -98,11 +96,6 @@ class TvLinkSocketBindingTest {
             listener.soTimeout = 3000
             run(listener)
         }
-    }
-
-    private class ManualScheduler(private val now: Long = 0) : TransportDeadlineScheduler {
-        override fun nowNanos(): Long = now
-        override fun scheduleAt(deadlineNanos: Long, action: () -> Unit) = TransportAlarm {}
     }
 
     private companion object {

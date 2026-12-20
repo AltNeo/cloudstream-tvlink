@@ -75,3 +75,10 @@ Use the same APK on a phone AVD and real TV. Verify manual-address fallback firs
 For reboot and address-change cases, compare the authenticated static-key fingerprint in memory, assert unchanged peer count and trust entry, and verify pinned IK with no new XXpsk3 pairing. Reboot must exercise decryption of the existing wrapped identity. After an authorized operator-performed DHCP or router change, assert the obsolete endpoint fails, NSD resolves the replacement address, and pinned IK succeeds there. Simulate endpoint change on an emulator with a port or interface change. A second emulator advertising the same name and `kid` with another static key must fail IK. Run a separate API 23 idle heap comparison against the architecture target of under 3 MB.
 
 Track the ledger per commit. P0.1 is H1 only at one line. Project H1 1 + H2 1 + H3 2 + H5 about 9 + H6 about 8 for approximately 21 changed upstream lines, or 22 if the permitted test dependency is needed. Reserve about 13 for H4 in P2 (about 34–35 total). A council-approved H6 camera link estimated at three additional lines would put the projection at 37–38. Verify actual additions plus deletions against §2's 6-file/40-line cap and check the fork-only inventory. Architecture §2 grants no scanner or deep-link budget today.
+
+## Receiver integration follow-ups
+
+- **LAN listener bind.** Select the LAN interface for the receiver socket and verify the listener is unavailable on an unrelated interface.
+- **Concurrent connection cap.** Bound pending connections and verify overload does not prevent an existing authenticated session from progressing.
+- **Pairing-window admission.** Admit new pairing handshakes only during an active offer. Keep previously pinned reconnect available under the receiver lifecycle.
+- **P0.2 wire start.** With a real socket peer, assert the first framed payload is the qualified Noise handshake message. Validate it with the existing handshake engine.
