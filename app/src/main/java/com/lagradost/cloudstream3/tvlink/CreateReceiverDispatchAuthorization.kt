@@ -1,6 +1,5 @@
 package com.lagradost.cloudstream3.tvlink
 
-import java.util.Collections
 import java.util.IdentityHashMap
 
 private class ReceiverDispatchRegistration(
@@ -10,46 +9,64 @@ private class ReceiverDispatchRegistration(
 
 internal fun receiverDispatchAuthorization(isPinned: (String) -> Boolean): ReceiverDispatchAuthorization =
     object : ReceiverDispatchAuthorization {
+        private val lock = Any()
         private var currentAuthorization: Any? = null
         private var authorizationActive = false
         private val registrations = IdentityHashMap<Any, ReceiverDispatchRegistration>()
-        private val closedSessions = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
 
         override fun startAuthorization(): Any {
             val authorization = Any()
-            currentAuthorization = authorization
-            authorizationActive = true
-            registrations.clear()
+            synchronized(lock) {
+                currentAuthorization = authorization
+                authorizationActive = true
+                registrations.clear()
+            }
             return authorization
         }
 
         override fun registerAuthenticatedSession(authorization: Any, session: Any, peerId: String) {
-            if (!authorizationActive || currentAuthorization !== authorization) return
-            if (session in closedSessions) return
-            if (!isPinned(peerId)) return
-            registrations[session] = ReceiverDispatchRegistration(authorization, peerId)
+            synchronized(lock) {
+                if (!authorizationActive || currentAuthorization !== authorization) return
+            }
+            val pinned = isPinned(peerId)
+            synchronized(lock) {
+                if (!authorizationActive || currentAuthorization !== authorization) return
+                if (!pinned) return
+                registrations[session] = ReceiverDispatchRegistration(authorization, peerId)
+            }
         }
 
         override fun closeSession(session: Any) {
-            closedSessions.add(session)
-            registrations.remove(session)
+            synchronized(lock) {
+                registrations.remove(session)
+            }
         }
 
         override fun fenceAuthorization() {
-            authorizationActive = false
-            currentAuthorization = null
-            registrations.clear()
+            synchronized(lock) {
+                authorizationActive = false
+                currentAuthorization = null
+                registrations.clear()
+            }
         }
 
-        override fun retainedSessionCountForTest(): Int = registrations.size + closedSessions.size
+        override fun retainedSessionCountForTest(): Int = synchronized(lock) { registrations.size }
 
         override fun dispatch(session: Any, action: () -> Unit): Boolean {
-            if (!authorizationActive) return false
-            val registration = registrations[session] ?: return false
-            if (registration.authorization !== currentAuthorization) return false
-            if (session in closedSessions) return false
-            if (!isPinned(registration.peerId)) return false
-            action()
-            return true
+            val registration: ReceiverDispatchRegistration
+            synchronized(lock) {
+                if (!authorizationActive) return false
+                registration = registrations[session] ?: return false
+                if (registration.authorization !== currentAuthorization) return false
+            }
+            val pinned = isPinned(registration.peerId)
+            synchronized(lock) {
+                if (!authorizationActive) return false
+                if (currentAuthorization !== registration.authorization) return false
+                if (registrations[session] !== registration) return false
+                if (!pinned) return false
+                action()
+                return true
+            }
         }
     }

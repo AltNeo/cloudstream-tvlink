@@ -20,7 +20,10 @@ internal data class OpenedTvLinkRuntime(
 )
 
 internal fun openTvLinkRuntime(context: Context): OpenedTvLinkRuntime {
-    val store = TvLinkStateStore(File(context.applicationContext.noBackupFilesDir, "tvlink"))
+    val store = TvLinkStateStore(
+        File(context.applicationContext.noBackupFilesDir, "tvlink"),
+        onSessionClose = { peerId -> TvLinkReceiverBridge.onPeerForgotten(peerId) },
+    )
     val noise = object : TvLinkReceiverNoise {
         override fun createHandshake(
             protocolName: String,

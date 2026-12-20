@@ -75,6 +75,15 @@ internal object TvLinkReceiverBridge {
         runtime?.invalidateOffer()
     }
 
+    fun fenceDispatchAuthorization() {
+        authorization?.fence()
+        runtime?.fenceDispatchAuthorization()
+    }
+
+    fun onPeerForgotten(peerId: String) {
+        runtime?.onPeerForgotten(peerId)
+    }
+
     fun setPairingScreenVisible(visible: Boolean) {
         pairingScreenVisible = visible
         val current = runtime

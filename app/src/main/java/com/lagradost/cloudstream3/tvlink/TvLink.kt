@@ -195,6 +195,7 @@ internal object TvLink {
 
     private fun fenceReceiverAuthorization() {
         receiverAuthorization.fence()
+        TvLinkReceiverBridge.fenceDispatchAuthorization()
         receiverGate.fenceAuthorization()
     }
 
