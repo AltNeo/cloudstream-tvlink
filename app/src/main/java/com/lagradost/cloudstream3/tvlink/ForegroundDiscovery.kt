@@ -1,11 +1,41 @@
 package com.lagradost.cloudstream3.tvlink
 
 class ForegroundDiscovery(
-    @Suppress("UNUSED_PARAMETER") private val platform: DiscoveryPlatform,
+    private val platform: DiscoveryPlatform,
 ) : DiscoveryLifecycle {
-    override fun update(foreground: Boolean, pairedCount: Int): Unit =
-        throw NotImplementedError("TVLINK-RED:browse_foreground_paired_only|multicast_lock_released_on_stop")
+    private var active = false
+    private var closed = false
 
-    override fun close(): Unit =
-        throw NotImplementedError("TVLINK-RED:multicast_lock_released_on_stop")
+    override fun update(foreground: Boolean, pairedCount: Int) {
+        if (closed) return
+        val shouldBrowse = foreground && pairedCount > 0
+        if (shouldBrowse == active) return
+        if (shouldBrowse) {
+            platform.acquireMulticastLock()
+            try {
+                platform.startBrowse()
+                active = true
+            } catch (error: Throwable) {
+                platform.releaseMulticastLock()
+                throw error
+            }
+        } else {
+            stopAndRelease()
+        }
+    }
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        if (active) stopAndRelease()
+    }
+
+    private fun stopAndRelease() {
+        active = false
+        try {
+            platform.stopBrowse()
+        } finally {
+            platform.releaseMulticastLock()
+        }
+    }
 }
