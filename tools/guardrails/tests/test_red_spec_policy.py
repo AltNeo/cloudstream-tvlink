@@ -85,6 +85,18 @@ class RedSpecPolicyTests(unittest.TestCase):
         documented = self.git("rev-parse", "HEAD")
         self.assertNotIn("P_RED_SPEC", _audit_ci_history(self.root, self.base, documented, self.upstream, ("Fixture Author",)))
 
+    def test_ci_rejects_later_spec_for_an_earlier_red(self):
+        self.stage_new_test()
+        message = MESSAGE + f"TvLink-Spec: {SPEC}#added-later\n"
+        self.git("commit", "-qm", message)
+        red = self.git("rev-parse", "HEAD")
+        self.write(SPEC, '<a id="added-later"></a>\n\n## Later spec\n\nThe receiver starts while foregrounded.\n')
+        self.git("add", SPEC)
+        self.git("commit", "-qm", "docs: add specification too late")
+        later = self.git("rev-parse", "HEAD")
+        self.assertIn("P_RED_SPEC", _audit_ci_history(self.root, self.base, later, self.upstream, ("Fixture Author",)))
+        self.assertIn("P_RED_SPEC", _audit_ci_history(self.root, self.base, red, self.upstream, ("Fixture Author",)))
+
     def test_tagged_stub_and_registry_cannot_bypass_spec(self):
         binding = "app/src/main/java/com/lagradost/cloudstream3/tvlink/Fixture.kt"
         self.write(binding, 'fun start() = throw NotImplementedError("TVLINK-RED:receiver_ready")\n')
