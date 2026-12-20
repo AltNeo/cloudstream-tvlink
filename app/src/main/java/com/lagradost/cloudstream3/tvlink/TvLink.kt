@@ -76,6 +76,18 @@ internal object TvLink {
         if (mounted) return
         mounted = true
         if (runtimeRole != TvLinkUiRole.PHONE) return
+        fun updateActive(pairedCount: Int) {
+            discoveryHints.setActive(
+                foregroundOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
+                    pairedCount > 0,
+            )
+        }
+        foregroundOwner.lifecycle.addObserver(LifecycleEventObserver { _, _ ->
+            updateActive(state.pairedPeerCount.value)
+        })
+        mainScope.launch {
+            state.pairedPeerCount.collect { count -> updateActive(count) }
+        }
         mountAppDiscovery(
             role = TvLinkUiRole.PHONE,
             lifecycle = foregroundOwner.lifecycle,
@@ -85,14 +97,6 @@ internal object TvLink {
             operations = frameworkNsdOperations(appContext),
             onResolved = discoveryHints::resolved,
         )
-        mainScope.launch {
-            state.pairedPeerCount.collect { count ->
-                if (count == 0) discoveryHints.clear()
-            }
-        }
-        foregroundOwner.lifecycle.addObserver(LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) discoveryHints.clear()
-        })
     }
 
     private fun trackActivity(activity: ComponentActivity) {

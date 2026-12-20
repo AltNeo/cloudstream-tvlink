@@ -17,11 +17,13 @@ private class DefaultDiscoveryEndpointHints(
     private val lock = Any()
     private val services = LinkedHashMap<String, List<ManualEndpoint>>()
     private val state = MutableStateFlow<List<ManualEndpoint>>(emptyList())
+    private var active = false
 
     override val endpoints: StateFlow<List<ManualEndpoint>> = state
 
     override fun resolved(serviceId: String, endpoints: List<ManualEndpoint>) {
         synchronized(lock) {
+            if (!active) return
             services.remove(serviceId)
             if (endpoints.isNotEmpty()) {
                 services[serviceId] = endpoints.distinct()
@@ -34,7 +36,15 @@ private class DefaultDiscoveryEndpointHints(
         }
     }
 
-    override fun setActive(active: Boolean) = Unit
+    override fun setActive(active: Boolean) {
+        synchronized(lock) {
+            this.active = active
+            if (!active) {
+                services.clear()
+                publishLocked()
+            }
+        }
+    }
 
     override fun clear() {
         synchronized(lock) {
