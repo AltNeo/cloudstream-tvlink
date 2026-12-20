@@ -112,6 +112,9 @@ internal class FrameworkNsdOperations(
         val onResult: (List<ManualEndpoint>) -> Unit,
     ) {
         var completed = false
+        var finished = false
+        var stopPending = false
+        var stopSent = false
         var listener: NsdManager.ResolveListener? = null
     }
 
@@ -129,15 +132,11 @@ internal class FrameworkNsdOperations(
     }
 
     override fun releaseMulticastLock() {
-        val shouldRelease = synchronized(lock) {
-            if (!multicastHeld) {
-                false
-            } else {
-                multicastHeld = false
-                true
-            }
+        synchronized(lock) {
+            if (!multicastHeld) return
+            multicastHeld = false
+            runCatching { driver.releaseMulticastLock() }
         }
-        if (shouldRelease) driver.releaseMulticastLock()
     }
 
     override fun startBrowse(serviceType: String, onFound: (String) -> Unit) {
@@ -194,12 +193,16 @@ internal class FrameworkNsdOperations(
             driver.discover(serviceType, listener)
         } catch (error: Throwable) {
             val closed = synchronized(lock) {
-                if (browse === next) closeSessionLocked(next) else null
+                if (browse === next) {
+                    browse = null
+                    val closed = closeSessionLocked(next)
+                    releaseMulticastLocked()
+                    closed
+                } else {
+                    null
+                }
             }
-            if (closed != null) {
-                closed.resolves.forEach { stopResolution(it) }
-                releaseMulticastIfHeld()
-            }
+            if (closed != null) closed.resolves.forEach { stopResolution(it) }
             throw error
         }
     }
@@ -265,6 +268,16 @@ internal class FrameworkNsdOperations(
         } catch (_: Throwable) {
             complete(request, emptyList())
         }
+        val shouldStop = synchronized(lock) {
+            request.finished = true
+            if (request.stopPending && !request.stopSent) {
+                request.stopSent = true
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldStop) stopResolution(request)
     }
 
     private fun clearSession(session: BrowseSession) {
@@ -280,11 +293,12 @@ internal class FrameworkNsdOperations(
                 null
             } else {
                 browse = null
-                closeSessionLocked(session)
+                val closed = closeSessionLocked(session)
+                releaseMulticastLocked()
+                closed
             }
         } ?: return
         closed.resolves.forEach { stopResolution(it) }
-        releaseMulticastIfHeld()
     }
 
     private fun closeSessionLocked(session: BrowseSession): ClosedSession {
@@ -292,21 +306,26 @@ internal class FrameworkNsdOperations(
         session.services.clear()
         val resolves = session.resolves.toList()
         session.resolves.clear()
-        resolves.forEach { it.completed = true }
-        if (browse === session) browse = null
-        return ClosedSession(session.listener, resolves)
-    }
-
-    private fun releaseMulticastIfHeld() {
-        val shouldRelease = synchronized(lock) {
-            if (!multicastHeld) {
-                false
+        val immediateStops = ArrayList<ResolveRequest>()
+        for (request in resolves) {
+            request.completed = true
+            if (request.finished) {
+                if (!request.stopSent) {
+                    request.stopSent = true
+                    immediateStops += request
+                }
             } else {
-                multicastHeld = false
-                true
+                request.stopPending = true
             }
         }
-        if (shouldRelease) runCatching { driver.releaseMulticastLock() }
+        if (browse === session) browse = null
+        return ClosedSession(session.listener, immediateStops)
+    }
+
+    private fun releaseMulticastLocked() {
+        if (!multicastHeld) return
+        multicastHeld = false
+        runCatching { driver.releaseMulticastLock() }
     }
 
     private fun complete(request: ResolveRequest, endpoints: List<ManualEndpoint>) {
