@@ -32,6 +32,9 @@ class PairingUriTest {
         decoded.secret.fill(0)
         assertArrayEquals(expected, decoded.secret)
         assertFalse(decoded.toString().contains(encoded))
+        val ipv6 = object : PairingInvite by invite { override val host = "2001:db8::1" }
+        val ipv6Decoded = DefaultPairingUriCodec.parse(DefaultPairingUriCodec.encode(ipv6), invite.expiresAtMillis - 1)
+        assertEquals(ipv6.host, ipv6Decoded?.host)
     }
 
     @Test
