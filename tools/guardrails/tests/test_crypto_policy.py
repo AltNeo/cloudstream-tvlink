@@ -31,6 +31,7 @@ class CryptoPolicyTests(unittest.TestCase):
         self.assertFalse(scan_crypto_source(QUALIFIED.replace("NoiseHandshake.kt", "NoiseEngineFactory.kt"), sample))
         self.assertFalse(scan_crypto_source(QUALIFIED.replace("NoiseHandshake.kt", "QualifiedIdentityPublicKey.kt"), sample))
         self.assertTrue(scan_crypto_source(QUALIFIED.replace("NoiseHandshake.kt", "Other.kt"), sample))
+        self.assertTrue(scan_crypto_source(PRODUCT.replace("tvlink/", "tvlink/latest/"), sample))
         self.assertFalse(scan_crypto_source("lanlink/src/test/kotlin/Fixture.kt", sample))
 
     def test_library_usage_and_comments_are_allowed(self):
