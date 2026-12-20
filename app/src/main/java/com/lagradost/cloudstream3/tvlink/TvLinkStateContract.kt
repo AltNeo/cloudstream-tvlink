@@ -1,0 +1,23 @@
+package com.lagradost.cloudstream3.tvlink
+
+data class TvLinkPeer(
+    val deviceId: String,
+    val name: String,
+    val staticPublicKey: ByteArray,
+    val endpoint: String? = null,
+    val grants: Set<String> = DEFAULT_GRANTS,
+) {
+    companion object {
+        val DEFAULT_GRANTS = setOf("play", "control", "sync", "extSuggest")
+    }
+}
+
+interface TvLinkStateContract {
+    fun localPublicKey(): ByteArray
+    fun localKeyId(): ByteArray
+    fun peer(deviceId: String): TvLinkPeer?
+    fun peers(): List<TvLinkPeer>
+    fun trustPeer(peer: TvLinkPeer)
+    fun forgetPeer(deviceId: String): Boolean
+    val requiresRepair: Boolean
+}
