@@ -1,4 +1,23 @@
 {
   "version": 1,
-  "entries": []
+  "entries": [
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverAcceptRecoveryTest.kt",
+      "id": "receiver_backs_off_then_accepts_again_and_resets_failure_count",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverAcceptRecoveryTest.kt",
+      "id": "receiver_closes_raw_socket_when_acquiring_start_timestamp_fails",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverAcceptRecoveryTest.kt",
+      "id": "receiver_rejects_loopback_and_non_site_local_selection_before_creating_socket",
+      "scope": "app-tvlink"
+    }
+  ]
 }

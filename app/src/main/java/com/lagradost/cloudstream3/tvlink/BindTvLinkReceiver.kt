@@ -12,7 +12,11 @@ import java.util.concurrent.Executor
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
-/** Binds only the chosen interface address and retains ownership of admitted sockets until their workers exit. */
+/**
+ * Binds only the chosen interface address and owns sockets until their workers exit.
+ * The executor must dispatch asynchronously, never inline on the acceptor.
+ * A retry waiter is injectable for deterministic tests.
+ */
 internal fun bindTvLinkReceiver(
     chooseAddress: () -> InetAddress,
     port: Int,
@@ -20,12 +24,16 @@ internal fun bindTvLinkReceiver(
     scheduler: TransportDeadlineScheduler,
     executor: Executor,
     adopt: (Socket, TransportDeadlineScheduler, Long) -> TvLinkSocket = ::adoptTvLinkSocket,
+    allowLoopbackForTest: Boolean = false,
+    serverFactory: () -> ServerSocket = ::ServerSocket,
+    awaitAcceptRetry: ((delayMillis: Long) -> Unit)? = null,
+    onAcceptFailure: (IOException) -> Unit = { throw it },
     onConnection: (TvLinkSocket) -> Unit,
 ): TvLinkReceiverListener {
     require(maxConnections > 0) { "TV Link connection cap must be positive" }
     val address = chooseAddress()
     require(!address.isAnyLocalAddress) { "TV Link listener requires a concrete interface address" }
-    val server = ServerSocket()
+    val server = serverFactory()
     try {
         server.bind(InetSocketAddress(address, port))
     } catch (t: Throwable) {

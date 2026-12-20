@@ -53,6 +53,7 @@ class TvLinkReceiverListenerTest {
             bindTvLinkReceiver(
                 { loopback }, 0, 2, SocketTestScheduler(clock = System::nanoTime),
                 Executor { task -> pending.add(task) },
+                allowLoopbackForTest = true,
                 adopt = { socket, clock, startedAt ->
                     adopts.incrementAndGet()
                     adoptTvLinkSocket(socket, clock, startedAt)
@@ -94,7 +95,7 @@ class TvLinkReceiverListenerTest {
         val payload = byteArrayOf(8, 3, 1)
         val finished = LinkedBlockingQueue<Unit>()
         try {
-            bindTvLinkReceiver({ loopback }, 0, 2, SocketTestScheduler(clock = System::nanoTime), workers) { connection ->
+            bindTvLinkReceiver({ loopback }, 0, 2, SocketTestScheduler(clock = System::nanoTime), workers, allowLoopbackForTest = true) { connection ->
                 try {
                     connection.send(payload)
                     connection.runReceiver()
@@ -141,6 +142,7 @@ class TvLinkReceiverListenerTest {
         val selections = AtomicInteger()
         bindTvLinkReceiver(
             chooseAddress = { selections.incrementAndGet(); loopback },
+            allowLoopbackForTest = true,
             port = 0,
             scheduler = SocketTestScheduler(clock = System::nanoTime),
             executor = Executor { throw AssertionError("No listener worker expected") },
@@ -158,13 +160,13 @@ class TvLinkReceiverListenerTest {
         val clock = SocketTestScheduler(clock = System::nanoTime)
         for (cap in listOf(0, -1)) {
             assertThrows(IllegalArgumentException::class.java) {
-                bindTvLinkReceiver({ loopback }, 0, cap, clock, executor) {}.close()
+                bindTvLinkReceiver({ loopback }, 0, cap, clock, executor, allowLoopbackForTest = true) {}.close()
             }
         }
         val acceptor = Executors.newSingleThreadExecutor()
         val connected = mutableListOf<Socket>()
         try {
-            bindTvLinkReceiver({ loopback }, 0, scheduler = clock, executor = executor) {}.use { receiver ->
+            bindTvLinkReceiver({ loopback }, 0, scheduler = clock, executor = executor, allowLoopbackForTest = true) {}.use { receiver ->
                 val running = acceptor.submit { receiver.runListener() }
                 repeat(4) {
                     connected += client(receiver)
@@ -191,7 +193,7 @@ class TvLinkReceiverListenerTest {
         val acceptor = Executors.newSingleThreadExecutor()
         val callbacks = AtomicInteger()
         try {
-            bindTvLinkReceiver({ loopback }, 0, 1, clock, executor) { callbacks.incrementAndGet() }.use { receiver ->
+            bindTvLinkReceiver({ loopback }, 0, 1, clock, executor, allowLoopbackForTest = true) { callbacks.incrementAndGet() }.use { receiver ->
                 val running = acceptor.submit { receiver.runListener() }
                 client(receiver).use { stalled ->
                     val abandoned = requireNotNull(pending.poll(3, TimeUnit.SECONDS))
