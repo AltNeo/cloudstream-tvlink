@@ -1,14 +1,46 @@
 package com.lagradost.cloudstream3.lanlink.discovery
 
 object DefaultDiscoveryCandidates : DiscoveryCandidates {
-    override fun ordered(cached: ManualEndpoint?, resolved: List<ManualEndpoint>): List<ManualEndpoint> =
-        throw NotImplementedError("TVLINK-RED:discovery_cached_endpoint_fallback|nsd_prefers_ipv4")
+    override fun ordered(cached: ManualEndpoint?, resolved: List<ManualEndpoint>): List<ManualEndpoint> {
+        val seen = LinkedHashSet<ManualEndpoint>()
+        if (cached != null) seen += cached
+        resolved.filterNot(::isIpv6).forEach(seen::add)
+        resolved.filter(::isIpv6).forEach(seen::add)
+        return seen.toList()
+    }
+
+    private fun isIpv6(endpoint: ManualEndpoint): Boolean = endpoint.host.contains(':')
 }
 
 class DefaultResolveQueue(
-    @Suppress("UNUSED_PARAMETER") apiLevel: Int,
-    @Suppress("UNUSED_PARAMETER") startResolve: (String) -> Unit,
+    apiLevel: Int,
+    private val startResolve: (String) -> Unit,
 ) : ResolveQueue {
-    override fun submit(serviceId: String) = throw NotImplementedError("TVLINK-RED:nsd_serial_resolves_pre34")
-    override fun completed(serviceId: String) = throw NotImplementedError("TVLINK-RED:nsd_serial_resolves_pre34")
+    private val maxConcurrent = if (apiLevel >= 34) MODERN_MAX_CONCURRENT else SERIAL_MAX_CONCURRENT
+    private val pending = ArrayDeque<String>()
+    private val active = LinkedHashSet<String>()
+
+    override fun submit(serviceId: String) {
+        if (serviceId in active || serviceId in pending) return
+        pending.addLast(serviceId)
+        startQueued()
+    }
+
+    override fun completed(serviceId: String) {
+        if (!active.remove(serviceId)) return
+        startQueued()
+    }
+
+    private fun startQueued() {
+        while (active.size < maxConcurrent) {
+            val next = pending.removeFirstOrNull() ?: return
+            active += next
+            startResolve(next)
+        }
+    }
+
+    companion object {
+        private const val SERIAL_MAX_CONCURRENT = 1
+        private const val MODERN_MAX_CONCURRENT = 8
+    }
 }
