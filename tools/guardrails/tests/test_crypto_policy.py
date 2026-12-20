@@ -52,7 +52,7 @@ class CryptoPolicyTests(unittest.TestCase):
             git("add", PRODUCT)
             result = fixture._run_staged(root, env)
             self.assertNotEqual(0, result.returncode)
-            self.assertIn(b"P_CRYPTO", result.stderr)
+            self.assertIn("P_CRYPTO", result.stderr)
 
 
 if __name__ == "__main__":
