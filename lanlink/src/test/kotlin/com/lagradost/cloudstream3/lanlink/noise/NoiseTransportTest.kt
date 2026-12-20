@@ -131,9 +131,9 @@ class NoiseTransportTest {
         )
         val xxMessages = snow.getValue("messages").jsonArray
         responder.readMessage(initiator.writeMessage(hex(text(xxMessages[0].jsonObject, "payload"))))
-        assertThrows(IllegalStateException::class.java) { responder.toTransport() }
+        assertThrows(NoiseException::class.java) { responder.toTransport() }
         initiator.readMessage(responder.writeMessage(hex(text(xxMessages[1].jsonObject, "payload"))))
-        assertThrows(IllegalStateException::class.java) { initiator.toTransport() }
+        assertThrows(NoiseException::class.java) { initiator.toTransport() }
 
         val ik = root().getValue("snow_published_ik").jsonObject
         val ikEngine = requireNotNull(NoiseEngineFactory.create(text(ik, "protocol_name")))
