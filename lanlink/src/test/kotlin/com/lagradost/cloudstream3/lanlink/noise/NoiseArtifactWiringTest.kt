@@ -12,6 +12,50 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NoiseArtifactWiringTest {
+    @Test(timeout = 265_000)
+    fun noise_verifier_is_up_to_date_and_detects_changed_artifact() = inScratchDirectory { directory ->
+        val init = isolatedBuildInit(directory)
+        val build = directory.resolve("first")
+        val command = gradle(directory) + arrayOf(
+            "--no-configuration-cache", "-I", init.path,
+            "-Dtvlink.noise.project.build=${build.path}", ":lanlink:verifyRawX25519Artifact",
+        )
+        run(directory, *command)
+        val repeated = run(directory, *command)
+        assertTrue(repeated, repeated.contains(":lanlink:verifyRawX25519Artifact UP-TO-DATE"))
+        build.resolve("generated/noise/bc-raw-x25519-final.jar").appendBytes(byteArrayOf(1))
+        val tampered = runProcess(directory, *(command + arrayOf("-x", ":lanlink:generateRawX25519Artifact")))
+        assertTrue(tampered.output, tampered.exit != 0)
+        assertTrue(tampered.output, tampered.output.contains("E_BC_ARTIFACT_HASH"))
+    }
+
+    @Test(timeout = 265_000)
+    fun noise_artifact_output_location_does_not_invalidate_build_cache() = inScratchDirectory { directory ->
+        val init = isolatedBuildInit(directory)
+        fun command(build: File) = gradle(directory) + arrayOf(
+            "--no-configuration-cache", "--build-cache", "-I", init.path,
+            "-Dtvlink.noise.project.build=${build.path}", ":lanlink:generateRawX25519Artifact",
+        )
+        run(directory, *command(directory.resolve("first")))
+        val relocated = run(directory, *command(directory.resolve("second")))
+        assertTrue(relocated, relocated.contains(":lanlink:generateRawX25519Artifact FROM-CACHE"))
+        assertTrue(directory.resolve("second/generated/noise/bc-raw-x25519-final.jar").isFile)
+    }
+
+    private fun isolatedBuildInit(directory: File): File = directory.resolve("isolated-noise-build.gradle").apply {
+        writeText(
+            """
+            gradle.beforeProject { p ->
+                if (p.path != ':lanlink') return
+                p.layout.buildDirectory.set(new File(System.getProperty('tvlink.noise.project.build')))
+                p.afterEvaluate {
+                    p.tasks.named('generateRawX25519Artifact') { outputs.cacheIf { true } }
+                }
+            }
+            """.trimIndent(),
+        )
+    }
+
     @Test(timeout = 180_000)
     fun noise_runtime_wiring_ignores_stale_legacy_jar() = inScratchDirectory { directory ->
         val build = directory.resolve("build")
