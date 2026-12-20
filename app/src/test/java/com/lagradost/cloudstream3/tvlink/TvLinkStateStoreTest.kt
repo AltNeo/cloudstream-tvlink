@@ -9,12 +9,44 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicInteger
 
 class TvLinkStateStoreTest {
+    @Test
+    fun failed_replacement_preserves_previous_trust() {
+        val directory = Files.createTempDirectory("tvlink-state").toFile()
+        val store = TvLinkStateStore(directory, SyntheticRandom(10))
+        store.trustPeer(TvLinkPeer("tv-1", "Living Room TV", ByteArray(32) { 1 }))
+        val pending = File(directory, TvLinkStateStore.TRUST_FILE + ".new")
+        assertTrue(pending.mkdir())
+        assertThrows(IOException::class.java) {
+            store.trustPeer(TvLinkPeer("tv-2", "Bedroom TV", ByteArray(32) { 2 }))
+        }
+        val reopened = TvLinkStateStore(directory, SyntheticRandom(11))
+        assertFalse(reopened.requiresRepair)
+        assertNotNull(reopened.peer("tv-1"))
+        assertNull(reopened.peer("tv-2"))
+    }
+
+    @Test
+    fun legacy_backup_is_recovered_on_relaunch() {
+        val directory = Files.createTempDirectory("tvlink-state").toFile()
+        val store = TvLinkStateStore(directory, SyntheticRandom(12))
+        store.trustPeer(TvLinkPeer("tv-1", "Living Room TV", ByteArray(32) { 1 }))
+        val trustFile = File(directory, TvLinkStateStore.TRUST_FILE)
+        val backup = trustFile.readBytes()
+        store.trustPeer(TvLinkPeer("tv-2", "Bedroom TV", ByteArray(32) { 2 }))
+        File(directory, TvLinkStateStore.TRUST_FILE + ".bak").writeBytes(backup)
+        val reopened = TvLinkStateStore(directory, SyntheticRandom(13))
+        assertFalse(reopened.requiresRepair)
+        assertNotNull(reopened.peer("tv-1"))
+        assertNull(reopened.peer("tv-2"))
+    }
+
     @Test
     fun unicode_peer_name_survives_relaunch() {
         val directory = Files.createTempDirectory("tvlink-state").toFile()
