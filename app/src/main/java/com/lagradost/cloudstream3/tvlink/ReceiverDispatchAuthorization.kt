@@ -6,5 +6,6 @@ internal interface ReceiverDispatchAuthorization {
     fun registerAuthenticatedSession(authorization: Any, session: Any, peerId: String)
     fun closeSession(session: Any)
     fun fenceAuthorization()
+    fun retainedSessionCountForTest(): Int
     fun dispatch(session: Any, action: () -> Unit): Boolean
 }

@@ -34,6 +34,8 @@ internal class TvLinkReceiverRuntime(
     private val stopReceiver: () -> Unit,
     private val publishError: (IOException) -> Unit,
     private val listenerForTest: (() -> TvLinkReceiverListener)? = null,
+    private val connectionListenerForTest: (((TvLinkSocket) -> Unit) -> TvLinkReceiverListener)? = null,
+    private val dispatchAuthorizationForTest: (((String) -> Boolean) -> ReceiverDispatchAuthorization)? = null,
 ) : AutoCloseable {
     private val lock = Any()
     private var active = false
@@ -157,7 +159,7 @@ internal class TvLinkReceiverRuntime(
 
     private fun runListener(owner: ExecutorService, workerPool: ExecutorService) {
         val bound = try {
-            listenerForTest?.invoke() ?: bindTvLinkReceiverForService(
+            connectionListenerForTest?.invoke(::handleConnection) ?: listenerForTest?.invoke() ?: bindTvLinkReceiverForService(
                 chooseAddress = ::chooseLanAddress,
                 port = DEFAULT_PORT,
                 scheduler = scheduler,
@@ -347,6 +349,10 @@ internal class TvLinkReceiverRuntime(
             caps = emptyList(),
         )
     }
+
+    fun forgetPeer(peerId: String): Boolean = state.forgetPeer(peerId)
+
+    fun fenceDispatchAuthorization() = Unit
 
     fun invalidateOffer() {
         synchronized(lock) { invalidateOfferLocked() }

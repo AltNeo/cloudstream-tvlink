@@ -41,6 +41,8 @@ internal fun receiverDispatchAuthorization(isPinned: (String) -> Boolean): Recei
             registrations.clear()
         }
 
+        override fun retainedSessionCountForTest(): Int = registrations.size + closedSessions.size
+
         override fun dispatch(session: Any, action: () -> Unit): Boolean {
             if (!authorizationActive) return false
             val registration = registrations[session] ?: return false

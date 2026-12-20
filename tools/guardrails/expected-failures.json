@@ -1,4 +1,47 @@
 {
   "version": 1,
-  "entries": []
+  "entries": [
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverDispatchConcurrencyTest.kt",
+      "id": "receiver_dispatch_cannot_run_after_completed_cross_thread_fence",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverDispatchConcurrencyTest.kt",
+      "id": "receiver_registration_after_racing_fence_retains_no_session",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverDispatchConcurrencyTest.kt",
+      "id": "receiver_closed_session_metadata_stays_bounded",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverDispatchRuntimeTest.kt",
+      "id": "receiver_live_actions_cross_dispatch_authorization",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverDispatchRuntimeTest.kt",
+      "id": "receiver_live_session_closes_when_peer_is_forgotten",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverDispatchRuntimeTest.kt",
+      "id": "receiver_live_session_closes_on_dispatch_fence",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverDispatchRuntimeTest.kt",
+      "id": "receiver_account_fence_and_store_revocation_reach_runtime",
+      "scope": "app-tvlink"
+    }
+  ]
 }
