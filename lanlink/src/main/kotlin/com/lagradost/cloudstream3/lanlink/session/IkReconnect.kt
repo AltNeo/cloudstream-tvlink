@@ -15,6 +15,8 @@ class PinnedIkReconnect(
 
     init {
         if (localPrivate?.size != KEY_SIZE || peerPublic?.size != KEY_SIZE) {
+            localPrivate?.fill(0)
+            peerPublic?.fill(0)
             throw NoiseException("IK reconnect requires both pinned static keys")
         }
     }
