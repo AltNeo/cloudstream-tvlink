@@ -1,7 +1,5 @@
 package com.lagradost.cloudstream3.lanlink.pairing
 
-import java.net.InetAddress
-import java.net.UnknownHostException
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
@@ -10,6 +8,9 @@ import java.nio.charset.StandardCharsets
 object DefaultPairingUriCodec : PairingUriCodec {
     private const val SCHEME = "cstvlink://pair"
     private const val HEX = "0123456789abcdef"
+    private const val MAX_URI_LENGTH = 512
+    private const val MAX_NAME_BYTES = 64
+    private const val MAX_TTL_MILLIS = 5L * 60L * 1000L
 
     private class ParsedPairingInvite(
         override val host: String,
@@ -25,7 +26,9 @@ object DefaultPairingUriCodec : PairingUriCodec {
         override val secret: ByteArray
             get() = secretBytes.copyOf()
 
-        override fun close(): Unit = throw NotImplementedError("TVLINK-RED:pairing_uri_round_trip")
+        override fun close() {
+            secretBytes.fill(0)
+        }
 
         override fun toString(): String = "PairingInvite(redacted)"
     }
@@ -36,22 +39,26 @@ object DefaultPairingUriCodec : PairingUriCodec {
         require(keyId.size == 16) { "keyId must be 16 bytes" }
         require(secret.size == 32) { "secret must be 32 bytes" }
         require(invite.port in 1..65535) { "port out of range" }
-        require(isNumericHost(invite.host)) { "host must be numeric" }
+        val host = canonicalNumericHost(invite.host)
+        require(host != null) { "host must be numeric" }
         require(invite.expiresAtMillis >= 0L) { "expiry out of range" }
-        require(invite.name.isNotEmpty()) { "name must not be empty" }
+        require(isValidName(invite.name)) { "name is invalid" }
 
-        return buildString {
+        val encoded = buildString {
             append(SCHEME)
-            append("?h=").append(encodeComponent(invite.host))
+            append("?h=").append(encodeComponent(host))
             append("&p=").append(invite.port)
             append("&kid=").append(toLowerHex(keyId))
             append("&psk=").append(toLowerHex(secret))
             append("&exp=").append(invite.expiresAtMillis)
             append("&n=").append(encodeComponent(invite.name))
         }
+        require(encoded.length <= MAX_URI_LENGTH) { "URI too long" }
+        return encoded
     }
 
     override fun parse(value: String, nowMillis: Long): PairingInvite? {
+        if (value.length > MAX_URI_LENGTH) return null
         if (!value.startsWith("$SCHEME?")) return null
         if (value.contains('#')) return null
         val query = value.substring(SCHEME.length + 1)
@@ -76,17 +83,41 @@ object DefaultPairingUriCodec : PairingUriCodec {
         val expRaw = fields["exp"] ?: return null
         val nameRaw = fields["n"] ?: return null
 
-        val host = decodeComponent(hostRaw) ?: return null
-        if (!isNumericHost(host)) return null
+        val hostDecoded = decodeComponent(hostRaw) ?: return null
+        val host = canonicalNumericHost(hostDecoded) ?: return null
         val port = parsePort(portRaw) ?: return null
         val keyId = parseLowerHex(keyIdRaw, 16) ?: return null
-        val secret = parseLowerHex(secretRaw, 32) ?: return null
         val expiresAt = parseDecimalLong(expRaw) ?: return null
-        if (expiresAt <= nowMillis) return null
+        if (!isAcceptableExpiry(expiresAt, nowMillis)) return null
         if (nameRaw.isEmpty()) return null
         val name = decodeComponent(nameRaw) ?: return null
+        if (!isValidName(name)) return null
+        val secret = parseLowerHex(secretRaw, 32) ?: return null
 
         return ParsedPairingInvite(host, port, keyId, secret, expiresAt, name)
+    }
+
+    private fun isAcceptableExpiry(expiresAt: Long, nowMillis: Long): Boolean {
+        if (expiresAt <= nowMillis) return false
+        val maxExpiry = if (nowMillis > Long.MAX_VALUE - MAX_TTL_MILLIS) {
+            Long.MAX_VALUE
+        } else {
+            nowMillis + MAX_TTL_MILLIS
+        }
+        return expiresAt <= maxExpiry
+    }
+
+    private fun isValidName(name: String): Boolean {
+        if (name.isEmpty()) return false
+        if (name.toByteArray(StandardCharsets.UTF_8).size > MAX_NAME_BYTES) return false
+        var index = 0
+        while (index < name.length) {
+            val codePoint = name.codePointAt(index)
+            val type = Character.getType(codePoint)
+            if (type == Character.CONTROL.toInt() || type == Character.FORMAT.toInt()) return false
+            index += Character.charCount(codePoint)
+        }
+        return true
     }
 
     private fun parsePort(value: String): Int? {
@@ -117,6 +148,13 @@ object DefaultPairingUriCodec : PairingUriCodec {
         else -> null
     }
 
+    private fun anyHexDigit(ch: Char): Int? = when (ch) {
+        in '0'..'9' -> ch - '0'
+        in 'a'..'f' -> ch - 'a' + 10
+        in 'A'..'F' -> ch - 'A' + 10
+        else -> null
+    }
+
     private fun toLowerHex(bytes: ByteArray): String {
         val out = StringBuilder(bytes.size * 2)
         for (b in bytes) {
@@ -127,35 +165,156 @@ object DefaultPairingUriCodec : PairingUriCodec {
         return out.toString()
     }
 
-    private fun isNumericHost(host: String): Boolean {
-        if (host.isEmpty()) return false
-        if (host.contains(':')) return isIpv6(host)
-        return isIpv4(host)
+    private fun canonicalNumericHost(host: String): String? {
+        if (host.isEmpty()) return null
+        if (host.contains(':')) return parseIpv6Canonical(host)
+        return if (parseIpv4Octets(host) != null) host else null
     }
 
-    private fun isIpv4(host: String): Boolean {
-        val parts = host.split('.')
-        if (parts.size != 4) return false
-        for (part in parts) {
-            if (part.isEmpty() || part.length > 3) return false
-            if (part.any { it !in '0'..'9' }) return false
-            if (part.length > 1 && part[0] == '0') return false
-            val octet = part.toIntOrNull() ?: return false
-            if (octet !in 0..255) return false
+    private fun parseIpv4Octets(text: String): IntArray? {
+        val parts = splitPreservingEmpty(text, '.')
+        if (parts.size != 4) return null
+        val octets = IntArray(4)
+        for (i in 0 until 4) {
+            val part = parts[i]
+            if (part.isEmpty() || part.length > 3) return null
+            if (part.any { it !in '0'..'9' }) return null
+            if (part.length > 1 && part[0] == '0') return null
+            val octet = part.toIntOrNull() ?: return null
+            if (octet !in 0..255) return null
+            octets[i] = octet
         }
+        return octets
+    }
+
+    private fun parseIpv6Canonical(text: String): String? {
+        if (text.isEmpty() || text.length > 45) return null
+        if (text.contains('%') || text.startsWith('[') || text.endsWith(']')) return null
+        for (ch in text) {
+            if (ch !in '0'..'9' && ch !in 'a'..'f' && ch !in 'A'..'F' && ch != ':' && ch != '.') {
+                return null
+            }
+        }
+
+        val firstDouble = text.indexOf("::")
+        if (firstDouble >= 0 && text.indexOf("::", firstDouble + 2) >= 0) return null
+        val compressed = firstDouble >= 0
+        val leftText = if (compressed) text.substring(0, firstDouble) else text
+        val rightText = if (compressed) text.substring(firstDouble + 2) else ""
+        val leftParts = if (leftText.isEmpty()) emptyList() else splitPreservingEmpty(leftText, ':')
+        val rightParts = if (rightText.isEmpty()) emptyList() else splitPreservingEmpty(rightText, ':')
+        if (leftParts.any { it.isEmpty() } || rightParts.any { it.isEmpty() }) return null
+
+        val leftGroups = ArrayList<Int>(8)
+        val rightGroups = ArrayList<Int>(8)
+        val leftEndsAddress = !compressed && rightParts.isEmpty()
+        for (i in leftParts.indices) {
+            val allowIpv4Tail = leftEndsAddress && i == leftParts.lastIndex
+            if (!parseIpv6Part(leftParts[i], allowIpv4Tail, leftGroups)) return null
+        }
+        for (i in rightParts.indices) {
+            val allowIpv4Tail = i == rightParts.lastIndex
+            if (!parseIpv6Part(rightParts[i], allowIpv4Tail, rightGroups)) return null
+        }
+
+        val explicitCount = leftGroups.size + rightGroups.size
+        if (explicitCount > 8) return null
+        if (compressed) {
+            if (explicitCount >= 8) return null
+        } else if (explicitCount != 8) {
+            return null
+        }
+
+        val groups = IntArray(8)
+        for (i in leftGroups.indices) groups[i] = leftGroups[i]
+        val rightOffset = leftGroups.size + (8 - explicitCount)
+        for (i in rightGroups.indices) groups[rightOffset + i] = rightGroups[i]
+        return canonicalizeIpv6(groups)
+    }
+
+    private fun parseIpv6Part(part: String, allowIpv4Tail: Boolean, out: MutableList<Int>): Boolean {
+        if (part.contains('.')) {
+            if (!allowIpv4Tail) return false
+            val octets = parseIpv4Octets(part) ?: return false
+            out.add((octets[0] shl 8) or octets[1])
+            out.add((octets[2] shl 8) or octets[3])
+            return true
+        }
+        if (part.isEmpty() || part.length > 4) return false
+        var value = 0
+        for (ch in part) {
+            val digit = anyHexDigit(ch) ?: return false
+            value = (value shl 4) or digit
+        }
+        out.add(value)
         return true
     }
 
-    private fun isIpv6(host: String): Boolean {
-        if (host.length > 45 || host.startsWith('[') || host.endsWith(']')) return false
-        if (host.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' && it != ':' && it != '.' }) {
-            return false
+    private fun canonicalizeIpv6(groups: IntArray): String {
+        var bestStart = -1
+        var bestLength = 0
+        var index = 0
+        while (index < groups.size) {
+            if (groups[index] == 0) {
+                val start = index
+                while (index < groups.size && groups[index] == 0) index++
+                val length = index - start
+                if (length > bestLength) {
+                    bestLength = length
+                    bestStart = start
+                }
+            } else {
+                index++
+            }
         }
-        return try {
-            InetAddress.getByName(host) is java.net.Inet6Address
-        } catch (_: UnknownHostException) {
-            false
+        if (bestLength < 2) {
+            val out = StringBuilder()
+            for (i in groups.indices) {
+                if (i > 0) out.append(':')
+                appendHexGroup(out, groups[i])
+            }
+            return out.toString()
         }
+        val out = StringBuilder()
+        for (i in 0 until bestStart) {
+            if (i > 0) out.append(':')
+            appendHexGroup(out, groups[i])
+        }
+        out.append("::")
+        val rightStart = bestStart + bestLength
+        for (i in rightStart until groups.size) {
+            if (i > rightStart) out.append(':')
+            appendHexGroup(out, groups[i])
+        }
+        return out.toString()
+    }
+
+    private fun appendHexGroup(out: StringBuilder, value: Int) {
+        if (value == 0) {
+            out.append('0')
+            return
+        }
+        var started = false
+        for (shift in 12 downTo 0 step 4) {
+            val nibble = (value ushr shift) and 0xf
+            if (nibble != 0 || started) {
+                started = true
+                out.append(HEX[nibble])
+            }
+        }
+    }
+
+    private fun splitPreservingEmpty(text: String, delimiter: Char): List<String> {
+        val parts = ArrayList<String>()
+        var start = 0
+        for (i in text.indices) {
+            if (text[i] == delimiter) {
+                parts.add(text.substring(start, i))
+                start = i + 1
+            }
+        }
+        parts.add(text.substring(start))
+        return parts
     }
 
     private fun encodeComponent(value: String): String {
@@ -176,14 +335,15 @@ object DefaultPairingUriCodec : PairingUriCodec {
     }
 
     private fun decodeComponent(value: String): String? {
+        if (value.length > MAX_URI_LENGTH) return null
         val bytes = ArrayList<Byte>(value.length)
         var i = 0
         while (i < value.length) {
             val ch = value[i]
             if (ch == '%') {
                 if (i + 2 >= value.length) return null
-                val hi = upperOrLowerHexDigit(value[i + 1]) ?: return null
-                val lo = upperOrLowerHexDigit(value[i + 2]) ?: return null
+                val hi = anyHexDigit(value[i + 1]) ?: return null
+                val lo = anyHexDigit(value[i + 2]) ?: return null
                 bytes.add(((hi shl 4) or lo).toByte())
                 i += 3
             } else {
@@ -204,12 +364,5 @@ object DefaultPairingUriCodec : PairingUriCodec {
         } catch (_: CharacterCodingException) {
             null
         }
-    }
-
-    private fun upperOrLowerHexDigit(ch: Char): Int? = when (ch) {
-        in '0'..'9' -> ch - '0'
-        in 'a'..'f' -> ch - 'a' + 10
-        in 'A'..'F' -> ch - 'A' + 10
-        else -> null
     }
 }
