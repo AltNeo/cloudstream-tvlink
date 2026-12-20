@@ -28,3 +28,4 @@ Record one line per invariant with the executable guard that enforces it.
 - Pairing URIs have bounded lengths and lifetimes, and production lanlink sources prohibit direct InetAddress references. Guarded by `pairing_uri_enforces_length_and_ttl_before_decoding`, `pairing_uri_accepts_exact_limits_and_rejects_multibyte_overflow`, and `test_pairing_dns_lint.py`; reflective access still requires review.
 - Pairing URI test helpers mutate the first and later query fields. Guarded by `pairing_uri_fixture_mutates_first_and_later_fields`.
 - Resolver lint inspects executable Kotlin string templates. Guarded by `test_forbids_resolver_calls_and_imports_in_codec_and_wrapper`.
+- Successful pairing transfers working transports for authenticated acknowledgement. Guarded by `pairing_exchange_authenticates_both_peers`.
