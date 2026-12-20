@@ -66,7 +66,7 @@ class PairingUriTest {
         assertNull(DefaultPairingUriCodec.parse(encoded + "?extra", now))
         assertNull(DefaultPairingUriCodec.parse(change(encoded, "psk") { it.uppercase() }, now))
         assertNull(DefaultPairingUriCodec.parse(change(encoded, "psk") { it.dropLast(2) }, now))
-        assertNull(DefaultPairingUriCodec.parse(encoded.split('&').filterNot { it.startsWith("kid=") }.joinToString("&"), now))
+        assertNull(DefaultPairingUriCodec.parse(remove(encoded, "kid"), now))
         assertNull(DefaultPairingUriCodec.parse(change(encoded, "h") { "tv.example" }, now))
         assertNull(DefaultPairingUriCodec.parse(change(encoded, "h") { "192.00.2.10" }, now))
         assertNull(DefaultPairingUriCodec.parse(change(encoded, "h") { "%5B2001%3Adb8%3A%3A1%5D" }, now))
@@ -97,11 +97,25 @@ class PairingUriTest {
         assertFalse("numeric parsing must not call a resolver", source.contains("InetAddress.getByName"))
     }
 
-    private fun change(uri: String, field: String, update: (String) -> String): String =
-        uri.split('&').joinToString("&") { part ->
+    @Test
+    fun pairing_uri_fixture_mutates_first_and_later_fields() {
+        val sample = "cstvlink://pair?h=tv.example&p=1234"
+        assertEquals("cstvlink://pair?h=other.example&p=1234", change(sample, "h") { "other.example" })
+        assertEquals("cstvlink://pair?h=tv.example&p=42", change(sample, "p") { "42" })
+        assertEquals("cstvlink://pair?p=1234", remove(sample, "h"))
+    }
+
+    private fun change(uri: String, field: String, update: (String) -> String): String {
+        val scheme = uri.substringBefore('?') + "?"
+        return scheme + uri.substringAfter('?').split('&').joinToString("&") { part ->
             val prefix = "$field="
             if (part.startsWith(prefix)) prefix + update(part.removePrefix(prefix)) else part
         }
+    }
+
+    private fun remove(uri: String, field: String): String =
+        uri.substringBefore('?') + "?" + uri.substringAfter('?').split('&')
+            .filterNot { it.startsWith("$field=") }.joinToString("&")
 
     private fun hex(value: ByteArray): String = value.joinToString("") { "%02x".format(it.toInt() and 255) }
 }
