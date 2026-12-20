@@ -324,6 +324,7 @@ def main(argv=None):
             return 1 if findings else 0
         else:
             from crypto_policy import scan_crypto_source
+            from pairing_dns_lint import check_pairing_dns, is_production_lanlink_source
             from privacy import (
                 effective_local_terms, is_opaque_binary, scan_blob_signatures,
                 scan_local_terms, scan_path, scan_text, validate_git_ident,
@@ -382,6 +383,13 @@ def main(argv=None):
             findings = Counter()
             waivers = Counter()
             explanation_items = []
+            lanlink_sources = {}
+            for mode, oid, stage, raw_path in preloaded_index:
+                path_text = os.fsdecode(raw_path)
+                if mode not in ("100644", "100755") or not is_production_lanlink_source(path_text):
+                    continue
+                lanlink_sources[path_text] = run_git(root, "cat-file", "blob", oid).stdout.decode("utf-8", "replace")
+            findings.update(check_pairing_dns(lanlink_sources))
             for path in sorted(changed_paths):
                 entry = indexed.get(path)
                 if entry is None:
