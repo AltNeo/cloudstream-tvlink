@@ -114,3 +114,11 @@ A session registration binds the authenticated peer ID and the authorization tok
 ### Android discovery endpoint handoff
 
 Publish framework-resolved endpoints from app discovery as untrusted hints for the reconnect owner. Keep at most eight recent services, replace a service's older endpoints on a new resolution, deduplicate candidates and clear them when foreground discovery stops. Ignore resolutions while the app is backgrounded or no peer is paired, so callbacks already in flight cannot repopulate cleared hints. An empty resolution removes that service. The phone must verify the existing peer key with P0.2c before changing readiness or persisting an endpoint. This slice supplies in-memory hints only.
+
+<a id="p04c4-live-dispatch-revocation"></a>
+
+### P0.4c.4 live dispatch and revocation
+
+Synchronize dispatch authorization and session registration with account fencing. No handler may begin after a completed fence unless a fresh authorization and pinned session exist. Registration must recheck current authorization after any pin lookup that can reenter the gate. Preserve nested-fence behavior. Session closure cannot retain a receiver-owned history of closed sessions.
+
+The live receiver reads authenticated session messages and calls dispatch before each supported action. Stage 1 consumes only the existing Hello and Bye session controls. The account fence revokes dispatch authorization. A successful forget or unpin reaches persistent trust, revokes dispatch and closes all live sessions for that peer. Verify actual runtime wiring in addition to behavioral gate tests. An authenticated pairing-only session cannot dispatch until it has a pinned peer.
