@@ -50,11 +50,36 @@ class FrameworkNsdLifecycleTest {
         assertEquals(1, driver.multicastReleases)
     }
 
+    @Test
+    fun framework_nsd_old_cleanup_cannot_release_newly_acquired_multicast() {
+        val driver = RecordingDriver()
+        val operations = frameworkNsdOperations(driver)
+        operations.acquireMulticastLock()
+        operations.startBrowse(SERVICE_TYPE) {}
+        val previous = driver.discovery
+        val service = NsdServiceInfo().apply { serviceName = "Living Room TV" }
+        previous.onServiceFound(service)
+        operations.resolve(service.serviceName) {}
+
+        driver.duringResolutionStop = {
+            operations.releaseMulticastLock()
+            operations.acquireMulticastLock()
+            operations.startBrowse(SERVICE_TYPE) {}
+        }
+        previous.onStartDiscoveryFailed(SERVICE_TYPE, NsdManager.FAILURE_INTERNAL_ERROR)
+        assertEquals(1, driver.multicastReleases)
+
+        operations.stopBrowse()
+        operations.releaseMulticastLock()
+        assertEquals(2, driver.multicastReleases)
+    }
+
     private class RecordingDriver : FrameworkNsdDriver {
         lateinit var discovery: NsdManager.DiscoveryListener
         lateinit var resolution: NsdManager.ResolveListener
         var multicastReleases = 0
         var resolutionStops = 0
+        var duringResolutionStop: () -> Unit = {}
 
         override fun acquireMulticastLock() = Unit
         override fun releaseMulticastLock() { multicastReleases++ }
@@ -65,7 +90,10 @@ class FrameworkNsdLifecycleTest {
         override fun resolve(info: NsdServiceInfo, listener: NsdManager.ResolveListener) {
             resolution = listener
         }
-        override fun stopResolution(listener: NsdManager.ResolveListener) { resolutionStops++ }
+        override fun stopResolution(listener: NsdManager.ResolveListener) {
+            resolutionStops++
+            duringResolutionStop()
+        }
     }
 
     private companion object {
