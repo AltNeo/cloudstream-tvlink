@@ -5,6 +5,19 @@ import org.junit.Test
 
 class DiscoveryTest {
     @Test
+    fun nsd_modern_resolves_are_bounded() {
+        val started = mutableListOf<String>()
+        val queue = DefaultResolveQueue(34) { started += it }
+        (1..9).forEach { queue.submit("service-$it") }
+        assertEquals((1..8).map { "service-$it" }, started)
+        queue.completed("unknown")
+        assertEquals(8, started.size)
+        queue.completed("service-1")
+        queue.completed("service-1")
+        assertEquals((1..9).map { "service-$it" }, started)
+    }
+
+    @Test
     fun discovery_cached_endpoint_fallback() {
         val cached = ManualEndpoint("192.0.2.1", 46910)
         val replacement = ManualEndpoint("192.0.2.2", 46910)
