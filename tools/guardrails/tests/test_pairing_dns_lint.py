@@ -1,6 +1,8 @@
 import unittest
+import tempfile
 
 from tools.guardrails.pairing_dns_lint import check_pairing_dns
+from tools.guardrails.tests import test_slice2
 
 
 class PairingDnsLintTests(unittest.TestCase):
@@ -22,6 +24,19 @@ class PairingDnsLintTests(unittest.TestCase):
     def test_allows_numeric_parser_and_comments(self):
         path = "lanlink/src/main/kotlin/com/lagradost/cloudstream3/lanlink/pairing/DefaultPairingUriCodec.kt"
         self.assertFalse(check_pairing_dns({path: '// InetAddress.getByName(host)\nval value = parseNumeric(host)'}))
+
+    def test_staged_guard_scans_wrapper_sources(self):
+        fixture = test_slice2.SliceTwoPrivacyTests()
+        with tempfile.TemporaryDirectory() as temporary:
+            root, env, git = fixture._new_fixture_repo(temporary)
+            path = "lanlink/src/main/kotlin/example/AddressHelper.kt"
+            target = root / path
+            target.parent.mkdir(parents=True)
+            target.write_text('val address = java.net.InetAddress.getAllByName(host)\n')
+            git("add", path)
+            result = fixture._run_staged(root, env)
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn("P_DNS", result.stderr)
 
 
 if __name__ == "__main__":
