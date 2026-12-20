@@ -44,3 +44,13 @@ Run full `./gradlew assemblePrereleaseDebug lint check` and tool self-tests on f
 ## Acceptance
 
 A seeded pair demonstrates a passing normal red suite, the selected behavioral failure, then the same test passing on green. Missing discovery, compile failure, already-green red and still-red green are rejected. PR replay has no publication credentials and preserves evidence through merge. A candidate workflow or checker replacement cannot turn a failing required replay status green.
+
+<a id="red-spec-linkage"></a>
+
+## Red spec linkage
+
+The commit-message hook and trusted CI history audit require a specification when a `test:` commit introduces a new executable test, a new `TVLINK-RED:<id>` marker, or a newly registered red. Use the index tree in the local hook and the immutable commit tree in CI. Require a substantive added or edited Markdown spec below `design/lanlink/tasks/`, or a final `TvLink-Spec: design/lanlink/tasks/<file>.md#<section-id>` trailer. The referenced task must exist as a regular file and declare that exact explicit section ID in its candidate tree. Reject missing, forged, duplicate, unsafe and dangling references. Emit `P_RED_SPEC`; omit candidate content from the verdict. Fixture-only changes and existing tests with no added named assertion or marker do not start a new slice.
+
+Apply the guard to the tested commit range at the trusted protected-base boundary. Existing manually audited bootstrap history stays outside that range. The first guard publication attaches manual evidence per the T00a bootstrap procedure. Local non-enrollment does not weaken CI's trusted check.
+
+For T01 app host reds, the version 1 registry additionally accepts suite `tvlink-app-unit`, scope `app-tvlink`, the allowlisted app TV Link unit-test source directory, and real snake-case test method IDs. Keep the original guardrails entries valid. Register the pending methods and their exact marker IDs. While replay is deferred, use an explicit invocation for the registered red methods and clear the registry in the verified green. The app host registry does not authorize arbitrary test paths or suites.

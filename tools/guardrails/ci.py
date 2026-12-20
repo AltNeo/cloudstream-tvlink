@@ -124,6 +124,10 @@ def _portable_metadata(repo, commit, public_names):
 def _audit_ci_history(repo, base_sha, head_sha, upstream_sha, public_names):
     from budget import resolve_unique_merge_base
     from history import _check_budget_ledgers, _commit_delta
+    try:
+        from red_spec_policy import check_red_spec
+    except ImportError:
+        from .red_spec_policy import check_red_spec
     from sync import (automatic_merge_tree, sync_resolution_delta, sync_resolution_paths,
                       validate_presync_collisions, validate_sync_shape)
 
@@ -167,6 +171,8 @@ def _audit_ci_history(repo, base_sha, head_sha, upstream_sha, public_names):
                 raise CiError("E_HISTORY")
             parent_tree = parents[1] + "^{tree}"
             candidate_tree = _git(repo, "rev-parse", commit + "^{tree}").decode().strip()
+            message = _git(repo, "show", "-s", "--format=%B", commit)
+            findings.update(check_red_spec(repo, parent_tree, candidate_tree, message))
             findings.update(_portable_delta(repo, parent_tree, candidate_tree))
         findings.update(_check_budget_ledgers(repo, commit, upstream_sha))
     baseline = resolve_unique_merge_base(repo, head_sha, upstream_sha)
