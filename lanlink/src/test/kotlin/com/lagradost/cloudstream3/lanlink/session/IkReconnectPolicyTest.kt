@@ -76,6 +76,7 @@ class IkReconnectPolicyTest {
         assertThrows(NoiseException::class.java) { PinnedIkReconnect(ByteArray(31), tvPublic) }
         assertThrows(NoiseException::class.java) { PinnedIkReconnect(ByteArray(33), tvPublic) }
         assertThrows(NoiseException::class.java) { PinnedIkReconnect(phonePrivate, ByteArray(33)) }
+        com.lagradost.cloudstream3.lanlink.noise.ConstructionCleanupTest.assertReconnectCopiesCleared()
 
         val phone = PinnedIkReconnect(phonePrivate, tvPublic).newPhoneHandshake(byteArrayOf(4, 5))
         val tv = requireNotNull(NoiseEngineFactory.create(IK)).newHandshake(
