@@ -15,3 +15,6 @@ Record one line per invariant with the executable guard that enforces it.
 - Invalid reconnect pins leave owned copies cleared and preserve caller buffers. Guarded by `ik_requires_both_pinned_keys`.
 - Artifact verification skips unchanged inputs, rejects tampering and allows output relocation. Guarded by `noise_verifier_is_up_to_date_and_detects_changed_artifact` and `noise_artifact_output_location_does_not_invalidate_build_cache`.
 - Manual endpoint parsing rejects malformed IPv6 and misplaced embedded IPv4 tails. Guarded by `manual_endpoint_rejects_ambiguous_input`.
+- Saved Unicode peer names survive reload. Guarded by `unicode_peer_name_survives_relaunch`.
+- Failed trust replacement preserves prior state and a legacy backup is recovered. Guarded by `failed_replacement_preserves_previous_trust` and `legacy_backup_is_recovered_on_relaunch`.
+- Trust writes reject entries beyond read limits and corrupted trust requires repair. Guarded by `oversized_peer_fields_are_rejected_without_losing_trust` and `modified_trust_bytes_require_repair`.
