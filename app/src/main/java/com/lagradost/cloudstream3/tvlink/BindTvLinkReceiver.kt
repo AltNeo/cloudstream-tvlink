@@ -29,6 +29,7 @@ internal fun bindTvLinkReceiver(
     serverFactory: () -> ServerSocket = ::ServerSocket,
     awaitAcceptRetry: ((delayMillis: Long) -> Unit)? = null,
     onAcceptFailure: (IOException) -> Unit = { throw it },
+    retryDelaysForTest: List<Long>? = null,
     onConnection: (TvLinkSocket) -> Unit,
 ): TvLinkReceiverListener {
     require(maxConnections > 0) { "TV Link connection cap must be positive" }
