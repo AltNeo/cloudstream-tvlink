@@ -47,9 +47,9 @@ Each row is one behavioral red followed by its green unless a row calls for boun
 | P0.4a · `nsd_serial_resolves_pre34`, `nsd_prefers_ipv4`, `discovery_cached_endpoint_fallback` | NSD resolve and endpoint selection | 7/300 |
 | P0.4b · `browse_foreground_paired_only`, `multicast_lock_released_on_stop`, `ik_rejects_discovery_impostor` | Browse lifetime and authenticated discovery integration | 7/300 |
 | P0.4c · `receiver_ready_across_settings`, `settings_cold_restore_restarts_receiver`, `receiver_background_stops_within_deadline`, `no_background_fgs_start` | Authorized callback gate after C3. See [P0.4c](#p04c-receiver-foreground). | 7/320 |
-| P0.4c.2 · `receiver_releases_listener_and_sessions_in_background`, `receiver_accepts_authorized_peer_in_foreground` | Real LAN listener, foreground service and authenticated readiness. | 9/340 |
+| P0.4c.2 · `receiver_accepts_authorized_xxpsk3_peer_over_tcp`, `receiver_accepts_pinned_ik_peer_over_tcp` | Real LAN listener, foreground service and authenticated readiness. | 9/340 |
 | P0.4c.3 · `receiver_bounds_pending_connections`, `receiver_rejects_new_pairing_without_offer` | Bound inbound connection work and gate pairing admission. | 8/320 |
-| P0.4c.4 · `receiver_dispatch_requires_authorized_session` | Require current session and account authorization before each receiver action. | 8/320 |
+| P0.4c.4 · `receiver_dispatch_rejects_unauthenticated_session`, `receiver_dispatch_rejects_session_after_account_fence` | Require current session and account authorization before each receiver action. | 8/320 |
 | P0.4d · `manual_endpoint_accepts_numeric_addresses`, `manual_endpoint_rejects_ambiguous_input`, `manual_endpoint_reconnect_requires_pinned_peer` | Manual saved-TV address entry and authenticated reconnect | 7/280 |
 | P0.5a · `pairing_settings_state_and_focus`, `pairing_uri_entry_uses_shared_parser` | Settings entry, QR display and approved phone entry after C1 | 8/320 |
 | P0.5b · `phase0_relaunch_and_foreground`, `phase0_same_peer_after_reboot` | T00c product flow cases and fixtures | 8/320 |
@@ -109,3 +109,8 @@ The Stage 1 exit gate requires P0.4c.2, P0.4c.3 and P0.4c.4 to be green.
 Dispatch only for a live authenticated session that matches the current receiver authorization. Beginning a fresh authorization invalidates prior session authorization. Account fencing or session closure revokes eligibility immediately. A denied action must not invoke its handler. An authorized current session must invoke its handler once. The gate runs on the receiver dispatch owner, which serializes session replacement, account fencing and effect dispatch.
 
 A session registration binds the authenticated peer ID and the authorization token captured before the handshake. Reject stale tokens and closed sessions, and check that the peer remains pinned at every dispatch. A pairing-only session does not acquire dispatch rights from authentication alone. Fencing takes effect immediately, including for nested dispatch from a handler.
+<a id="android-discovery-endpoint-handoff"></a>
+
+### Android discovery endpoint handoff
+
+Publish framework-resolved endpoints from app discovery as untrusted hints for the reconnect owner. Keep at most eight recent services, replace a service's older endpoints on a new resolution, deduplicate candidates and clear them when foreground discovery stops. Ignore resolutions while the app is backgrounded or no peer is paired, so callbacks already in flight cannot repopulate cleared hints. An empty resolution removes that service. The phone must verify the existing peer key with P0.2c before changing readiness or persisting an endpoint. This slice supplies in-memory hints only.

@@ -1,6 +1,10 @@
 package com.lagradost.cloudstream3.tvlink
 
 import androidx.core.util.AtomicFile
+import com.lagradost.cloudstream3.lanlink.noise.NoiseEngineFactory
+import com.lagradost.cloudstream3.lanlink.noise.NoiseException
+import com.lagradost.cloudstream3.lanlink.noise.NoiseHandshake
+import com.lagradost.cloudstream3.lanlink.noise.NoiseRole
 import com.lagradost.cloudstream3.lanlink.noise.QualifiedIdentityPublicKey
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -39,6 +43,22 @@ class TvLinkStateStore(
     override fun localPublicKey(): ByteArray = synchronized(lock) { publicKey.copyOf() }
 
     override fun localKeyId(): ByteArray = synchronized(lock) { keyId.copyOf() }
+
+    internal fun createReceiverHandshake(
+        protocolName: String,
+        role: NoiseRole,
+        prologue: ByteArray,
+        preSharedKeys: List<ByteArray> = emptyList(),
+    ): NoiseHandshake = synchronized(lock) {
+        val engine = NoiseEngineFactory.create(protocolName)
+            ?: throw NoiseException("Unsupported receiver Noise protocol")
+        val key = privateKey.copyOf()
+        try {
+            engine.newHandshake(role, prologue, key, preSharedKeys = preSharedKeys)
+        } finally {
+            key.fill(0)
+        }
+    }
 
     override fun peer(deviceId: String): TvLinkPeer? = synchronized(lock) {
         trusted[deviceId]?.let(::copyPeer)

@@ -1,0 +1,262 @@
+package com.lagradost.cloudstream3.tvlink
+
+import android.app.Activity
+import android.app.Application
+import android.content.Context
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import androidx.activity.ComponentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import com.lagradost.cloudstream3.MainActivity
+import com.lagradost.cloudstream3.lanlink.discovery.ManualEndpoint
+import com.lagradost.cloudstream3.utils.DataStoreHelper
+import com.lagradost.cloudstream3.ui.account.AccountSelectActivity
+import com.lagradost.cloudstream3.ui.account.AccountSelectActivity2
+import com.lagradost.cloudstream3.ui.settings.Globals.TV
+import com.lagradost.cloudstream3.ui.settings.Globals.isLayout
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.launch
+
+internal object TvLink {
+    private val stateLock = Any()
+    private val stateDeferred = CompletableDeferred<ObservedTvLinkState>()
+    private var initialized = false
+    private var runtimeRole: TvLinkUiRole? = null
+    private var mounted = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
+    private val foregroundOwner = ForegroundOwner()
+    private val activities = HashMap<ComponentActivity, LifecycleEventObserver>()
+    private val discoveryHints = discoveryEndpointHints()
+    private var receiverContext: Context? = null
+    private val receiverAuthorization = receiverLiveAuthorization()
+    private var accountLifecycleRegistered = false
+    private val receiverGate = receiverForeground(
+        isMainThread = { Looper.myLooper() == Looper.getMainLooper() },
+        startReceiver = { startReceiverService() },
+        invalidatePairingOffer = { TvLinkReceiverBridge.invalidateOffer() },
+        stopReceiver = { stopReceiverService() },
+    )
+
+    /** Untrusted discovery candidates for the authenticated reconnect owner. */
+    val discoveryEndpoints: StateFlow<List<ManualEndpoint>> = discoveryHints.endpoints
+
+    /** Attaches an eligible app activity once on the main thread. */
+    fun attach(activity: ComponentActivity) {
+        if (!isEligible(activity)) return
+        if (activities.containsKey(activity)) return
+        val role = if (isLayout(TV)) TvLinkUiRole.TV else TvLinkUiRole.PHONE
+        val appContext = activity.applicationContext ?: activity
+        receiverContext = appContext
+        registerAccountLifecycle(activity.application)
+        val shouldStart = synchronized(stateLock) {
+            if (runtimeRole == null) runtimeRole = role
+            if (initialized) false else {
+                initialized = true
+                true
+            }
+        }
+        trackActivity(activity)
+        if (shouldStart) initializeState(appContext)
+    }
+
+    /** Returns the shared state initialized by an eligible activity, without initializing it. */
+    suspend fun awaitState(): ObservedTvLinkState = stateDeferred.await()
+
+    private fun isEligible(activity: ComponentActivity): Boolean =
+        activity is MainActivity || activity is TvLinkSettingsActivity
+
+    private fun initializeState(appContext: Context) {
+        ioScope.launch {
+            val opened = try {
+                openTvLinkRuntime(appContext)
+            } catch (error: Throwable) {
+                stateDeferred.completeExceptionally(error)
+                mainHandler.post { TvLinkReceiverBridge.configureFailed(appContext) }
+                return@launch
+            }
+            val state = try {
+                observeTvLinkState(opened.state)
+            } catch (error: Throwable) {
+                stateDeferred.completeExceptionally(error)
+                mainHandler.post { TvLinkReceiverBridge.configureFailed(appContext) }
+                return@launch
+            }
+            stateDeferred.complete(state)
+            mainHandler.post { mountRuntime(appContext, state, opened.noise) }
+        }
+    }
+
+    private fun mountRuntime(
+        appContext: Context,
+        state: ObservedTvLinkState,
+        noise: TvLinkReceiverNoise,
+    ) {
+        if (mounted) return
+        mounted = true
+        if (runtimeRole == TvLinkUiRole.TV) {
+            TvLinkReceiverBridge.configure(appContext, state, noise, receiverAuthorization)
+            mainScope.launch {
+                DataStoreHelper.selectedAccountNumberFlow.drop(1).collect {
+                    fenceReceiverAuthorization()
+                }
+            }
+            return
+        }
+        if (runtimeRole != TvLinkUiRole.PHONE) return
+        fun updateActive(pairedCount: Int) {
+            discoveryHints.setActive(
+                foregroundOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
+                    pairedCount > 0,
+            )
+        }
+        foregroundOwner.lifecycle.addObserver(LifecycleEventObserver { _, _ ->
+            updateActive(state.pairedPeerCount.value)
+        })
+        mainScope.launch {
+            state.pairedPeerCount.collect { count -> updateActive(count) }
+        }
+        mountAppDiscovery(
+            role = TvLinkUiRole.PHONE,
+            lifecycle = foregroundOwner.lifecycle,
+            scope = mainScope,
+            pairedPeerCount = state.pairedPeerCount,
+            apiLevel = Build.VERSION.SDK_INT,
+            operations = frameworkNsdOperations(appContext),
+            onResolved = discoveryHints::resolved,
+        )
+    }
+
+    private fun trackActivity(activity: ComponentActivity) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> onActivityStarted(activity)
+                Lifecycle.Event.ON_STOP -> {
+                    foregroundOwner.stopped(activity)
+                    receiverGate.stopped(activity)
+                }
+                Lifecycle.Event.ON_DESTROY -> {
+                    foregroundOwner.remove(activity)
+                    receiverGate.stopped(activity)
+                    activities.remove(activity)
+                }
+                else -> Unit
+            }
+        }
+        activities[activity] = observer
+        if (activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            onActivityStarted(activity)
+        }
+        activity.lifecycle.addObserver(observer)
+    }
+
+    private fun onActivityStarted(activity: ComponentActivity) {
+        val host = receiverHost(activity)
+        if (host == ReceiverHost.MAIN) {
+            if (accountAuthorized()) {
+                receiverAuthorization.authorizeMain()
+            } else {
+                receiverAuthorization.fence()
+            }
+        }
+        foregroundOwner.started(activity)
+        receiverGate.started(activity, host, receiverAuthorized(host))
+    }
+
+    private fun receiverHost(activity: ComponentActivity): ReceiverHost = when (activity) {
+        is MainActivity -> ReceiverHost.MAIN
+        is TvLinkSettingsActivity -> ReceiverHost.SETTINGS
+        else -> ReceiverHost.OTHER
+    }
+
+    private fun receiverAuthorized(host: ReceiverHost): Boolean {
+        if (runtimeRole != TvLinkUiRole.TV || host == ReceiverHost.OTHER) return false
+        if (!accountAuthorized()) return false
+        return receiverAuthorization.current() != null
+    }
+
+    private fun accountAuthorized(): Boolean = try {
+        val account = DataStoreHelper.getCurrentAccount()
+        account != null && account.lockPin == null
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun fenceReceiverAuthorization() {
+        receiverAuthorization.fence()
+        receiverGate.fenceAuthorization()
+    }
+
+    private fun registerAccountLifecycle(application: Application) {
+        if (accountLifecycleRegistered) return
+        accountLifecycleRegistered = true
+        application.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+                if (activity is AccountSelectActivity || activity is AccountSelectActivity2) {
+                    fenceReceiverAuthorization()
+                }
+            }
+
+            override fun onActivityStarted(activity: Activity) {
+                if (activity is AccountSelectActivity || activity is AccountSelectActivity2) {
+                    fenceReceiverAuthorization()
+                }
+            }
+
+            override fun onActivityResumed(activity: Activity) = Unit
+            override fun onActivityPaused(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+            override fun onActivityDestroyed(activity: Activity) = Unit
+        })
+    }
+
+    private fun startReceiverService() {
+        if (runtimeRole != TvLinkUiRole.TV) return
+        val context = receiverContext ?: return
+        TvLinkReceiverBridge.requestStart(context)
+    }
+
+    private fun stopReceiverService() {
+        receiverAuthorization.fence()
+        TvLinkReceiverBridge.requestStop(receiverContext)
+    }
+
+    private class ForegroundOwner : LifecycleOwner {
+        override val lifecycle: LifecycleRegistry = LifecycleRegistry.createUnsafe(this).apply {
+            currentState = Lifecycle.State.CREATED
+        }
+        private val started = HashSet<ComponentActivity>()
+
+        fun started(activity: ComponentActivity) {
+            started += activity
+            update()
+        }
+
+        fun stopped(activity: ComponentActivity) {
+            started -= activity
+            update()
+        }
+
+        fun remove(activity: ComponentActivity) {
+            started -= activity
+            update()
+        }
+
+        private fun update() {
+            val target = if (started.isEmpty()) Lifecycle.State.CREATED else Lifecycle.State.STARTED
+            if (lifecycle.currentState != target) lifecycle.currentState = target
+        }
+    }
+}

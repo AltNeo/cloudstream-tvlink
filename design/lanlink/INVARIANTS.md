@@ -34,3 +34,7 @@ Record one line per invariant with the executable guard that enforces it.
 - TCP binding reuses the lanlink codec and timed inbound transport. Invalid headers stop before body reads, and deadlines close pending socket reads. Frame writes are serialized and coalesced, a partial send closes the stream, and both deadline consumers share the lanlink timeout. Guarded by `TvLinkSocketSafetyTest` and `TvLinkSocketSendRecoveryTest`.
 - A new red requires a staged task spec change or a valid explicit task-section trailer in both the message hook and trusted CI history audit. Guarded by `test_red_spec_policy.py`.
 - Receiver callbacks assert main-thread use, keep the listener eligible only for authorized app hosts, and invalidate and stop synchronously on fence or final stop. Guarded by `ReceiverForegroundTest`.
+- Receiver accept recovery backs off and reports terminal failure after shutdown. Clock and interruption failures also close and report, and normal close wakes retry. Guarded by `ReceiverAcceptRecoveryTest`.
+- Each red must have its specification in its own commit tree. A later task spec cannot repair it. Guarded by `test_ci_rejects_later_spec_for_an_earlier_red`.
+- Android framework NSD end callbacks belong to their browse session. Stale callbacks leave the replacement session alone, and a failed current start releases multicast once. Guarded by `FrameworkNsdLifecycleTest`.
+- Android discovery ignores late endpoint resolutions while inactive and clears existing hints on stop. Guarded by `inactive_discovery_cannot_republish_a_late_resolution`.
