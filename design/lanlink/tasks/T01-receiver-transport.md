@@ -38,3 +38,9 @@ The service-facing listener binding passes its own explicit failure callback. It
 For P0.4c.2, accept connections through the bounded listener. Run the existing qualified receive-side XXpsk3 exchange for an active pairing offer, or the qualified IK responder for reconnect. The first frame carries the Noise message. Keep both paths provisional until the corresponding admission callback authorizes the authenticated static key. A pairing acceptance callback must persist trust before returning its acknowledgement. Reconnect must obtain authorization for an existing pinned key. Seal the existing Hello with the negotiated transport. Mark the socket handshake complete only after sending that authenticated acknowledgement. Close provisional resources on rejection or failure.
 
 The loopback tests `receiver_accepts_authorized_xxpsk3_peer_over_tcp` and `receiver_accepts_pinned_ik_peer_over_tcp` use real client and receiver sockets, the qualified engine on both ends, expected static keys and an authenticated Hello the client decrypts. The tests also reject a reconnect from an unknown static. End-to-end app lifecycle, expired-offer admission and per-action authorization remain the distinct P0.4c.2 service integration, P0.4c.3 and P0.4c.4 checks.
+
+<a id="receiver-foreground-service-wiring"></a>
+
+### Android receiver service wiring
+
+Register a non-exported connected-device foreground service using H6. Start it only from the existing foreground callback gate and upstream-authorized TV app hosts. Use the service-facing listener factory and its failure callback to stop the service and report failure. Close the live listener, sessions and outstanding pairing offer when eligibility is fenced or the last eligible host stops. Use the qualified Noise wire paths and production trust from the TV Link app. Android API 23 compatibility and the existing H3 and H6 budgets apply. An unknown authorization state must keep the receiver stopped.
