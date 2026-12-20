@@ -7,7 +7,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.lagradost.cloudstream3.R
@@ -19,7 +21,10 @@ internal object TvLinkReceiverBridge {
     private var appContext: Context? = null
     private var state: ObservedTvLinkState? = null
     private var noise: TvLinkReceiverNoise? = null
+    private var authorization: ReceiverLiveAuthorization? = null
     private var runtime: TvLinkReceiverRuntime? = null
+    private var serviceOwner: Any? = null
+    private var runtimeOwner: Any? = null
     private var desired = false
     private val pairingWindow = PairingWindow()
 
@@ -28,16 +33,23 @@ internal object TvLinkReceiverBridge {
         private set
     var errorSink: ((IOException) -> Unit)? = null
 
-    fun configure(context: Context, state: ObservedTvLinkState, noise: TvLinkReceiverNoise) {
+    fun configure(
+        context: Context,
+        state: ObservedTvLinkState,
+        noise: TvLinkReceiverNoise,
+        authorization: ReceiverLiveAuthorization,
+    ) {
         appContext = context.applicationContext
         this.state = state
         this.noise = noise
+        this.authorization = authorization
         if (desired) startServiceIfReady()
     }
 
     fun configureFailed(context: Context) {
         state = null
         noise = null
+        authorization?.fence()
         requestStop(context)
     }
 
@@ -51,6 +63,7 @@ internal object TvLinkReceiverBridge {
         desired = false
         runtime?.stop()
         runtime = null
+        runtimeOwner = null
         pairingWindow.close()
         val target = context?.applicationContext ?: appContext
         target?.stopService(Intent(target, TvLinkService::class.java))
@@ -63,32 +76,62 @@ internal object TvLinkReceiverBridge {
 
     private fun startServiceIfReady() {
         val context = appContext ?: return
-        if (!desired || state == null || noise == null) return
+        if (!desired || state == null || noise == null || authorization?.current() == null) return
         ContextCompat.startForegroundService(context, Intent(context, TvLinkService::class.java))
     }
 
-    fun authorizedForService(): Boolean = desired && state != null && noise != null
+    fun attachService(owner: Any) {
+        serviceOwner = owner
+    }
+
+    fun authorizedForService(owner: Any): Boolean =
+        serviceOwner === owner && desired && state != null && noise != null &&
+            authorization?.current() != null
 
     fun createRuntime(
+        owner: Any,
         stopReceiver: () -> Unit,
         publishError: (IOException) -> Unit,
     ): TvLinkReceiverRuntime? {
         val currentState = state ?: return null
         val currentNoise = noise ?: return null
-        if (!authorizedForService()) return null
+        val currentAuthorization = authorization ?: return null
+        if (!authorizedForService(owner)) return null
         val created = TvLinkReceiverRuntime(
             state = currentState,
             noise = currentNoise,
             pairingWindow = pairingWindow,
+            authorization = currentAuthorization,
             stopReceiver = stopReceiver,
             publishError = publishError,
         )
+        serviceOwner = owner
+        runtimeOwner = owner
         runtime = created
         return created
     }
 
-    fun onRuntimeStopped(instance: TvLinkReceiverRuntime) {
-        if (runtime === instance) runtime = null
+    fun isCurrentService(owner: Any): Boolean = serviceOwner === owner
+
+    fun isCurrentRuntime(owner: Any, instance: TvLinkReceiverRuntime): Boolean =
+        serviceOwner === owner && runtimeOwner === owner && runtime === instance
+
+    fun onRuntimeStopped(owner: Any, instance: TvLinkReceiverRuntime?) {
+        if (instance != null && runtime !== instance) return
+        if (instance != null && runtime === instance) runtime = null
+        if (runtimeOwner === owner) runtimeOwner = null
+    }
+
+    fun requestStopForService(owner: Any, context: Context) {
+        if (serviceOwner !== owner) return
+        requestStop(context)
+    }
+
+    fun detachService(owner: Any, instance: TvLinkReceiverRuntime?) {
+        if (serviceOwner !== owner) return
+        if (instance != null && runtime === instance) runtime = null
+        if (runtimeOwner === owner) runtimeOwner = null
+        serviceOwner = null
     }
 
     fun publishError(failure: IOException) {
@@ -100,6 +143,8 @@ internal object TvLinkReceiverBridge {
 /** Foreground receiver service; private and started only through the authorized foreground gate. */
 class TvLinkService : Service() {
     private var runtime: TvLinkReceiverRuntime? = null
+    private var failurePending = false
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate() {
         super.onCreate()
@@ -107,30 +152,48 @@ class TvLinkService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (!TvLinkReceiverBridge.authorizedForService()) {
+        TvLinkReceiverBridge.attachService(this)
+        if (!TvLinkReceiverBridge.authorizedForService(this)) {
             stopSelf()
             return START_NOT_STICKY
         }
         if (runtime == null) {
             runtime = TvLinkReceiverBridge.createRuntime(
+                owner = this,
                 stopReceiver = ::stopReceiver,
                 publishError = ::publishError,
             )
         }
+        failurePending = false
         runtime?.start()
         return START_NOT_STICKY
     }
 
-    private fun stopReceiver() {
+    private fun onMain(action: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action()
+        } else {
+            mainHandler.post(action)
+        }
+    }
+
+    private fun stopReceiver() = onMain {
+        if (!TvLinkReceiverBridge.isCurrentService(this)) return@onMain
         val current = runtime
+        if (current == null || !TvLinkReceiverBridge.isCurrentRuntime(this, current)) {
+            return@onMain
+        }
         runtime = null
-        current?.stop()
-        if (current != null) TvLinkReceiverBridge.onRuntimeStopped(current)
-        TvLinkReceiverBridge.requestStop(this)
+        current.stop()
+        TvLinkReceiverBridge.onRuntimeStopped(this, current)
+        failurePending = true
+        TvLinkReceiverBridge.requestStopForService(this, this)
         stopSelf()
     }
 
-    private fun publishError(failure: IOException) {
+    private fun publishError(failure: IOException) = onMain {
+        if (!TvLinkReceiverBridge.isCurrentService(this) || !failurePending) return@onMain
+        failurePending = false
         TvLinkReceiverBridge.publishError(failure)
         stopSelf()
     }
@@ -139,7 +202,8 @@ class TvLinkService : Service() {
         val current = runtime
         runtime = null
         current?.stop()
-        if (current != null) TvLinkReceiverBridge.onRuntimeStopped(current)
+        TvLinkReceiverBridge.onRuntimeStopped(this, current)
+        TvLinkReceiverBridge.detachService(this, current)
         super.onDestroy()
     }
 

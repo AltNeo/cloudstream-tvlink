@@ -27,6 +27,7 @@ internal class TvLinkReceiverRuntime(
     private val state: ObservedTvLinkState,
     private val noise: TvLinkReceiverNoise,
     private val pairingWindow: PairingWindow,
+    private val authorization: ReceiverLiveAuthorization,
     private val stopReceiver: () -> Unit,
     private val publishError: (IOException) -> Unit,
 ) : AutoCloseable {
@@ -103,6 +104,11 @@ internal class TvLinkReceiverRuntime(
     }
 
     private fun handleConnection(socket: TvLinkSocket) {
+        val attempt = authorization.current()
+        if (attempt == null) {
+            closeQuietly(socket)
+            return
+        }
         synchronized(lock) {
             if (!active) {
                 closeQuietly(socket)
@@ -120,8 +126,8 @@ internal class TvLinkReceiverRuntime(
             try {
                 transport = when {
                     first.size == XX_FIRST_MESSAGE_SIZE && offer != null ->
-                        acceptPairing(socket, first, offer)
-                    first.size == IK_FIRST_MESSAGE_SIZE -> acceptReconnect(socket, first)
+                        acceptPairing(socket, first, offer, attempt)
+                    first.size == IK_FIRST_MESSAGE_SIZE -> acceptReconnect(socket, first, attempt)
                     else -> null
                 }
             } finally {
@@ -129,7 +135,7 @@ internal class TvLinkReceiverRuntime(
             }
             val negotiated = transport ?: return
             val keep = synchronized(lock) {
-                if (active) {
+                if (active && authorization.current() === attempt) {
                     transports += negotiated
                     true
                 } else {
@@ -157,6 +163,7 @@ internal class TvLinkReceiverRuntime(
         socket: TvLinkSocket,
         first: ByteArray,
         token: ByteArray,
+        attempt: Any,
     ): NoiseTransport? {
         val source = PairingHandshakeSource { role, secret ->
             noise.createHandshake(PAIRING_PROTOCOL, role, PAIRING_PROLOGUE, listOf(secret))
@@ -167,7 +174,7 @@ internal class TvLinkReceiverRuntime(
             return null
         }
         val accepted = try {
-            acceptTvLinkPairing(socket, exchange, first) { admitPairing(it) }
+            acceptTvLinkPairing(socket, exchange, first) { admitPairing(attempt, it) }
         } finally {
             exchange.close()
         }
@@ -179,16 +186,31 @@ internal class TvLinkReceiverRuntime(
         return accepted
     }
 
-    private fun acceptReconnect(socket: TvLinkSocket, first: ByteArray): NoiseTransport? {
+    private fun acceptReconnect(
+        socket: TvLinkSocket,
+        first: ByteArray,
+        attempt: Any,
+    ): NoiseTransport? {
         val handshake = try {
             noise.createHandshake(RECONNECT_PROTOCOL, NoiseRole.RESPONDER, RECONNECT_PROLOGUE)
         } catch (_: Exception) {
             return null
         }
-        return acceptTvLinkReconnect(socket, handshake, first) { admitReconnect(it) }
+        return acceptTvLinkReconnect(socket, handshake, first) { admitReconnect(attempt, it) }
     }
 
-    private fun admitPairing(static: ByteArray): Hello? {
+    private fun <T : Any> admit(attempt: Any, action: () -> T): T? = try {
+        authorization.admit(attempt) {
+            synchronized(lock) {
+                check(active) { "TV Link receiver is stopped" }
+                action()
+            }
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun admitPairing(attempt: Any, static: ByteArray): Hello? = admit(attempt) {
         val existing = state.peers().firstOrNull {
             MessageDigest.isEqual(it.staticPublicKey, static)
         }
@@ -207,12 +229,16 @@ internal class TvLinkReceiverRuntime(
                 ),
             )
         }
-        return localHello()
+        localHello()
     }
 
-    private fun admitReconnect(static: ByteArray): Hello? =
-        state.peers().firstOrNull { MessageDigest.isEqual(it.staticPublicKey, static) }
-            ?.let { localHello() }
+    private fun admitReconnect(attempt: Any, static: ByteArray): Hello? = admit(attempt) {
+        val peer = state.peers().firstOrNull {
+            MessageDigest.isEqual(it.staticPublicKey, static)
+        }
+        check(peer != null) { "Unknown TV Link peer" }
+        localHello()
+    }
 
     private fun localHello(): Hello {
         val keyId = state.localKeyId()

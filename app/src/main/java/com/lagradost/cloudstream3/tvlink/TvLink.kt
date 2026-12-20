@@ -1,7 +1,10 @@
 package com.lagradost.cloudstream3.tvlink
 
+import android.app.Activity
+import android.app.Application
 import android.content.Context
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import androidx.activity.ComponentActivity
@@ -12,6 +15,8 @@ import androidx.lifecycle.LifecycleRegistry
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.lanlink.discovery.ManualEndpoint
 import com.lagradost.cloudstream3.utils.DataStoreHelper
+import com.lagradost.cloudstream3.ui.account.AccountSelectActivity
+import com.lagradost.cloudstream3.ui.account.AccountSelectActivity2
 import com.lagradost.cloudstream3.ui.settings.Globals.TV
 import com.lagradost.cloudstream3.ui.settings.Globals.isLayout
 import kotlinx.coroutines.CompletableDeferred
@@ -35,6 +40,8 @@ internal object TvLink {
     private val activities = HashMap<ComponentActivity, LifecycleEventObserver>()
     private val discoveryHints = discoveryEndpointHints()
     private var receiverContext: Context? = null
+    private val receiverAuthorization = receiverLiveAuthorization()
+    private var accountLifecycleRegistered = false
     private val receiverGate = receiverForeground(
         isMainThread = { Looper.myLooper() == Looper.getMainLooper() },
         startReceiver = { startReceiverService() },
@@ -52,6 +59,7 @@ internal object TvLink {
         val role = if (isLayout(TV)) TvLinkUiRole.TV else TvLinkUiRole.PHONE
         val appContext = activity.applicationContext ?: activity
         receiverContext = appContext
+        registerAccountLifecycle(activity.application)
         val shouldStart = synchronized(stateLock) {
             if (runtimeRole == null) runtimeRole = role
             if (initialized) false else {
@@ -98,10 +106,10 @@ internal object TvLink {
         if (mounted) return
         mounted = true
         if (runtimeRole == TvLinkUiRole.TV) {
-            TvLinkReceiverBridge.configure(appContext, state, noise)
+            TvLinkReceiverBridge.configure(appContext, state, noise, receiverAuthorization)
             mainScope.launch {
                 DataStoreHelper.selectedAccountNumberFlow.drop(1).collect {
-                    receiverGate.fenceAuthorization()
+                    fenceReceiverAuthorization()
                 }
             }
             return
@@ -133,10 +141,7 @@ internal object TvLink {
     private fun trackActivity(activity: ComponentActivity) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> {
-                    foregroundOwner.started(activity)
-                    receiverGate.started(activity, receiverHost(activity), receiverAuthorized())
-                }
+                Lifecycle.Event.ON_START -> onActivityStarted(activity)
                 Lifecycle.Event.ON_STOP -> {
                     foregroundOwner.stopped(activity)
                     receiverGate.stopped(activity)
@@ -151,10 +156,22 @@ internal object TvLink {
         }
         activities[activity] = observer
         if (activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-            foregroundOwner.started(activity)
-            receiverGate.started(activity, receiverHost(activity), receiverAuthorized())
+            onActivityStarted(activity)
         }
         activity.lifecycle.addObserver(observer)
+    }
+
+    private fun onActivityStarted(activity: ComponentActivity) {
+        val host = receiverHost(activity)
+        if (host == ReceiverHost.MAIN) {
+            if (accountAuthorized()) {
+                receiverAuthorization.authorizeMain()
+            } else {
+                receiverAuthorization.fence()
+            }
+        }
+        foregroundOwner.started(activity)
+        receiverGate.started(activity, host, receiverAuthorized(host))
     }
 
     private fun receiverHost(activity: ComponentActivity): ReceiverHost = when (activity) {
@@ -163,14 +180,46 @@ internal object TvLink {
         else -> ReceiverHost.OTHER
     }
 
-    private fun receiverAuthorized(): Boolean {
-        if (runtimeRole != TvLinkUiRole.TV) return false
-        return try {
-            val account = DataStoreHelper.getCurrentAccount() ?: return false
-            account.lockPin == null
-        } catch (_: Throwable) {
-            false
-        }
+    private fun receiverAuthorized(host: ReceiverHost): Boolean {
+        if (runtimeRole != TvLinkUiRole.TV || host == ReceiverHost.OTHER) return false
+        if (!accountAuthorized()) return false
+        return receiverAuthorization.current() != null
+    }
+
+    private fun accountAuthorized(): Boolean = try {
+        val account = DataStoreHelper.getCurrentAccount()
+        account != null && account.lockPin == null
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun fenceReceiverAuthorization() {
+        receiverAuthorization.fence()
+        receiverGate.fenceAuthorization()
+    }
+
+    private fun registerAccountLifecycle(application: Application) {
+        if (accountLifecycleRegistered) return
+        accountLifecycleRegistered = true
+        application.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+                if (activity is AccountSelectActivity || activity is AccountSelectActivity2) {
+                    fenceReceiverAuthorization()
+                }
+            }
+
+            override fun onActivityStarted(activity: Activity) {
+                if (activity is AccountSelectActivity || activity is AccountSelectActivity2) {
+                    fenceReceiverAuthorization()
+                }
+            }
+
+            override fun onActivityResumed(activity: Activity) = Unit
+            override fun onActivityPaused(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+            override fun onActivityDestroyed(activity: Activity) = Unit
+        })
     }
 
     private fun startReceiverService() {
@@ -180,6 +229,7 @@ internal object TvLink {
     }
 
     private fun stopReceiverService() {
+        receiverAuthorization.fence()
         TvLinkReceiverBridge.requestStop(receiverContext)
     }
 
