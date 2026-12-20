@@ -6,6 +6,7 @@ import com.lagradost.cloudstream3.lanlink.noise.NoiseRole
 import com.lagradost.cloudstream3.lanlink.noise.NoiseTransport
 import com.lagradost.cloudstream3.lanlink.pairing.DefaultTvPairingExchange
 import com.lagradost.cloudstream3.lanlink.pairing.PairingHandshakeSource
+import com.lagradost.cloudstream3.lanlink.pairing.PairingOffer
 import com.lagradost.cloudstream3.lanlink.pairing.PairingWindow
 import com.lagradost.cloudstream3.lanlink.transport.InboundEnd
 import com.lagradost.cloudstream3.lanlink.transport.TransportAlarm
@@ -30,6 +31,7 @@ internal class TvLinkReceiverRuntime(
     private val authorization: ReceiverLiveAuthorization,
     private val stopReceiver: () -> Unit,
     private val publishError: (IOException) -> Unit,
+    private val listenerForTest: (() -> TvLinkReceiverListener)? = null,
 ) : AutoCloseable {
     private val lock = Any()
     private var active = false
@@ -57,6 +59,10 @@ internal class TvLinkReceiverRuntime(
         }
     }
 
+    fun setPairingScreenVisible(visible: Boolean) = Unit
+
+    fun issuePairingOffer(): PairingOffer? = null
+
     fun start() {
         synchronized(lock) {
             if (active) return
@@ -74,7 +80,7 @@ internal class TvLinkReceiverRuntime(
 
     private fun runListener(owner: ExecutorService, workerPool: ExecutorService) {
         val bound = try {
-            bindTvLinkReceiverForService(
+            listenerForTest?.invoke() ?: bindTvLinkReceiverForService(
                 chooseAddress = ::chooseLanAddress,
                 port = DEFAULT_PORT,
                 scheduler = scheduler,

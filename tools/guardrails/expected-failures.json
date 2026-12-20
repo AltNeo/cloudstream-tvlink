@@ -1,4 +1,23 @@
 {
   "version": 1,
-  "entries": []
+  "entries": [
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverServiceLifecycleTest.kt",
+      "id": "receiver_offer_exists_only_after_explicit_request_on_visible_screen",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverServiceLifecycleTest.kt",
+      "id": "receiver_stops_when_current_listener_returns_normally",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverServiceLifecycleTest.kt",
+      "id": "receiver_service_stops_and_reports_when_runtime_is_missing",
+      "scope": "app-tvlink"
+    }
+  ]
 }
