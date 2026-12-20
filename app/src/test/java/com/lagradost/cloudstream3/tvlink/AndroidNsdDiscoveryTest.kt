@@ -2,7 +2,10 @@ package com.lagradost.cloudstream3.tvlink
 
 import com.lagradost.cloudstream3.lanlink.discovery.ManualEndpoint
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class AndroidNsdDiscoveryTest {
     @Test
@@ -48,6 +51,25 @@ class AndroidNsdDiscoveryTest {
         callback(endpoints)
         callback(endpoints)
         assertEquals(listOf("Living Room TV"), received)
+    }
+
+    @Test
+    fun android_nsd_callback_does_not_hold_discovery_lock() {
+        val operations = FakeNsd()
+        val stopped = CountDownLatch(1)
+        var callbackReleased = false
+        lateinit var discovery: AndroidNsdDiscovery
+        discovery = AndroidNsdDiscovery(33, operations) { _, _ ->
+            Thread {
+                discovery.stopBrowse()
+                stopped.countDown()
+            }.start()
+            callbackReleased = stopped.await(2, TimeUnit.SECONDS)
+        }
+        discovery.startBrowse()
+        operations.found!!("Living Room TV")
+        operations.results.removeFirst()(listOf(ManualEndpoint("192.0.2.10", 46910)))
+        assertTrue("stopBrowse must complete while the callback runs", callbackReleased)
     }
 
     private class FakeNsd : NsdOperations {
