@@ -15,6 +15,8 @@ import com.lagradost.cloudstream3.lanlink.transport.TransportAlarm
 import com.lagradost.cloudstream3.lanlink.transport.TransportDeadlineScheduler
 import com.lagradost.cloudstream3.lanlink.transport.TRANSPORT_HANDSHAKE_TIMEOUT_NANOS
 import org.junit.Assume.assumeTrue
+import org.junit.After
+import org.junit.Before
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -23,6 +25,24 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TvLinkReceiverListenerTest {
+    private lateinit var threadsBefore: Set<Long>
+
+    @Before
+    fun recordThreads() {
+        threadsBefore = liveThreadIds()
+    }
+
+    @After
+    fun verifyNoListenerThreadsRemain() {
+        val remaining = liveThreadIds() - threadsBefore
+        assertTrue("Unexpected live application threads: ${remaining.size}", remaining.isEmpty())
+    }
+
+    private fun liveThreadIds(): Set<Long> = Thread.getAllStackTraces().keys
+        .filter { it.isAlive && !it.isDaemon }
+        .map { it.id }
+        .toSet()
+
     @Test
     fun receiver_bounds_pending_connections() {
         val pending = LinkedBlockingQueue<Runnable>()
@@ -63,6 +83,7 @@ class TvLinkReceiverListenerTest {
             }
         } finally {
             acceptor.shutdownNow()
+            assertTrue(acceptor.awaitTermination(3, TimeUnit.SECONDS))
         }
     }
 
@@ -105,7 +126,9 @@ class TvLinkReceiverListenerTest {
             }
         } finally {
             acceptor.shutdownNow()
+            assertTrue(acceptor.awaitTermination(3, TimeUnit.SECONDS))
             workers.shutdownNow()
+            assertTrue(workers.awaitTermination(3, TimeUnit.SECONDS))
         }
     }
 
@@ -156,6 +179,7 @@ class TvLinkReceiverListenerTest {
         } finally {
             connected.forEach(Socket::close)
             acceptor.shutdownNow()
+            assertTrue(acceptor.awaitTermination(3, TimeUnit.SECONDS))
         }
     }
 
@@ -166,7 +190,6 @@ class TvLinkReceiverListenerTest {
         val clock = ControlledScheduler()
         val acceptor = Executors.newSingleThreadExecutor()
         val callbacks = AtomicInteger()
-        val before = listenerThreads()
         try {
             bindTvLinkReceiver({ loopback }, 0, 1, clock, executor) { callbacks.incrementAndGet() }.use { receiver ->
                 val running = acceptor.submit { receiver.runListener() }
@@ -190,12 +213,7 @@ class TvLinkReceiverListenerTest {
             acceptor.shutdownNow()
             assertTrue(acceptor.awaitTermination(3, TimeUnit.SECONDS))
         }
-        assertTrue("Receiver left an internally owned thread", (listenerThreads() - before).isEmpty())
     }
-
-    private fun listenerThreads(): Set<Thread> = Thread.getAllStackTraces().filterValues { trace ->
-        trace.any { it.className.startsWith("com.lagradost.cloudstream3.tvlink.") }
-    }.keys
 
     private class ControlledScheduler : TransportDeadlineScheduler {
         private class Scheduled(val deadline: Long, val action: () -> Unit) {
