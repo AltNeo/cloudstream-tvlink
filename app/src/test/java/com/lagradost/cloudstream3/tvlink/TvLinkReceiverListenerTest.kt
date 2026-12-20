@@ -175,10 +175,11 @@ class TvLinkReceiverListenerTest {
                     assertTrue(clock.deadlines().contains(TRANSPORT_HANDSHAKE_TIMEOUT_NANOS))
                     clock.fireThrough(TRANSPORT_HANDSHAKE_TIMEOUT_NANOS)
                     assertNull(stalled.readFrame())
-                    abandoned.run()
-                    assertEquals(0, callbacks.get())
                     client(receiver).use { replacement ->
-                        requireNotNull(pending.poll(3, TimeUnit.SECONDS)).run()
+                        val replacementJob = requireNotNull(pending.poll(3, TimeUnit.SECONDS))
+                        abandoned.run()
+                        assertEquals(0, callbacks.get())
+                        replacementJob.run()
                         assertEquals(1, callbacks.get())
                     }
                 }
