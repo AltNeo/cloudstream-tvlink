@@ -10,7 +10,25 @@
     {
       "suite": "tvlink-app-unit",
       "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/TvLinkReceiverListenerTest.kt",
-      "id": "receiver_releases_listener_and_sessions_in_background",
+      "id": "receiver_close_releases_listener_and_active_sessions",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/TvLinkReceiverListenerTest.kt",
+      "id": "receiver_binds_only_the_chosen_interface",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/TvLinkReceiverListenerTest.kt",
+      "id": "receiver_default_cap_is_four_and_nonpositive_caps_are_rejected",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/TvLinkReceiverListenerTest.kt",
+      "id": "receiver_expires_unstarted_handshake_and_reclaims_its_slot",
       "scope": "app-tvlink"
     }
   ]
