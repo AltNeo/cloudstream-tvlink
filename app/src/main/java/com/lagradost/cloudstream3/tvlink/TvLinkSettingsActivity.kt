@@ -23,6 +23,7 @@ class TvLinkSettingsActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         updateTv()
+        TvLink.attach(this)
         val role = if (isLayout(TV)) TvLinkUiRole.TV else TvLinkUiRole.PHONE
         setContent {
             CloudStreamThemeAppSettings {
