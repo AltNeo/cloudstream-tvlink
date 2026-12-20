@@ -1,4 +1,17 @@
 {
   "version": 1,
-  "entries": []
+  "entries": [
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverLiveAuthorizationTest.kt",
+      "id": "receiver_cold_settings_cannot_authorize_an_admission",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverLiveAuthorizationTest.kt",
+      "id": "receiver_late_handshake_cannot_write_trust_after_fence_or_reauthorization",
+      "scope": "app-tvlink"
+    }
+  ]
 }
