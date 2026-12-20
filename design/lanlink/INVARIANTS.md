@@ -19,3 +19,6 @@ Record one line per invariant with the executable guard that enforces it.
 - Failed trust replacement preserves prior state and a legacy backup is recovered. Guarded by `failed_replacement_preserves_previous_trust` and `legacy_backup_is_recovered_on_relaunch`.
 - Trust writes reject entries beyond read limits and corrupted trust requires repair. Guarded by `oversized_peer_fields_are_rejected_without_losing_trust` and `modified_trust_bytes_require_repair`.
 - Common unqualified crypto implementation patterns in product source are rejected at staging. Guarded by `test_crypto_policy.py`; review remains necessary for other patterns.
+- Trust reads are bounded and I/O failures require repair. Guarded by `oversized_trust_file_is_rejected_before_bulk_read` and `unreadable_trust_path_requires_repair`.
+- Failed forget preserves trust; its close callback runs outside the store lock. Guarded by `failed_forget_keeps_peer_and_returns_false` and `forget_callback_runs_outside_store_lock`.
+- Identity replacement clears old owned key bytes; peer text limits use UTF-8 bytes. Guarded by `replacing_identity_clears_old_private_key` and `peer_text_limits_use_utf8_bytes`.
