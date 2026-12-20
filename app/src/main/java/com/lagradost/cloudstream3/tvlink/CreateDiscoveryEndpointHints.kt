@@ -34,6 +34,8 @@ private class DefaultDiscoveryEndpointHints(
         }
     }
 
+    override fun setActive(active: Boolean) = Unit
+
     override fun clear() {
         synchronized(lock) {
             services.clear()

@@ -1,4 +1,11 @@
 {
   "version": 1,
-  "entries": []
+  "entries": [
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/DiscoveryEndpointHintsTest.kt",
+      "id": "inactive_discovery_cannot_republish_a_late_resolution",
+      "scope": "app-tvlink"
+    }
+  ]
 }

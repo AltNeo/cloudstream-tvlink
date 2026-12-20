@@ -32,3 +32,4 @@ Record one line per invariant with the executable guard that enforces it.
 - Discovery resolve callbacks emit at most once per request and do not hold the discovery state lock. Guarded by `android_nsd_ignores_duplicate_resolve_callback` and `android_nsd_callback_does_not_hold_discovery_lock`.
 - TV Link state stays under the canonical no-backup directory. File mode relies on the app umask 077 with no explicit chmod. Guarded by `state_uses_no_backup_directory_and_private_permissions`, `backup_rules_do_not_name_tv_link_paths`, and `storage_sources_do_not_log`.
 - Android framework NSD end callbacks belong to their browse session. Stale callbacks leave the replacement session alone, and a failed current start releases multicast once. Guarded by `FrameworkNsdLifecycleTest`.
+- Android discovery ignores late endpoint resolutions while inactive and clears existing hints on stop. Guarded by `inactive_discovery_cannot_republish_a_late_resolution`.
