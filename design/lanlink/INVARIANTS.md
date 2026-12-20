@@ -35,3 +35,5 @@ Record one line per invariant with the executable guard that enforces it.
 - A new red requires a staged task spec change or a valid explicit task-section trailer in both the message hook and trusted CI history audit. Guarded by `test_red_spec_policy.py`.
 - Receiver callbacks assert main-thread use, keep the listener eligible only for authorized app hosts, and invalidate and stop synchronously on fence or final stop. Guarded by `ReceiverForegroundTest`.
 - Receiver accept recovery backs off and reports terminal failure after shutdown. Clock and interruption failures also close and report, and normal close wakes retry. Guarded by `ReceiverAcceptRecoveryTest`.
+- Android framework NSD end callbacks belong to their browse session. Stale callbacks leave the replacement session alone, and a failed current start releases multicast once. Guarded by `FrameworkNsdLifecycleTest`.
+- Android discovery ignores late endpoint resolutions while inactive and clears existing hints on stop. Guarded by `inactive_discovery_cannot_republish_a_late_resolution`.
