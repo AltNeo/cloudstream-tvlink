@@ -107,3 +107,5 @@ The Stage 1 exit gate requires P0.4c.2, P0.4c.3 and P0.4c.4 to be green.
 ### P0.4c.4 receiver dispatch authorization
 
 Dispatch only for a live authenticated session that matches the current receiver authorization. Beginning a fresh authorization invalidates prior session authorization. Account fencing or session closure revokes eligibility immediately. A denied action must not invoke its handler. An authorized current session must invoke its handler once. The gate runs on the receiver dispatch owner, which serializes session replacement, account fencing and effect dispatch.
+
+A session registration binds the authenticated peer ID and the authorization token captured before the handshake. Reject stale tokens and closed sessions, and check that the peer remains pinned at every dispatch. A pairing-only session does not acquire dispatch rights from authentication alone. Fencing takes effect immediately, including for nested dispatch from a handler.
