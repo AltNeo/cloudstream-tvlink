@@ -8,16 +8,16 @@ import android.os.Build
 import com.lagradost.cloudstream3.lanlink.discovery.ManualEndpoint
 
 /** Returns the Android NSD and multicast operations backed by application context. */
-internal fun frameworkNsdOperations(context: Context): NsdOperations =
-    FrameworkNsdOperations(context.applicationContext ?: context)
+internal fun frameworkNsdOperations(context: Context): NsdOperations {
+    val appContext = context.applicationContext ?: context
+    return FrameworkNsdOperations(AndroidFrameworkNsdDriver(appContext))
+}
 
-private class FrameworkNsdOperations(
+private class AndroidFrameworkNsdDriver(
     private val context: Context,
-) : NsdOperations {
-    private val lock = Any()
+) : FrameworkNsdDriver {
+    private val driverLock = Any()
     private var multicastLock: WifiManager.MulticastLock? = null
-    private var browse: BrowseSession? = null
-    private val activeResolves = LinkedHashSet<ResolveRequest>()
 
     private val nsdManager: NsdManager by lazy {
         context.getSystemService(NsdManager::class.java)
@@ -29,41 +29,25 @@ private class FrameworkNsdOperations(
             ?: error("WifiManager is unavailable")
     }
 
-    private inner class BrowseSession(
-        val onFound: (String) -> Unit,
-    ) {
-        var active = true
-        var listener: NsdManager.DiscoveryListener? = null
-        val services = HashMap<String, NsdServiceInfo>()
-    }
-
-    private inner class ResolveRequest(
-        val serviceId: String,
-        val onResult: (List<ManualEndpoint>) -> Unit,
-    ) {
-        var completed = false
-        var listener: NsdManager.ResolveListener? = null
-    }
-
     override fun acquireMulticastLock() {
-        synchronized(lock) {
-            val existing = multicastLock
-            if (existing != null && existing.isHeld) return
-            val target = existing ?: wifiManager.createMulticastLock(LOCK_TAG).also {
-                it.setReferenceCounted(false)
-                multicastLock = it
+        val target = wifiManager.createMulticastLock(LOCK_TAG).also {
+            it.setReferenceCounted(false)
+        }
+        synchronized(driverLock) {
+            multicastLock = target
+        }
+        try {
+            target.acquire()
+        } catch (error: Throwable) {
+            synchronized(driverLock) {
+                if (multicastLock === target) multicastLock = null
             }
-            try {
-                target.acquire()
-            } catch (error: Throwable) {
-                if (multicastLock === target && !target.isHeld) multicastLock = null
-                throw error
-            }
+            throw error
         }
     }
 
     override fun releaseMulticastLock() {
-        val target = synchronized(lock) {
+        val target = synchronized(driverLock) {
             val current = multicastLock
             multicastLock = null
             current
@@ -75,24 +59,100 @@ private class FrameworkNsdOperations(
         }
     }
 
+    override fun discover(serviceType: String, listener: NsdManager.DiscoveryListener) {
+        nsdManager.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, listener)
+    }
+
+    override fun stopDiscovery(listener: NsdManager.DiscoveryListener) {
+        try {
+            nsdManager.stopServiceDiscovery(listener)
+        } catch (_: IllegalArgumentException) {
+            // Discovery already stopped or never started.
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun resolve(info: NsdServiceInfo, listener: NsdManager.ResolveListener) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            nsdManager.resolveService(info, context.mainExecutor, listener)
+        } else {
+            nsdManager.resolveService(info, listener)
+        }
+    }
+
+    override fun stopResolution(listener: NsdManager.ResolveListener) {
+        if (Build.VERSION.SDK_INT < 34) return
+        runCatching { nsdManager.stopServiceResolution(listener) }
+    }
+
+    private companion object {
+        const val LOCK_TAG = "tvlink-discovery"
+    }
+}
+
+internal class FrameworkNsdOperations(
+    private val driver: FrameworkNsdDriver,
+) : NsdOperations {
+    private val lock = Any()
+    private var multicastHeld = false
+    private var browse: BrowseSession? = null
+
+    private inner class BrowseSession(
+        val onFound: (String) -> Unit,
+    ) {
+        var active = true
+        var listener: NsdManager.DiscoveryListener? = null
+        val services = HashMap<String, NsdServiceInfo>()
+        val resolves = LinkedHashSet<ResolveRequest>()
+    }
+
+    private inner class ResolveRequest(
+        val session: BrowseSession,
+        val serviceId: String,
+        val onResult: (List<ManualEndpoint>) -> Unit,
+    ) {
+        var completed = false
+        var listener: NsdManager.ResolveListener? = null
+    }
+
+    private class ClosedSession(
+        val listener: NsdManager.DiscoveryListener?,
+        val resolves: List<ResolveRequest>,
+    )
+
+    override fun acquireMulticastLock() {
+        synchronized(lock) {
+            if (multicastHeld) return
+            driver.acquireMulticastLock()
+            multicastHeld = true
+        }
+    }
+
+    override fun releaseMulticastLock() {
+        val shouldRelease = synchronized(lock) {
+            if (!multicastHeld) {
+                false
+            } else {
+                multicastHeld = false
+                true
+            }
+        }
+        if (shouldRelease) driver.releaseMulticastLock()
+    }
+
     override fun startBrowse(serviceType: String, onFound: (String) -> Unit) {
-        val manager = nsdManager
         val next = BrowseSession(onFound)
         val previous = synchronized(lock) {
             val old = browse
-            if (old != null) {
-                old.active = false
-                old.services.clear()
-            }
             browse = next
-            old
+            if (old != null) closeSessionLocked(old) else null
         }
         if (previous != null) {
             previous.listener?.let { listener ->
-                runCatching { manager.stopServiceDiscovery(listener) }
+                runCatching { driver.stopDiscovery(listener) }
             }
+            previous.resolves.forEach { stopResolution(it) }
         }
-        cancelResolves(manager, notify = false)
 
         val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) = Unit
@@ -122,62 +182,60 @@ private class FrameworkNsdOperations(
             }
 
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-                clearSession(next)
-                cancelResolves(manager, notify = false)
+                failSession(next)
             }
 
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
-                clearSession(next)
+                failSession(next)
             }
         }
         next.listener = listener
         try {
-            manager.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, listener)
+            driver.discover(serviceType, listener)
         } catch (error: Throwable) {
-            clearSession(next)
+            val closed = synchronized(lock) {
+                if (browse === next) closeSessionLocked(next) else null
+            }
+            if (closed != null) {
+                closed.resolves.forEach { stopResolution(it) }
+                releaseMulticastIfHeld()
+            }
             throw error
         }
     }
 
     override fun stopBrowse() {
-        val manager = runCatching { nsdManager }.getOrNull()
-        val session: BrowseSession?
-        val canceled: List<ResolveRequest>
+        val session: ClosedSession?
         synchronized(lock) {
-            session = browse
+            val current = browse
             browse = null
-            if (session != null) {
-                session.active = false
-                session.services.clear()
-            }
-            canceled = activeResolves.toList()
-            activeResolves.clear()
-            canceled.forEach { it.completed = true }
+            session = if (current != null) closeSessionLocked(current) else null
         }
-        if (manager != null) {
-            session?.listener?.let { listener ->
-                try {
-                    manager.stopServiceDiscovery(listener)
-                } catch (_: IllegalArgumentException) {
-                    // Discovery already stopped or never started.
-                }
+        session?.listener?.let { listener ->
+            try {
+                driver.stopDiscovery(listener)
+            } catch (_: IllegalArgumentException) {
+                // Discovery already stopped or never started.
             }
-            canceled.forEach { stopResolution(manager, it) }
         }
+        session?.resolves?.forEach { stopResolution(it) }
     }
 
     override fun resolve(serviceId: String, onResult: (List<ManualEndpoint>) -> Unit) {
-        val manager = nsdManager
-        val serviceInfo = synchronized(lock) {
+        val sessionAndInfo = synchronized(lock) {
             val session = browse
-            if (session == null || !session.active) null else session.services[serviceId]
+            if (session == null || !session.active) {
+                null
+            } else {
+                session.services[serviceId]?.let { session to it }
+            }
         }
-        if (serviceInfo == null) {
+        if (sessionAndInfo == null) {
             onResult(emptyList())
             return
         }
-
-        val request = ResolveRequest(serviceId, onResult)
+        val (session, serviceInfo) = sessionAndInfo
+        val request = ResolveRequest(session, serviceId, onResult)
         val listener = object : NsdManager.ResolveListener {
             override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
                 complete(request, emptyList())
@@ -190,28 +248,65 @@ private class FrameworkNsdOperations(
         }
         request.listener = listener
 
-        try {
-            synchronized(lock) {
-                if (request.completed) return
-                activeResolves += request
-                if (Build.VERSION.SDK_INT >= 34) {
-                    manager.resolveService(serviceInfo, context.mainExecutor, listener)
-                } else {
-                    @Suppress("DEPRECATION")
-                    manager.resolveService(serviceInfo, listener)
-                }
+        val accepted = synchronized(lock) {
+            if (browse !== session || !session.active || request.completed) {
+                false
+            } else {
+                session.resolves += request
+                true
             }
+        }
+        if (!accepted) {
+            complete(request, emptyList())
+            return
+        }
+        try {
+            driver.resolve(serviceInfo, listener)
         } catch (_: Throwable) {
             complete(request, emptyList())
         }
     }
 
     private fun clearSession(session: BrowseSession) {
-        synchronized(lock) {
-            session.active = false
-            session.services.clear()
-            if (browse === session) browse = null
+        val closed = synchronized(lock) {
+            if (browse === session && session.active) closeSessionLocked(session) else null
         }
+        closed?.resolves?.forEach { stopResolution(it) }
+    }
+
+    private fun failSession(session: BrowseSession) {
+        val closed = synchronized(lock) {
+            if (browse !== session || !session.active) {
+                null
+            } else {
+                browse = null
+                closeSessionLocked(session)
+            }
+        } ?: return
+        closed.resolves.forEach { stopResolution(it) }
+        releaseMulticastIfHeld()
+    }
+
+    private fun closeSessionLocked(session: BrowseSession): ClosedSession {
+        session.active = false
+        session.services.clear()
+        val resolves = session.resolves.toList()
+        session.resolves.clear()
+        resolves.forEach { it.completed = true }
+        if (browse === session) browse = null
+        return ClosedSession(session.listener, resolves)
+    }
+
+    private fun releaseMulticastIfHeld() {
+        val shouldRelease = synchronized(lock) {
+            if (!multicastHeld) {
+                false
+            } else {
+                multicastHeld = false
+                true
+            }
+        }
+        if (shouldRelease) runCatching { driver.releaseMulticastLock() }
     }
 
     private fun complete(request: ResolveRequest, endpoints: List<ManualEndpoint>) {
@@ -220,41 +315,27 @@ private class FrameworkNsdOperations(
                 false
             } else {
                 request.completed = true
-                activeResolves.remove(request)
+                request.session.resolves.remove(request)
                 true
             }
         }
         if (shouldNotify) request.onResult(endpoints)
     }
 
-    private fun cancelResolves(manager: NsdManager, notify: Boolean) {
-        val canceled: List<ResolveRequest>
-        synchronized(lock) {
-            canceled = activeResolves.toList()
-            activeResolves.clear()
-            canceled.forEach { it.completed = true }
-        }
-        canceled.forEach { stopResolution(manager, it) }
-        if (notify) canceled.forEach { it.onResult(emptyList()) }
-    }
-
-    private fun stopResolution(manager: NsdManager, request: ResolveRequest) {
-        if (Build.VERSION.SDK_INT < 34) return
+    private fun stopResolution(request: ResolveRequest) {
         val listener = request.listener ?: return
-        runCatching { manager.stopServiceResolution(listener) }
+        runCatching { driver.stopResolution(listener) }
     }
 
+    @Suppress("DEPRECATION")
     private fun endpointsOf(serviceInfo: NsdServiceInfo): List<ManualEndpoint> {
         val port = serviceInfo.port
         if (port !in 1..65535) return emptyList()
         val hosts = LinkedHashSet<String>()
         if (Build.VERSION.SDK_INT >= 34) {
-            val addresses = serviceInfo.hostAddresses
-            if (addresses != null) {
-                for (address in addresses) {
-                    val host = address?.hostAddress
-                    if (!host.isNullOrBlank()) hosts += host
-                }
+            for (address in serviceInfo.hostAddresses) {
+                val host = address?.hostAddress
+                if (!host.isNullOrBlank()) hosts += host
             }
         }
         if (hosts.isEmpty()) {
@@ -262,9 +343,5 @@ private class FrameworkNsdOperations(
             if (!host.isNullOrBlank()) hosts += host
         }
         return hosts.map { ManualEndpoint(it, port) }
-    }
-
-    private companion object {
-        const val LOCK_TAG = "tvlink-discovery"
     }
 }
