@@ -62,6 +62,10 @@ abstract class NoiseArtifactTestArguments : CommandLineArgumentProvider {
 val rawX25519Artifact = layout.buildDirectory.file("generated/noise/bc-raw-x25519-final.jar")
 val noiseBcInputFile = noiseBcInput.elements.map { files -> files.single().asFile }
 val noiseBcTransformer = layout.projectDirectory.file("tools/MinimizeBc.java")
+val hostJavaVersion = System.getProperty("java.specification.version")
+if (hostJavaVersion != "17") {
+    throw GradleException("The artifact transformer requires host JDK 17, but Gradle is running on Java $hostJavaVersion.")
+}
 val javaExecutable = File(System.getProperty("java.home"), "bin/java").absolutePath
 
 val generateRawX25519Artifact by tasks.registering(Exec::class) {
