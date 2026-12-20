@@ -4,6 +4,10 @@ import com.lagradost.cloudstream3.lanlink.noise.NoiseException
 import com.lagradost.cloudstream3.lanlink.noise.NoiseHandshake
 import com.lagradost.cloudstream3.lanlink.noise.NoiseRole
 
+/**
+ * Single-thread owned: callers must not access this exchange concurrently.
+ * The returned transport is provisional until the session owner completes an authenticated acknowledgement.
+ */
 class DefaultPhonePairingExchange(
     source: PairingHandshakeSource,
     secret: ByteArray,
