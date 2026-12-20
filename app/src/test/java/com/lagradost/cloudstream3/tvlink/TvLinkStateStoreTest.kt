@@ -16,6 +16,17 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class TvLinkStateStoreTest {
     @Test
+    fun unicode_peer_name_survives_relaunch() {
+        val directory = Files.createTempDirectory("tvlink-state").toFile()
+        val name = "\u4f60".repeat(100)
+        val store = TvLinkStateStore(directory, SyntheticRandom(8))
+        store.trustPeer(TvLinkPeer("tv-1", name, ByteArray(32) { 1 }))
+        val reopened = TvLinkStateStore(directory, SyntheticRandom(9))
+        assertFalse(reopened.requiresRepair)
+        assertEquals(name, reopened.peer("tv-1")?.name)
+    }
+
+    @Test
     fun trust_survives_relaunch() {
         val directory = Files.createTempDirectory("tvlink-state").toFile()
         val peerKey = ByteArray(32) { (it + 7).toByte() }
