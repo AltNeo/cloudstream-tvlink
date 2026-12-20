@@ -7,7 +7,7 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
         when (event) {
             TvLinkUiEvent.IssueQr -> issueQr(state)
             is TvLinkUiEvent.QrIssued -> qrIssued(state, event)
-            is TvLinkUiEvent.QrIssueFailed -> throw NotImplementedError("TVLINK-RED:qr_failure_maps_to_current_generation_error")
+            is TvLinkUiEvent.QrIssueFailed -> qrIssueFailed(state, event)
             is TvLinkUiEvent.SubmitPairUri -> submitPairUri(state, event)
             is TvLinkUiEvent.PairingFinished -> pairingFinished(state, event)
             is TvLinkUiEvent.RestorePeer -> restorePeer(state, event)
@@ -38,6 +38,23 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
             pending = TvLinkUiPending.NONE,
             qr = event.payload,
             error = null,
+        )
+        return TvLinkUiUpdate(next)
+    }
+
+    private fun qrIssueFailed(
+        state: TvLinkUiState,
+        event: TvLinkUiEvent.QrIssueFailed,
+    ): TvLinkUiUpdate {
+        if (state.role != TvLinkUiRole.TV) return TvLinkUiUpdate(state)
+        if (state.qrGeneration <= 0 || event.generation != state.qrGeneration) {
+            return TvLinkUiUpdate(state)
+        }
+        val next = state.copy(
+            status = TvLinkUiStatus.ERROR,
+            pending = TvLinkUiPending.NONE,
+            qr = null,
+            error = "Could not create pairing QR code",
         )
         return TvLinkUiUpdate(next)
     }

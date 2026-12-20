@@ -4,6 +4,7 @@ import com.lagradost.cloudstream3.lanlink.pairing.DefaultPairingUriCodec
 import com.lagradost.cloudstream3.lanlink.pairing.PairingUriCodec
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Runs blocking work on ioDispatcher and releases the raw URI reference after dispatch.
@@ -16,4 +17,37 @@ internal suspend fun dispatchTvLinkEffect(
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     codec: PairingUriCodec = DefaultPairingUriCodec,
     nowMillis: () -> Long = System::currentTimeMillis,
-): TvLinkUiEvent? = throw NotImplementedError("TVLINK-RED:pairing_effect_parses_uri_and_waits_for_authenticated_result")
+): TvLinkUiEvent? = withContext(ioDispatcher) {
+    when (effect) {
+        is TvLinkUiEffect.RequestQr -> {
+            val payload = actions.issueQr()
+            if (payload == null) {
+                TvLinkUiEvent.QrIssueFailed(effect.generation)
+            } else {
+                TvLinkUiEvent.QrIssued(effect.generation, payload)
+            }
+        }
+
+        is TvLinkUiEffect.PairUri -> {
+            val invite = codec.parse(effect.uri, nowMillis())
+            if (invite == null) {
+                TvLinkUiEvent.PairingFinished(null)
+            } else {
+                try {
+                    if (invite.expiresAtMillis <= nowMillis()) {
+                        TvLinkUiEvent.PairingFinished(null)
+                    } else {
+                        TvLinkUiEvent.PairingFinished(actions.pair(invite))
+                    }
+                } finally {
+                    invite.close()
+                }
+            }
+        }
+
+        is TvLinkUiEffect.Reconnect -> {
+            val ready = actions.reconnect(effect.peerId, effect.endpoint)
+            TvLinkUiEvent.ReconnectFinished(ready)
+        }
+    }
+}
