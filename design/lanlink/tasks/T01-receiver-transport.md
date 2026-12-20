@@ -50,3 +50,11 @@ Register a non-exported connected-device foreground service using H6. Start it o
 ### Live receiver authorization
 
 A cold-restored Settings activity cannot obtain receiver authorization from a persisted account record alone. Start from an upstream-authorized Main activity in the current process before Settings may retain the receiver. Fence the current authorization when account selection starts, when account authorization changes, or when receiver eligibility ends. Pin an admission attempt to the authorization it started with. Linearize trust writes with fencing so a late handshake cannot create trust under a newer or fenced authorization. Keep replacement runtimes isolated from stale failure callbacks.
+
+<a id="receiver-explicit-pairing-and-service-termination"></a>
+
+### Explicit pairing sessions and service termination
+
+A running receiver advertises no pairing offer by default. The TV Settings pairing screen must be visible, the receiver must be authorized, and the user must request Pair a phone before issuing an offer. Closing or hiding that screen, fencing authorization, or stopping the receiver invalidates the offer. PIN-protected accounts never run the receiver under the current authorization policy. Existing pinned reconnect remains available on authorized receivers without an offer.
+
+If the foreground service cannot create its runtime, stop it and publish a startup error. When its current listener exits normally, request receiver stop. Retired listener callbacks must leave a replacement runtime alone.
