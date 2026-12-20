@@ -36,6 +36,20 @@ class AndroidNsdDiscoveryTest {
         assertEquals(emptyList<String>(), received)
     }
 
+    @Test
+    fun android_nsd_ignores_duplicate_resolve_callback() {
+        val operations = FakeNsd()
+        val received = mutableListOf<String>()
+        val discovery = AndroidNsdDiscovery(33, operations) { id, _ -> received += id }
+        discovery.startBrowse()
+        operations.found!!("Living Room TV")
+        val callback = operations.results.removeFirst()
+        val endpoints = listOf(ManualEndpoint("192.0.2.10", 46910))
+        callback(endpoints)
+        callback(endpoints)
+        assertEquals(listOf("Living Room TV"), received)
+    }
+
     private class FakeNsd : NsdOperations {
         val calls = mutableListOf<String>()
         val resolving = mutableListOf<String>()
