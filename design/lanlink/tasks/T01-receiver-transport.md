@@ -31,3 +31,10 @@ Close a newly accepted raw socket if reading the clock fails before adoption. Th
 After a clock failure on an accepted socket, close that raw socket, settle its admission, close the listener and all owned sockets, then report the cause through the accept failure callback. An interrupt during retry wait follows the same shutdown and reporting path, then restores the interrupt flag. A normal close wakes the default retry wait and ends quietly. Reject inline executor tasks before running the session callback and close the rejected socket.
 
 The service-facing listener binding passes its own explicit failure callback. It requests receiver stop before publishing the failure to the service's error sink. P0.4c.2 owns attaching that binding and sink to the Android foreground service.
+<a id="receiver-authenticated-wire-accept"></a>
+
+## Receiver authenticated wire acceptance
+
+For P0.4c.2, accept connections through the bounded listener. Run the existing qualified receive-side XXpsk3 exchange for an active pairing offer, or the qualified IK responder for reconnect. The first frame carries the Noise message. Keep both paths provisional until the corresponding admission callback authorizes the authenticated static key. A pairing acceptance callback must persist trust before returning its acknowledgement. Reconnect must obtain authorization for an existing pinned key. Seal the existing Hello with the negotiated transport. Mark the socket handshake complete only after sending that authenticated acknowledgement. Close provisional resources on rejection or failure.
+
+The loopback tests `receiver_accepts_authorized_xxpsk3_peer_over_tcp` and `receiver_accepts_pinned_ik_peer_over_tcp` use real client and receiver sockets, the qualified engine on both ends, expected static keys and an authenticated Hello the client decrypts. The tests also reject a reconnect from an unknown static. End-to-end app lifecycle, expired-offer admission and per-action authorization remain the distinct P0.4c.2 service integration, P0.4c.3 and P0.4c.4 checks.
