@@ -78,7 +78,7 @@ Track the ledger per commit. P0.1 is H1 only at one line. Project H1 1 + H2 1 + 
 
 ## Android TCP binding
 
-The binding adopts an accepted socket with its monotonic start timestamp and schedules the handshake alarm during adoption, before returning ownership. It enables TCP keepalive before the first read and uses the existing timed inbound transport and frame codec. Connecting and socket I/O run off the main thread. Each send holds a lock for the entire frame.
+The binding adopts an accepted socket with its monotonic start timestamp and schedules the handshake alarm during adoption, before returning ownership. It enables TCP keepalive before the first read and uses the existing timed inbound transport and frame codec. Connecting and socket I/O run off the main thread. Each send holds a lock for the entire frame and writes through a coalesced frame buffer or flushes a buffered stream once per frame. A send I/O failure terminates the binding before any later frame can use the stream. TCP and the timed inbound transport share the handshake timeout defined in lanlink.
 
 ## Receiver integration follow-ups
 
