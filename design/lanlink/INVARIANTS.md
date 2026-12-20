@@ -30,3 +30,4 @@ Record one line per invariant with the executable guard that enforces it.
 - Resolver lint inspects executable Kotlin string templates. Guarded by `test_forbids_resolver_calls_and_imports_in_codec_and_wrapper`.
 - Successful pairing transfers working transports for authenticated acknowledgement. Guarded by `pairing_exchange_authenticates_both_peers`.
 - Discovery resolve callbacks emit at most once per request and do not hold the discovery state lock. Guarded by `android_nsd_ignores_duplicate_resolve_callback` and `android_nsd_callback_does_not_hold_discovery_lock`.
+- TV Link state stays under the canonical no-backup directory. File mode relies on the app umask 077 with no explicit chmod. Guarded by `state_uses_no_backup_directory_and_private_permissions`, `backup_rules_do_not_name_tv_link_paths`, and `storage_sources_do_not_log`.
