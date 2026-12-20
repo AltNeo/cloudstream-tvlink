@@ -56,6 +56,10 @@ H2 wiring must assert that the store receives the app's `noBackupFilesDir/tvlink
 
 Manual saved-TV endpoints accept numeric IPv4 or bracketed IPv6, with an optional decimal port from 1 through 65535 and default 46910. Reject schemes, userinfo, paths, CIDR, zone identifiers and unbracketed IPv6. This fallback supplies a network hint for pinned reconnect. Use RFC 5737 and RFC 3849 fixtures.
 
+The shared pairing URI encodes `kid` and `psk` as lowercase hexadecimal and `exp` as Unix epoch milliseconds. Its host is numeric; the parser rejects duplicate required fields, malformed values and expired offers. URI values must not appear in logs or diagnostic string representations.
+
+Reject URI input over 512 characters before decoding, names over 64 UTF-8 bytes or containing Unicode control or format characters, and expiry beyond the five-minute window. Canonicalize IPv6 to lowercase compressed form without DNS. Closing a parsed invite clears its owned secret.
+
 ## Council decisions
 
 During P0.2a.3 keep the module standalone and preserve tagged stubs until each corresponding green. Verify both D005 source blobs at the final engine head. App consumers and H2 require the fully assembled engine and D005's API 23 and runtime qualification.
