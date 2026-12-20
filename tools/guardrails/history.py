@@ -32,6 +32,64 @@ def range_commits(repo, boundary, head, upstream):
     return tuple(line.decode("ascii") for line in result.stdout.splitlines())
 
 
+ROLE_TRAILERS = {
+    "feat": ("Gatekeeper", "Implemented-By"),
+    "fix": ("Gatekeeper", "Implemented-By"),
+    "test": ("Gatekeeper",),
+}
+
+
+def _validate_role_trailers(text, kind):
+    lines = text.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    last_blank = -1
+    for index, line in enumerate(lines):
+        if not line.strip():
+            last_blank = index
+    block = lines[last_blank + 1:]
+    separated = last_blank >= 0
+    required = ROLE_TRAILERS.get(kind, ())
+    entries = {}
+    malformed = False
+    for line in block:
+        match = re.fullmatch(r"([A-Za-z0-9-]+):[ \t]*(\S.*)", line.strip())
+        if match:
+            key, value = match.group(1), match.group(2).strip()
+            if key in ("Gatekeeper", "Implemented-By"):
+                entries.setdefault(key, []).append(value)
+            if required and not value:
+                malformed = True
+            continue
+        stripped = line.strip()
+        if re.match(r"(?:Gatekeeper|Implemented-By)(?:$|\b)", stripped):
+            malformed = True
+        elif required:
+            malformed = True
+    if malformed:
+        return False
+    if any(len(values) > 1 for values in entries.values()):
+        return False
+    if not required:
+        return True
+    if not separated or not block:
+        return False
+    if any(key not in entries or len(entries[key]) != 1 or not entries[key][0] for key in required):
+        return False
+    if len(required) == 2 and entries["Gatekeeper"][0] == entries["Implemented-By"][0]:
+        return False
+    return True
+
+
+def validate_role_trailers(message):
+    text = message.decode("utf-8", "replace") if isinstance(message, bytes) else str(message)
+    subject = text.splitlines()[0] if text.splitlines() else ""
+    match = re.fullmatch(r"(feat|fix|chore|docs|test|refactor|build|ci|perf)(?:\([a-z0-9-]+\))?: .+", subject)
+    if match and not _validate_role_trailers(text, match.group(1)):
+        return ("P_MESSAGE",)
+    return ()
+
+
 def validate_message_shape(message, changed_paths, added_lines, deleted_lines):
     text = message.decode("utf-8", "replace") if isinstance(message, bytes) else str(message)
     subject = text.splitlines()[0] if text.splitlines() else ""
