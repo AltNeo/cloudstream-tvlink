@@ -9,3 +9,4 @@ Record one line per invariant with the executable guard that enforces it.
 - Noise consumers receive only the verified private artifact. Guarded by `noise_runtime_wiring_ignores_stale_legacy_jar`.
 - Independent Noise fixture records are hash-pinned and read with their own prologue keys. Guarded by `noise_xxpsk3_vector` and `noise_transport_matches_independent_vectors`.
 - New feature and fix commit messages identify distinct gatekeeper and implementer IDs; test commits identify the gatekeeper. Guarded by `test_role_trailers.py` and the commit-message hook.
+- Incomplete handshake hash and split operations report `NoiseException` for both handshake patterns. Guarded by `incomplete_handshake_hash_reports_noise_exception`, `incomplete_handshake_split_reports_noise_exception`, and `noise_clears_owned_secrets`.
