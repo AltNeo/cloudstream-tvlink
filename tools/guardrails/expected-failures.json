@@ -42,6 +42,12 @@
       "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverDispatchAuthorizationTest.kt",
       "id": "receiver_dispatch_fence_denies_nested_dispatch",
       "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverDispatchAuthorizationTest.kt",
+      "id": "receiver_dispatch_resumes_for_fresh_authorization_after_fence",
+      "scope": "app-tvlink"
     }
   ]
 }

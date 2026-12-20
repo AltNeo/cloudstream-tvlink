@@ -69,6 +69,24 @@ class ReceiverDispatchAuthorizationTest {
     }
 
     @Test
+    fun receiver_dispatch_resumes_for_fresh_authorization_after_fence() {
+        val fixture = Fixture()
+        fixture.register()
+        fixture.gate.fenceAuthorization()
+        fixture.deny()
+
+        val current = fixture.gate.startAuthorization()
+        val replacement = Any()
+        fixture.gate.registerAuthenticatedSession(current, replacement, "tv-1")
+        fixture.deny()
+        assertTrue(
+            "TVLINK-RED:receiver_dispatch_resumes_for_fresh_authorization_after_fence",
+            fixture.gate.dispatch(replacement) { fixture.handled++ },
+        )
+        assertEquals(1, fixture.handled)
+    }
+
+    @Test
     fun receiver_dispatch_fence_denies_nested_dispatch() {
         val fixture = Fixture()
         fixture.register()
