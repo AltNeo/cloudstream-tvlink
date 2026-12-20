@@ -92,9 +92,26 @@ class PairingUriTest {
     fun pairing_uri_canonicalizes_ipv6_without_dns() {
         val ipv6 = object : PairingInvite by invite { override val host = "2001:0DB8:0:0:0:0:0:1" }
         val encoded = DefaultPairingUriCodec.encode(ipv6)
+        assertTrue(encoded.contains("h=2001%3Adb8%3A%3A1"))
         assertEquals("2001:db8::1", DefaultPairingUriCodec.parse(encoded, invite.expiresAtMillis - 1)?.host)
         val source = File("src/main/kotlin/com/lagradost/cloudstream3/lanlink/pairing/DefaultPairingUriCodec.kt").readText()
         assertFalse("numeric parsing must not call a resolver", source.contains("InetAddress.getByName"))
+    }
+
+    @Test
+    fun pairing_uri_accepts_exact_limits_and_rejects_multibyte_overflow() {
+        val now = invite.expiresAtMillis - 300_000
+        val exactName = "€".repeat(21) + "a"
+        val exact = object : PairingInvite by invite { override val name = exactName }
+        val encoded = DefaultPairingUriCodec.encode(exact)
+        assertEquals(exactName, DefaultPairingUriCodec.parse(encoded, now)?.name)
+        val tooLong = object : PairingInvite by invite { override val name = "€".repeat(22) }
+        assertThrows(IllegalArgumentException::class.java) { DefaultPairingUriCodec.encode(tooLong) }
+        assertNull(DefaultPairingUriCodec.parse(change(encoded, "n") { "%E2%82%AC".repeat(22) }, now))
+
+        val padded = change(encoded, "exp") { "0".repeat(512 - encoded.length) + it }
+        assertEquals(512, padded.length)
+        assertNotNull(DefaultPairingUriCodec.parse(padded, now))
     }
 
     @Test
