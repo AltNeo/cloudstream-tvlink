@@ -29,5 +29,7 @@ class ManualEndpointTest {
         // Construct a synthetic zone suffix on a documentation-only address.
         val documentationAddress = "[2001:db8::1]"
         assertNull(parser.parse(documentationAddress.dropLast(1) + "%zone]"))
+        val dottedDocumentationAddress = "192.0.2.1"
+        assertNull(parser.parse("[$dottedDocumentationAddress::]"))
     }
 }
