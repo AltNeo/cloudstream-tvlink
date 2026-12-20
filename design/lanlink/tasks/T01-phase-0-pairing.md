@@ -75,3 +75,9 @@ Use the same APK on a phone AVD and real TV. Verify manual-address fallback firs
 For reboot and address-change cases, compare the authenticated static-key fingerprint in memory, assert unchanged peer count and trust entry, and verify pinned IK with no new XXpsk3 pairing. Reboot must exercise decryption of the existing wrapped identity. After an authorized operator-performed DHCP or router change, assert the obsolete endpoint fails, NSD resolves the replacement address, and pinned IK succeeds there. Simulate endpoint change on an emulator with a port or interface change. A second emulator advertising the same name and `kid` with another static key must fail IK. Run a separate API 23 idle heap comparison against the architecture target of under 3 MB.
 
 Track the ledger per commit. P0.1 is H1 only at one line. Project H1 1 + H2 1 + H3 2 + H5 about 9 + H6 about 8 for approximately 21 changed upstream lines, or 22 if the permitted test dependency is needed. Reserve about 13 for H4 in P2 (about 34–35 total). A council-approved H6 camera link estimated at three additional lines would put the projection at 37–38. Verify actual additions plus deletions against §2's 6-file/40-line cap and check the fork-only inventory. Architecture §2 grants no scanner or deep-link budget today.
+
+<a id="android-discovery-endpoint-handoff"></a>
+
+### Android discovery endpoint handoff
+
+Publish framework-resolved endpoints from app discovery as untrusted hints for the reconnect owner. Keep at most eight recent services, replace a service's older endpoints on a new resolution, deduplicate candidates and clear them when foreground discovery stops. An empty resolution removes that service. The phone must verify the existing peer key with P0.2c before changing readiness or persisting an endpoint. This slice supplies in-memory hints only.
