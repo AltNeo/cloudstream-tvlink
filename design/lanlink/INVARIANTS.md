@@ -25,3 +25,4 @@ Record one line per invariant with the executable guard that enforces it.
 - Discovery resolves are serial before API 34 and capped at eight thereafter. Guarded by `nsd_serial_resolves_pre34` and `nsd_modern_resolves_are_bounded`.
 - QR issuance alone never marks pairing ready. Guarded by `tv_pairing_qr_state`.
 - Foreground discovery releases its multicast lock on stop and on start or stop failure. Guarded by `ForegroundDiscoveryTest`.
+- Successful pairing transfers working transports for authenticated acknowledgement. Guarded by `pairing_exchange_authenticates_both_peers`.
