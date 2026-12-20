@@ -76,6 +76,10 @@ For reboot and address-change cases, compare the authenticated static-key finger
 
 Track the ledger per commit. P0.1 is H1 only at one line. Project H1 1 + H2 1 + H3 2 + H5 about 9 + H6 about 8 for approximately 21 changed upstream lines, or 22 if the permitted test dependency is needed. Reserve about 13 for H4 in P2 (about 34–35 total). A council-approved H6 camera link estimated at three additional lines would put the projection at 37–38. Verify actual additions plus deletions against §2's 6-file/40-line cap and check the fork-only inventory. Architecture §2 grants no scanner or deep-link budget today.
 
+## Android TCP binding
+
+The binding adopts an accepted socket with its monotonic start timestamp and schedules the handshake alarm during adoption, before returning ownership. It enables TCP keepalive before the first read and uses the existing timed inbound transport and frame codec. Connecting and socket I/O run off the main thread. Each send holds a lock for the entire frame.
+
 ## Receiver integration follow-ups
 
 - **LAN listener bind.** Select the LAN interface for the receiver socket and verify the listener is unavailable on an unrelated interface.

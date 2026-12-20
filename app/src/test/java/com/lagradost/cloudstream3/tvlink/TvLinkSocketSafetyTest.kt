@@ -108,6 +108,7 @@ class TvLinkSocketSafetyTest {
             connectTvLinkSocket(loopback, listener.localPort, SocketTestScheduler()) { socket }.use { binding ->
                 listener.accept().use { peer ->
                     val payload = ByteArray(MAX_FRAME) { it.toByte() }
+                    val fragment = byteArrayOf(4, 8, 15, 16, 23, 42)
                     val output = peer.getOutputStream()
                     val writer = Executors.newSingleThreadExecutor()
                     val reader = Executors.newSingleThreadExecutor()
@@ -116,10 +117,15 @@ class TvLinkSocketSafetyTest {
                             FrameCodec.write(FrameSink { bytes, offset, length ->
                                 output.write(bytes[offset].toInt())
                                 minOf(length, 1)
+                            }, fragment)
+                            FrameCodec.write(FrameSink { bytes, offset, length ->
+                                output.write(bytes, offset, length)
+                                length
                             }, payload)
                             peer.shutdownOutput()
                         }
                         val receiving = reader.submit<InboundEnd> { binding.runReceiver() }
+                        assertArrayEquals(fragment, bounded { binding.take() })
                         assertArrayEquals(payload, bounded { binding.take() })
                         writing.get(10, TimeUnit.SECONDS)
                         assertEquals(InboundEnd.PEER_EOF, receiving.get(10, TimeUnit.SECONDS))
