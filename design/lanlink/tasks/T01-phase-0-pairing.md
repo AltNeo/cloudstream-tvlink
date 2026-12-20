@@ -52,6 +52,8 @@ Each row is one behavioral red followed by its green unless a row calls for boun
 
 Use `noBackupFilesDir/tvlink/` for identity and trust. Check exclusion from both BackupUtils export and Android Auto Backup. An existing wrapped identity whose Keystore key cannot decrypt requires re-pairing. The private-file fallback is for fresh provisioning when Keystore is unavailable. Exercise both on API 23.
 
+H2 wiring must assert that the store receives the app's `noBackupFilesDir/tvlink/` directory and its state files are private to the app.
+
 Manual saved-TV endpoints accept numeric IPv4 or bracketed IPv6, with an optional decimal port from 1 through 65535 and default 46910. Reject schemes, userinfo, paths, CIDR, zone identifiers and unbracketed IPv6. This fallback supplies a network hint for pinned reconnect. Use RFC 5737 and RFC 3849 fixtures.
 
 ## Council decisions

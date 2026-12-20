@@ -7,15 +7,107 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
 import java.io.IOException
+import java.io.RandomAccessFile
+import java.lang.management.ManagementFactory
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 
 class TvLinkStateStoreTest {
+    @Test
+    fun oversized_trust_file_is_rejected_before_bulk_read() {
+        val directory = Files.createTempDirectory("tvlink-state").toFile()
+        TvLinkStateStore(directory, SyntheticRandom(25))
+        val trust = File(directory, TvLinkStateStore.TRUST_FILE)
+        RandomAccessFile(trust, "rw").use { it.setLength(TvLinkStateLimits.TRUST_FILE_BYTES.toLong() + 1) }
+        val bean = ManagementFactory.getThreadMXBean() as? com.sun.management.ThreadMXBean
+        assumeTrue(bean != null && bean.isThreadAllocatedMemorySupported)
+        bean!!.isThreadAllocatedMemoryEnabled = true
+        val before = bean.getThreadAllocatedBytes(Thread.currentThread().id)
+        val reopened = TvLinkStateStore(directory, SyntheticRandom(26))
+        val allocated = bean.getThreadAllocatedBytes(Thread.currentThread().id) - before
+        assertTrue("oversized trust file must not be bulk-read", allocated < 4L * 1024 * 1024)
+        assertTrue(reopened.requiresRepair)
+        assertTrue(reopened.peers().isEmpty())
+    }
+
+    @Test
+    fun unreadable_trust_path_requires_repair() {
+        val directory = Files.createTempDirectory("tvlink-state").toFile()
+        TvLinkStateStore(directory, SyntheticRandom(18))
+        assertTrue(File(directory, TvLinkStateStore.TRUST_FILE).mkdir())
+        val reopened = TvLinkStateStore(directory, SyntheticRandom(19))
+        assertTrue(reopened.requiresRepair)
+        assertTrue(reopened.peers().isEmpty())
+    }
+
+    @Test
+    fun failed_forget_keeps_peer_and_returns_false() {
+        val directory = Files.createTempDirectory("tvlink-state").toFile()
+        val closed = ArrayList<String>()
+        val store = TvLinkStateStore(directory, SyntheticRandom(20)) { closed += it }
+        store.trustPeer(TvLinkPeer("tv-1", "Living Room TV", ByteArray(32) { 1 }))
+        assertTrue(File(directory, TvLinkStateStore.TRUST_FILE + ".new").mkdir())
+        assertFalse(store.forgetPeer("tv-1"))
+        assertTrue(closed.isEmpty())
+        val reopened = TvLinkStateStore(directory, SyntheticRandom(21))
+        assertNotNull(reopened.peer("tv-1"))
+    }
+
+    @Test
+    fun forget_callback_runs_outside_store_lock() {
+        val directory = Files.createTempDirectory("tvlink-state").toFile()
+        lateinit var store: TvLinkStateStore
+        var callbackCouldRead = false
+        store = TvLinkStateStore(directory, SyntheticRandom(22)) {
+            val done = CountDownLatch(1)
+            thread(isDaemon = true) { store.peers(); done.countDown() }
+            callbackCouldRead = done.await(2, TimeUnit.SECONDS)
+        }
+        store.trustPeer(TvLinkPeer("tv-1", "Living Room TV", ByteArray(32) { 1 }))
+        assertTrue(store.forgetPeer("tv-1"))
+        assertTrue(callbackCouldRead)
+    }
+
+    @Test
+    fun peer_text_limits_use_utf8_bytes() {
+        val directory = Files.createTempDirectory("tvlink-state").toFile()
+        val store = TvLinkStateStore(directory, SyntheticRandom(23))
+        assertThrows(IllegalArgumentException::class.java) {
+            store.trustPeer(TvLinkPeer("i".repeat(257), "Living Room TV", ByteArray(32) { 1 }))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            store.trustPeer(TvLinkPeer("tv-1", "n".repeat(257), ByteArray(32) { 1 }))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            store.trustPeer(TvLinkPeer("tv-1", "\u4f60".repeat(86), ByteArray(32) { 1 }))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            store.trustPeer(TvLinkPeer("tv-1", "Living Room TV", ByteArray(32) { 1 }, "e".repeat(1025)))
+        }
+        assertTrue(store.peers().isEmpty())
+    }
+
+    @Test
+    fun replacing_identity_clears_old_private_key() {
+        val directory = Files.createTempDirectory("tvlink-state").toFile()
+        val store = TvLinkStateStore(directory, SyntheticRandom(24))
+        val field = TvLinkStateStore::class.java.getDeclaredField("privateKey").apply { isAccessible = true }
+        val oldKey = field.get(store) as ByteArray
+        assertTrue(oldKey.any { it != 0.toByte() })
+        File(directory, TvLinkStateStore.IDENTITY_FILE).writeBytes(byteArrayOf(1))
+        TvLinkStateStore::class.java.getDeclaredMethod("loadOrCreateIdentity").apply { isAccessible = true }.invoke(store)
+        assertTrue(oldKey.all { it == 0.toByte() })
+    }
+
     @Test
     fun modified_trust_bytes_require_repair() {
         val directory = Files.createTempDirectory("tvlink-state").toFile()
@@ -81,7 +173,7 @@ class TvLinkStateStoreTest {
     @Test
     fun unicode_peer_name_survives_relaunch() {
         val directory = Files.createTempDirectory("tvlink-state").toFile()
-        val name = "\u4f60".repeat(100)
+        val name = "\u4f60".repeat(80)
         val store = TvLinkStateStore(directory, SyntheticRandom(8))
         store.trustPeer(TvLinkPeer("tv-1", name, ByteArray(32) { 1 }))
         val reopened = TvLinkStateStore(directory, SyntheticRandom(9))
