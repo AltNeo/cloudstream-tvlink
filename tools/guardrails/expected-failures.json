@@ -1,35 +1,4 @@
 {
   "version": 1,
-  "entries": [
-    {
-      "suite": "tvlink-app-unit",
-      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverAcceptRecoveryTest.kt",
-      "id": "receiver_closes_raw_socket_when_acquiring_start_timestamp_fails",
-      "scope": "app-tvlink"
-    },
-    {
-      "suite": "tvlink-app-unit",
-      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverAcceptRecoveryTest.kt",
-      "id": "receiver_interrupted_backoff_closes_then_reports_and_restores_interrupt",
-      "scope": "app-tvlink"
-    },
-    {
-      "suite": "tvlink-app-unit",
-      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverAcceptRecoveryTest.kt",
-      "id": "receiver_close_wakes_default_backoff_without_reporting_failure",
-      "scope": "app-tvlink"
-    },
-    {
-      "suite": "tvlink-app-unit",
-      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverAcceptRecoveryTest.kt",
-      "id": "receiver_rejects_inline_executor_before_invoking_session_handler",
-      "scope": "app-tvlink"
-    },
-    {
-      "suite": "tvlink-app-unit",
-      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverAcceptRecoveryTest.kt",
-      "id": "receiver_service_failure_stops_before_publishing_error",
-      "scope": "app-tvlink"
-    }
-  ]
+  "entries": []
 }

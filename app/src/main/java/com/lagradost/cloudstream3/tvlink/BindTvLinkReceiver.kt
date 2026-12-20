@@ -58,6 +58,7 @@ internal fun bindTvLinkReceiver(
         executor,
         adopt,
         awaitAcceptRetry,
+        retryDelaysForTest,
         onAcceptFailure,
         onConnection,
     )
@@ -70,9 +71,12 @@ private class TvLinkReceiverListenerImpl(
     private val executor: Executor,
     private val adopt: (Socket, TransportDeadlineScheduler, Long) -> TvLinkSocket,
     private val awaitAcceptRetry: ((Long) -> Unit)?,
+    retryDelaysForTest: List<Long>?,
     private val onAcceptFailure: (IOException) -> Unit,
     private val onConnection: (TvLinkSocket) -> Unit,
 ) : TvLinkReceiverListener {
+    private val retryDelaysMs: List<Long> = retryDelaysForTest ?: ACCEPT_RETRY_DELAYS_MS
+
     private class Connection(
         val raw: Socket,
         val startedAtNanos: Long,
@@ -113,21 +117,26 @@ private class TvLinkReceiverListenerImpl(
                     settled = true
                     if (isClosed()) return
                     consecutiveFailures += 1
-                    if (consecutiveFailures > ACCEPT_RETRY_DELAYS_MS.size) {
-                        if (isClosed()) return
-                        close()
-                        onAcceptFailure(e)
+                    if (consecutiveFailures > retryDelaysMs.size) {
+                        reportTerminalFailure(e, restoreInterrupt = false)
                         return
                     }
-                    val delayMillis = ACCEPT_RETRY_DELAYS_MS[consecutiveFailures - 1]
-                    val waiter = awaitAcceptRetry
-                    val completed = if (waiter != null) {
-                        waiter(delayMillis)
-                        true
-                    } else {
-                        awaitRetryDefault(delayMillis)
+                    val delayMillis = retryDelaysMs[consecutiveFailures - 1]
+                    try {
+                        val waiter = awaitAcceptRetry
+                        if (waiter != null) {
+                            waiter(delayMillis)
+                        } else {
+                            awaitRetryDefault(delayMillis)
+                        }
+                    } catch (interrupted: InterruptedException) {
+                        reportTerminalFailure(
+                            IOException("TV Link receiver retry wait interrupted", interrupted),
+                            restoreInterrupt = true,
+                        )
+                        return
                     }
-                    if (!completed || isClosed()) return
+                    if (isClosed()) return
                     null
                 }
                 if (accepted == null) continue
@@ -136,13 +145,26 @@ private class TvLinkReceiverListenerImpl(
                     scheduler.nowNanos()
                 } catch (t: Throwable) {
                     closeQuietly(accepted)
-                    throw t
+                    settleAdmission()
+                    settled = true
+                    reportTerminalFailure(
+                        IOException("TV Link receiver start clock failed", t),
+                        restoreInterrupt = false,
+                    )
+                    return
                 }
                 val connection = admit(accepted, startedAt)
                 settleAdmission()
                 settled = true
                 if (connection != null) {
-                    val task = Runnable { runAdmitted(connection) }
+                    val acceptorThread = Thread.currentThread()
+                    val task = Runnable {
+                        if (Thread.currentThread() === acceptorThread) {
+                            release(connection)
+                            return@Runnable
+                        }
+                        runAdmitted(connection)
+                    }
                     try {
                         executor.execute(task)
                     } catch (t: Throwable) {
@@ -156,19 +178,24 @@ private class TvLinkReceiverListenerImpl(
         }
     }
 
-    private fun awaitRetryDefault(delayMillis: Long): Boolean = lock.withLock {
+    private fun reportTerminalFailure(failure: IOException, restoreInterrupt: Boolean) {
+        try {
+            close()
+            onAcceptFailure(failure)
+        } finally {
+            if (restoreInterrupt) Thread.currentThread().interrupt()
+        }
+    }
+
+    private fun awaitRetryDefault(delayMillis: Long) {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delayMillis)
-        while (!closed) {
-            val remaining = deadline - System.nanoTime()
-            if (remaining <= 0L) return@withLock true
-            try {
+        lock.withLock {
+            while (!closed) {
+                val remaining = deadline - System.nanoTime()
+                if (remaining <= 0L) return
                 retryWake.awaitNanos(remaining)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return@withLock false
             }
         }
-        false
     }
 
     private fun isClosed(): Boolean = lock.withLock { closed }
@@ -353,7 +380,7 @@ private class TvLinkReceiverListenerImpl(
     }
 
     private companion object {
-        val ACCEPT_RETRY_DELAYS_MS = longArrayOf(25L, 50L, 100L, 100L, 100L)
+        val ACCEPT_RETRY_DELAYS_MS: List<Long> = listOf(25L, 50L, 100L, 100L, 100L)
     }
 }
 
