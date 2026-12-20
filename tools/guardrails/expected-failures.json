@@ -1,4 +1,17 @@
 {
   "version": 1,
-  "entries": []
+  "entries": [
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverWireAcceptanceTest.kt",
+      "id": "receiver_accepts_pinned_ik_peer_over_tcp",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverWireAcceptanceTest.kt",
+      "id": "receiver_rejects_ik_peer_without_a_trust_entry",
+      "scope": "app-tvlink"
+    }
+  ]
 }
