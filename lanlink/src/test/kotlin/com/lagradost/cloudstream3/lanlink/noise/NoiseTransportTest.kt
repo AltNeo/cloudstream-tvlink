@@ -146,7 +146,7 @@ class NoiseTransportTest {
             null, emptyList(), hex(text(ik, "resp_ephemeral")),
         )
         ikResponder.readMessage(ikInitiator.writeMessage(hex(text(ik.getValue("messages").jsonArray[0].jsonObject, "payload"))))
-        assertThrows(IllegalStateException::class.java) { ikResponder.toTransport() }
+        assertThrows(NoiseException::class.java) { ikResponder.toTransport() }
 
         val (successfulHandshake, _) = completedXxPair()
         val transport = successfulHandshake.toTransport()
