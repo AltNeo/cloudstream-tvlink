@@ -4,4 +4,6 @@ The app cleared hints when discovery stopped or the last trusted peer was remove
 
 `inactive_discovery_cannot_republish_a_late_resolution` checks that stopping clears existing hints, causes an in-flight result to be ignored, and allows a new result after browsing resumes.
 
-Status: open until green replay.
+The regression failed before the fix and passed, with the other two hint checks, at `6eb91a5a`.
+
+Status: closed.
