@@ -54,3 +54,5 @@ The commit-message hook and trusted CI history audit require a specification whe
 Apply the guard to the tested commit range at the trusted protected-base boundary. Existing manually audited bootstrap history stays outside that range. The first guard publication attaches manual evidence per the T00a bootstrap procedure. Local non-enrollment does not weaken CI's trusted check.
 
 For T01 app host reds, the version 1 registry additionally accepts suite `tvlink-app-unit`, scope `app-tvlink`, the allowlisted app TV Link unit-test source directory, and real snake-case test method IDs. Keep the original guardrails entries valid. Register the pending methods and their exact marker IDs. While replay is deferred, use an explicit invocation for the registered red methods and clear the registry in the verified green. The app host registry does not authorize arbitrary test paths or suites.
+
+A later specification commit cannot repair an earlier red. For each red, resolve its spec against that commit's own tree. The spec can precede the red or be staged in the red itself.
