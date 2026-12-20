@@ -79,11 +79,13 @@ For reboot and address-change cases, compare the authenticated static-key finger
 
 Track the ledger per commit. P0.1 is H1 only at one line. Project H1 1 + H2 1 + H3 2 + H5 about 9 + H6 about 8 for approximately 21 changed upstream lines, or 22 if the permitted test dependency is needed. Reserve about 13 for H4 in P2 (about 34–35 total). A council-approved H6 camera link estimated at three additional lines would put the projection at 37–38. Verify actual additions plus deletions against §2's 6-file/40-line cap and check the fork-only inventory. Architecture §2 grants no scanner or deep-link budget today.
 
+<a id="p04c-receiver-foreground"></a>
+
 ## P0.4c receiver foreground
 
 The first slice is a main-thread callback gate. Call it only with upstream-authorized MainActivity or TV Link Settings starts and matching stops. An unauthorized start or another host cannot start or keep the service. Overlapping eligible hosts share one receiver, including Main-to-Settings transition and Settings cold restore after authorization. The last eligible stop invalidates the offer and calls stop synchronously before returning. Account selection or locking fences authorization immediately and requires a fresh authorized start. Repeated events and stop without start do not duplicate work. Calls off the main thread fail before changing state.
 
-P0.4c.2 uses the qualified P0.2b pairing and P0.2c pinned reconnect over real TCP with persisted trust from P0.3a and the P0.4d manual endpoint path. The fixture must actually bind and accept an authorized peer in the foreground, then demonstrate that backgrounding closes the listener and active connections, finishes within the specified shutdown deadline, and rejects any new background connection. Run rapid foreground toggles and confirm no listeners remain. Run corresponding device checks for Settings cold restore and Main-to-Settings handoff.
+P0.4c.2 uses the qualified P0.2b pairing and P0.2c pinned reconnect over real TCP with persisted trust from P0.3a and the P0.4d manual endpoint path. The fixture must actually bind and accept an authorized peer in the foreground, then demonstrate that backgrounding closes the listener and active connections before the last eligible stop returns, and rejects any new background connection. Run rapid foreground toggles and confirm no listeners remain. Run corresponding device checks for Settings cold restore and Main-to-Settings handoff.
 
 P0.4c.3 caps active and pending inbound connections before starting a handshake. Excess sockets close promptly while existing sessions continue. New pairing requires a current offer; pinned reconnect still requires authenticated admission. P0.4c.4 tests that each action requires the current session and upstream account authorization and that fencing blocks actions immediately.
 

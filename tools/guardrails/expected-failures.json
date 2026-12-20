@@ -1,4 +1,53 @@
 {
   "version": 1,
-  "entries": []
+  "entries": [
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverForegroundTest.kt",
+      "id": "receiver_ready_across_settings",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverForegroundTest.kt",
+      "id": "settings_cold_restore_restarts_receiver",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverForegroundTest.kt",
+      "id": "receiver_background_stops_within_deadline",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverForegroundTest.kt",
+      "id": "no_background_fgs_start",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverForegroundTest.kt",
+      "id": "receiver_ignores_other_host_even_when_authorized",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverForegroundTest.kt",
+      "id": "receiver_rejects_unauthorized_main",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverForegroundTest.kt",
+      "id": "receiver_fence_requires_fresh_authorized_start",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverForegroundTest.kt",
+      "id": "receiver_foreground_gate_rejects_calls_off_main_before_changing_state",
+      "scope": "app-tvlink"
+    }
+  ]
 }

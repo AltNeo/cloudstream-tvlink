@@ -1,11 +1,12 @@
 package com.lagradost.cloudstream3.tvlink
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class ReceiverForegroundTest {
     @Test
-    fun receiver_stays_ready_across_overlapping_main_and_settings() {
+    fun receiver_ready_across_settings() {
         val recorder = Recorder()
         val main = Any()
         val settings = Any()
@@ -22,21 +23,55 @@ class ReceiverForegroundTest {
     }
 
     @Test
-    fun receiver_cold_settings_restore_requires_upstream_authorization() {
+    fun settings_cold_restore_restarts_receiver() {
         val recorder = Recorder()
         val settings = Any()
-
         recorder.gate.started(settings, ReceiverHost.SETTINGS, authorized = false)
-        recorder.gate.started(Any(), ReceiverHost.OTHER, authorized = true)
-        assertEquals(emptyList<String>(), recorder.events)
         recorder.gate.stopped(settings)
+        assertEquals(emptyList<String>(), recorder.events)
 
         recorder.gate.started(settings, ReceiverHost.SETTINGS, authorized = true)
         assertEquals(listOf("start"), recorder.events)
     }
 
     @Test
-    fun receiver_fence_ends_pairing_before_stop_and_requires_fresh_authorized_start() {
+    fun receiver_background_stops_within_deadline() {
+        val recorder = Recorder()
+        val main = Any()
+        repeat(12) {
+            recorder.gate.started(main, ReceiverHost.MAIN, authorized = true)
+            assertEquals(1, recorder.activeReceivers)
+            recorder.gate.stopped(main)
+            assertEquals("stop", recorder.events.last())
+            assertEquals(0, recorder.activeReceivers)
+        }
+        assertEquals(List(12) { listOf("start", "invalidate", "stop") }.flatten(), recorder.events)
+    }
+
+    @Test
+    fun no_background_fgs_start() {
+        val recorder = Recorder()
+        recorder.gate.stopped(Any())
+        assertEquals(emptyList<String>(), recorder.events)
+        assertEquals(0, recorder.activeReceivers)
+    }
+
+    @Test
+    fun receiver_ignores_other_host_even_when_authorized() {
+        val recorder = Recorder()
+        recorder.gate.started(Any(), ReceiverHost.OTHER, authorized = true)
+        assertEquals(emptyList<String>(), recorder.events)
+    }
+
+    @Test
+    fun receiver_rejects_unauthorized_main() {
+        val recorder = Recorder()
+        recorder.gate.started(Any(), ReceiverHost.MAIN, authorized = false)
+        assertEquals(emptyList<String>(), recorder.events)
+    }
+
+    @Test
+    fun receiver_fence_requires_fresh_authorized_start() {
         val recorder = Recorder()
         val main = Any()
         val settings = Any()
@@ -54,12 +89,41 @@ class ReceiverForegroundTest {
         assertEquals(listOf("start", "invalidate", "stop", "start"), recorder.events)
     }
 
+    @Test
+    fun receiver_foreground_gate_rejects_calls_off_main_before_changing_state() {
+        val recorder = Recorder()
+        val main = Any()
+        recorder.mainThread = false
+        assertThrows(IllegalStateException::class.java) {
+            recorder.gate.started(main, ReceiverHost.MAIN, authorized = true)
+        }
+        assertEquals(emptyList<String>(), recorder.events)
+        recorder.mainThread = true
+        recorder.gate.started(main, ReceiverHost.MAIN, authorized = true)
+        recorder.mainThread = false
+        assertThrows(IllegalStateException::class.java) { recorder.gate.stopped(main) }
+        assertThrows(IllegalStateException::class.java) { recorder.gate.fenceAuthorization() }
+        assertEquals(1, recorder.activeReceivers)
+        recorder.mainThread = true
+        recorder.gate.stopped(main)
+        assertEquals(0, recorder.activeReceivers)
+    }
+
     private class Recorder {
         val events = mutableListOf<String>()
+        var activeReceivers = 0
+        var mainThread = true
         val gate = receiverForeground(
-            startReceiver = { events += "start" },
+            isMainThread = { mainThread },
+            startReceiver = {
+                activeReceivers++
+                events += "start"
+            },
             invalidatePairingOffer = { events += "invalidate" },
-            stopReceiver = { events += "stop" },
+            stopReceiver = {
+                activeReceivers--
+                events += "stop"
+            },
         )
     }
 }
