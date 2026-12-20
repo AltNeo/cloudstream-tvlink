@@ -9,9 +9,15 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
 
+/**
+ * Persistent trust and identity state backed by [AtomicFile].
+ *
+ * Construction performs blocking file I/O and must run off the main thread.
+ */
 class TvLinkStateStore(
     private val directory: File,
     private val random: SecureRandom = SecureRandom(),
@@ -53,14 +59,20 @@ class TvLinkStateStore(
         }
     }
 
-    override fun forgetPeer(deviceId: String): Boolean = synchronized(lock) {
-        if (!trusted.containsKey(deviceId)) return false
-        val updated = LinkedHashMap(trusted)
-        updated.remove(deviceId)
-        persistTrust(updated)
-        trusted = updated
+    override fun forgetPeer(deviceId: String): Boolean {
+        synchronized(lock) {
+            if (!trusted.containsKey(deviceId)) return false
+            val updated = LinkedHashMap(trusted)
+            updated.remove(deviceId)
+            try {
+                persistTrust(updated)
+            } catch (_: IOException) {
+                return false
+            }
+            trusted = updated
+        }
         onSessionClose(deviceId)
-        true
+        return true
     }
 
     override val requiresRepair: Boolean
@@ -68,18 +80,30 @@ class TvLinkStateStore(
 
     private fun loadOrCreateIdentity() {
         val file = AtomicFile(File(directory, IDENTITY_FILE))
-        val bytes = readFile(file)
+        val hadFile = file.baseFile.exists()
+        val bytes = try {
+            readFile(file, IDENTITY_BYTES)
+        } catch (_: IOException) {
+            null
+        }
         val parsed = bytes?.let { parseIdentity(it) }
         if (parsed != null) {
-            privateKey = parsed
+            replacePrivateKey(parsed)
             deriveIdentity()
             return
         }
-        if (bytes != null) repairRequired = true
-        privateKey = ByteArray(KEY_SIZE).also { random.nextBytes(it) }
+        if (bytes != null || hadFile) repairRequired = true
+        val fresh = ByteArray(KEY_SIZE).also { random.nextBytes(it) }
+        replacePrivateKey(fresh)
         deriveIdentity()
         persistIdentity()
-        if (bytes != null) repairTrust()
+        if (bytes != null || hadFile) repairTrust()
+    }
+
+    private fun replacePrivateKey(key: ByteArray) {
+        val previous = privateKey
+        privateKey = key
+        if (previous !== key) previous.fill(0)
     }
 
     private fun deriveIdentity() {
@@ -90,17 +114,20 @@ class TvLinkStateStore(
     }
 
     private fun persistIdentity() {
-        val out = ByteArrayOutputStream()
-        DataOutputStream(out).use {
-            it.writeInt(IDENTITY_MAGIC)
-            it.writeInt(FORMAT_VERSION)
-            it.write(privateKey)
+        val bytes = ByteBuffer.allocate(IDENTITY_BYTES)
+            .putInt(IDENTITY_MAGIC)
+            .putInt(FORMAT_VERSION)
+            .put(privateKey)
+            .array()
+        try {
+            writeFile(AtomicFile(File(directory, IDENTITY_FILE)), bytes)
+        } finally {
+            bytes.fill(0)
         }
-        writeFile(AtomicFile(File(directory, IDENTITY_FILE)), out.toByteArray())
     }
 
     private fun parseIdentity(bytes: ByteArray): ByteArray? {
-        if (bytes.size != 8 + KEY_SIZE) return null
+        if (bytes.size != IDENTITY_BYTES) return null
         return try {
             val input = DataInputStream(ByteArrayInputStream(bytes))
             if (input.readInt() != IDENTITY_MAGIC) return null
@@ -113,12 +140,21 @@ class TvLinkStateStore(
 
     private fun loadTrust() {
         val file = AtomicFile(File(directory, TRUST_FILE))
-        val bytes = readFile(file) ?: return
+        val bytes = try {
+            readFile(file, TvLinkStateLimits.TRUST_FILE_BYTES)
+        } catch (_: IOException) {
+            repairTrustFailure()
+            return
+        } ?: return
         val parsed = parseTrust(bytes)
-        if (parsed != null) {
-            trusted = parsed
+        if (parsed == null) {
+            repairTrustFailure()
             return
         }
+        trusted = parsed
+    }
+
+    private fun repairTrustFailure() {
         repairRequired = true
         trusted = LinkedHashMap()
         repairTrust()
@@ -133,7 +169,7 @@ class TvLinkStateStore(
     }
 
     private fun persistTrust(entries: Map<String, TvLinkPeer>) {
-        require(entries.size <= MAX_ENTRIES) { "too many trusted peers" }
+        require(entries.size <= TvLinkStateLimits.MAX_PEERS) { "too many trusted peers" }
         entries.values.forEach(::validatePeer)
         val out = ByteArrayOutputStream()
         DataOutputStream(out).use { stream ->
@@ -175,23 +211,25 @@ class TvLinkStateStore(
             val storedKeyId = ByteArray(KEY_ID_SIZE).also { input.readFully(it) }
             if (!storedKeyId.contentEquals(keyId)) return null
             val count = input.readInt()
-            if (count < 0 || count > MAX_ENTRIES) return null
+            if (count < 0 || count > TvLinkStateLimits.MAX_PEERS) return null
             val result = LinkedHashMap<String, TvLinkPeer>()
             repeat(count) {
-                val deviceId = readString(input) ?: return null
-                val name = readString(input) ?: return null
+                val deviceId = readString(input, TvLinkStateLimits.ID_NAME_BYTES) ?: return null
+                val name = readString(input, TvLinkStateLimits.ID_NAME_BYTES) ?: return null
                 val keySize = input.readInt()
                 if (keySize != KEY_SIZE) return null
                 val staticKey = ByteArray(KEY_SIZE).also { input.readFully(it) }
                 val endpoint = if (input.readBoolean()) {
-                    readString(input) ?: return null
+                    readString(input, TvLinkStateLimits.ENDPOINT_BYTES) ?: return null
                 } else {
                     null
                 }
                 val grantCount = input.readInt()
-                if (grantCount < 0 || grantCount > MAX_GRANTS) return null
+                if (grantCount < 0 || grantCount > TvLinkStateLimits.MAX_GRANTS) return null
                 val grants = LinkedHashSet<String>()
-                repeat(grantCount) { grants += readString(input) ?: return null }
+                repeat(grantCount) {
+                    grants += readString(input, TvLinkStateLimits.GRANT_BYTES) ?: return null
+                }
                 result[deviceId] = TvLinkPeer(deviceId, name, staticKey, endpoint, grants)
             }
             if (input.read() != -1) return null
@@ -203,11 +241,31 @@ class TvLinkStateStore(
         }
     }
 
-    private fun readFile(file: AtomicFile): ByteArray? {
+    private fun readFile(file: AtomicFile, maxBytes: Int): ByteArray? {
         return try {
-            file.openRead().use { it.readBytes() }
-        } catch (_: FileNotFoundException) {
-            null
+            file.openRead().use { stream ->
+                val size = stream.channel.size()
+                if (size < 0 || size > maxBytes.toLong()) {
+                    throw IOException("state file exceeds its size limit")
+                }
+                val bytes = ByteArray(size.toInt())
+                var offset = 0
+                while (offset < bytes.size) {
+                    val read = stream.read(bytes, offset, bytes.size - offset)
+                    if (read <= 0) break
+                    offset += read
+                }
+                if (offset != bytes.size || stream.read() != -1) {
+                    throw IOException("state file size changed while reading")
+                }
+                bytes
+            }
+        } catch (error: FileNotFoundException) {
+            if (!file.baseFile.exists() && !File(file.baseFile.path + ".bak").exists()) {
+                null
+            } else {
+                throw error
+            }
         }
     }
 
@@ -224,11 +282,13 @@ class TvLinkStateStore(
 
     private fun validatePeer(peer: TvLinkPeer) {
         require(peer.staticPublicKey.size == KEY_SIZE) { "static public key must be 32 bytes" }
-        require(utf8Size(peer.deviceId) <= MAX_STRING_BYTES) { "device id too long" }
-        require(utf8Size(peer.name) <= MAX_STRING_BYTES) { "peer name too long" }
-        require(peer.endpoint == null || utf8Size(peer.endpoint) <= MAX_STRING_BYTES) { "endpoint too long" }
-        require(peer.grants.size <= MAX_GRANTS) { "too many grants" }
-        require(peer.grants.all { utf8Size(it) <= MAX_STRING_BYTES }) { "grant too long" }
+        require(utf8Size(peer.deviceId) <= TvLinkStateLimits.ID_NAME_BYTES) { "device id too long" }
+        require(utf8Size(peer.name) <= TvLinkStateLimits.ID_NAME_BYTES) { "peer name too long" }
+        require(peer.endpoint == null || utf8Size(peer.endpoint) <= TvLinkStateLimits.ENDPOINT_BYTES) {
+            "endpoint too long"
+        }
+        require(peer.grants.size <= TvLinkStateLimits.MAX_GRANTS) { "too many grants" }
+        require(peer.grants.all { utf8Size(it) <= TvLinkStateLimits.GRANT_BYTES }) { "grant too long" }
     }
 
     private fun utf8Size(value: String): Int = value.toByteArray(Charsets.UTF_8).size
@@ -239,9 +299,9 @@ class TvLinkStateStore(
         stream.write(encoded)
     }
 
-    private fun readString(input: DataInputStream): String? {
+    private fun readString(input: DataInputStream, maxBytes: Int): String? {
         val size = input.readInt()
-        if (size < 0 || size > MAX_STRING_BYTES) return null
+        if (size < 0 || size > maxBytes) return null
         val bytes = ByteArray(size)
         input.readFully(bytes)
         return String(bytes, Charsets.UTF_8)
@@ -261,11 +321,9 @@ class TvLinkStateStore(
         private const val KEY_SIZE = 32
         private const val KEY_ID_SIZE = 16
         private const val DIGEST_SIZE = 32
+        private const val IDENTITY_BYTES = 8 + KEY_SIZE
         private const val FORMAT_VERSION = 1
         private const val IDENTITY_MAGIC = 0x54564931
         private const val TRUST_MAGIC = 0x54565431
-        private const val MAX_ENTRIES = 4096
-        private const val MAX_GRANTS = 64
-        private const val MAX_STRING_BYTES = 65536
     }
 }
