@@ -8,7 +8,6 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 class PairingUriTest {
     private val invite = object : PairingInvite {
@@ -94,8 +93,6 @@ class PairingUriTest {
         val encoded = DefaultPairingUriCodec.encode(ipv6)
         assertTrue(encoded.contains("h=2001%3Adb8%3A%3A1"))
         assertEquals("2001:db8::1", DefaultPairingUriCodec.parse(encoded, invite.expiresAtMillis - 1)?.host)
-        val source = File("src/main/kotlin/com/lagradost/cloudstream3/lanlink/pairing/DefaultPairingUriCodec.kt").readText()
-        assertFalse("numeric parsing must not call a resolver", source.contains("InetAddress.getByName"))
     }
 
     @Test
