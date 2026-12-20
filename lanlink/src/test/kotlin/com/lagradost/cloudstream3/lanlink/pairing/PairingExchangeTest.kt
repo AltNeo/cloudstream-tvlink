@@ -25,12 +25,16 @@ class PairingExchangeTest {
         val tv = DefaultTvPairingExchange(source(tvKey), offer.token, window)
         val response = tv.respond(phone.firstMessage())
         val phoneStep = phone.finish(response)
-        val phonePublic = tv.finish(phoneStep.finalMessage)
+        val tvStep = tv.finish(phoneStep.finalMessage)
         assertArrayEquals(QualifiedIdentityPublicKey.publicKey(tvKey), phoneStep.tvStaticKey)
-        assertArrayEquals(QualifiedIdentityPublicKey.publicKey(phoneKey), phonePublic)
+        assertArrayEquals(QualifiedIdentityPublicKey.publicKey(phoneKey), tvStep.phoneStaticKey)
+        val acknowledgement = byteArrayOf(1, 2, 3)
+        assertArrayEquals(acknowledgement, phoneStep.transport.readMessage(tvStep.transport.writeMessage(acknowledgement)))
         assertNull(window.redeem(offer.token))
         phone.close()
         tv.close()
+        phoneStep.transport.close()
+        tvStep.transport.close()
     }
 
     @Test
@@ -43,9 +47,11 @@ class PairingExchangeTest {
         val tv2 = DefaultTvPairingExchange(source(tvKey), offer.token, window)
         val response1 = tv1.respond(phone1.firstMessage())
         val response2 = tv2.respond(phone2.firstMessage())
-        tv1.finish(phone1.finish(response1).finalMessage)
-        val replay = phone2.finish(response2).finalMessage
-        assertThrows(NoiseException::class.java) { tv2.finish(replay) }
+        val first = phone1.finish(response1)
+        val accepted = tv1.finish(first.finalMessage)
+        val replay = phone2.finish(response2)
+        assertThrows(NoiseException::class.java) { tv2.finish(replay.finalMessage) }
+        first.transport.close(); accepted.transport.close(); replay.transport.close()
         phone1.close(); phone2.close(); tv1.close(); tv2.close()
     }
 
