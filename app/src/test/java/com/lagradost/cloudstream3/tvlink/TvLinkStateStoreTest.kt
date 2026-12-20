@@ -17,6 +17,20 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class TvLinkStateStoreTest {
     @Test
+    fun modified_trust_bytes_require_repair() {
+        val directory = Files.createTempDirectory("tvlink-state").toFile()
+        val store = TvLinkStateStore(directory, SyntheticRandom(16))
+        store.trustPeer(TvLinkPeer("tv-1", "Living Room TV", ByteArray(32) { 1 }))
+        val file = File(directory, TvLinkStateStore.TRUST_FILE)
+        val bytes = file.readBytes()
+        bytes[bytes.lastIndex] = (bytes.last().toInt() xor 1).toByte()
+        file.writeBytes(bytes)
+        val reopened = TvLinkStateStore(directory, SyntheticRandom(17))
+        assertTrue(reopened.requiresRepair)
+        assertTrue(reopened.peers().isEmpty())
+    }
+
+    @Test
     fun oversized_peer_fields_are_rejected_without_losing_trust() {
         val directory = Files.createTempDirectory("tvlink-state").toFile()
         val store = TvLinkStateStore(directory, SyntheticRandom(14))
