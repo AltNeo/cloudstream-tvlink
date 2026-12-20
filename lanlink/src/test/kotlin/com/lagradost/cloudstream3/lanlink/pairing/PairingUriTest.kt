@@ -5,7 +5,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class PairingUriTest {
     private val invite = object : PairingInvite {
@@ -15,6 +18,7 @@ class PairingUriTest {
         override val secret = ByteArray(32) { (it + 3).toByte() }
         override val expiresAtMillis = 1_800_000_060_000L
         override val name = "Living Room TV"
+        override fun close() = Unit
     }
 
     @Test
@@ -32,6 +36,11 @@ class PairingUriTest {
         decoded.secret.fill(0)
         assertArrayEquals(expected, decoded.secret)
         assertFalse(decoded.toString().contains(encoded))
+        assertFalse(decoded.toString().contains(hex(invite.secret)))
+        assertFalse(decoded.toString().contains(hex(invite.keyId)))
+        assertFalse(decoded.toString().contains(invite.host))
+        decoded.close()
+        assertTrue(decoded.secret.all { it == 0.toByte() })
         val ipv6 = object : PairingInvite by invite { override val host = "2001:db8::1" }
         val ipv6Decoded = DefaultPairingUriCodec.parse(DefaultPairingUriCodec.encode(ipv6), invite.expiresAtMillis - 1)
         assertEquals(ipv6.host, ipv6Decoded?.host)
@@ -47,4 +56,52 @@ class PairingUriTest {
         assertNull(DefaultPairingUriCodec.parse(encoded.replace("p=46910", "p=0"), now))
         assertNull(DefaultPairingUriCodec.parse("not a pairing invitation", now))
     }
+
+    @Test
+    fun pairing_uri_rejects_malformed_fields_and_unsafe_names() {
+        val encoded = DefaultPairingUriCodec.encode(invite)
+        val now = invite.expiresAtMillis - 1
+        assertNull(DefaultPairingUriCodec.parse(encoded + "&extra=value", now))
+        assertNull(DefaultPairingUriCodec.parse(encoded + "#fragment", now))
+        assertNull(DefaultPairingUriCodec.parse(encoded + "?extra", now))
+        assertNull(DefaultPairingUriCodec.parse(change(encoded, "psk") { it.uppercase() }, now))
+        assertNull(DefaultPairingUriCodec.parse(change(encoded, "psk") { it.dropLast(2) }, now))
+        assertNull(DefaultPairingUriCodec.parse(encoded.split('&').filterNot { it.startsWith("kid=") }.joinToString("&"), now))
+        assertNull(DefaultPairingUriCodec.parse(change(encoded, "h") { "tv.example" }, now))
+        assertNull(DefaultPairingUriCodec.parse(change(encoded, "h") { "192.00.2.10" }, now))
+        assertNull(DefaultPairingUriCodec.parse(change(encoded, "h") { "%5B2001%3Adb8%3A%3A1%5D" }, now))
+        assertNull(DefaultPairingUriCodec.parse(change(encoded, "h") { "2001%3Adb8%3A%3A%3A1" }, now))
+        assertNull(DefaultPairingUriCodec.parse(change(encoded, "n") { "" }, now))
+        assertNull(DefaultPairingUriCodec.parse(change(encoded, "n") { "%FF" }, now))
+        assertNull(DefaultPairingUriCodec.parse(change(encoded, "n") { "%0A" }, now))
+        assertNull(DefaultPairingUriCodec.parse(change(encoded, "n") { "%E2%80%AE" }, now))
+    }
+
+    @Test
+    fun pairing_uri_enforces_length_and_ttl_before_decoding() {
+        val encoded = DefaultPairingUriCodec.encode(invite)
+        val now = invite.expiresAtMillis - 1
+        assertNull(DefaultPairingUriCodec.parse(change(encoded, "n") { "x".repeat(513) }, now))
+        assertNull(DefaultPairingUriCodec.parse(change(encoded, "n") { "x".repeat(65) }, now))
+        assertNull(DefaultPairingUriCodec.parse(encoded, invite.expiresAtMillis - 300_001))
+        val longName = object : PairingInvite by invite { override val name = "x".repeat(65) }
+        assertThrows(IllegalArgumentException::class.java) { DefaultPairingUriCodec.encode(longName) }
+    }
+
+    @Test
+    fun pairing_uri_canonicalizes_ipv6_without_dns() {
+        val ipv6 = object : PairingInvite by invite { override val host = "2001:0DB8:0:0:0:0:0:1" }
+        val encoded = DefaultPairingUriCodec.encode(ipv6)
+        assertEquals("2001:db8::1", DefaultPairingUriCodec.parse(encoded, invite.expiresAtMillis - 1)?.host)
+        val source = File("src/main/kotlin/com/lagradost/cloudstream3/lanlink/pairing/DefaultPairingUriCodec.kt").readText()
+        assertFalse("numeric parsing must not call a resolver", source.contains("InetAddress.getByName"))
+    }
+
+    private fun change(uri: String, field: String, update: (String) -> String): String =
+        uri.split('&').joinToString("&") { part ->
+            val prefix = "$field="
+            if (part.startsWith(prefix)) prefix + update(part.removePrefix(prefix)) else part
+        }
+
+    private fun hex(value: ByteArray): String = value.joinToString("") { "%02x".format(it.toInt() and 255) }
 }

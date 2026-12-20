@@ -25,6 +25,8 @@ object DefaultPairingUriCodec : PairingUriCodec {
         override val secret: ByteArray
             get() = secretBytes.copyOf()
 
+        override fun close(): Unit = throw NotImplementedError("TVLINK-RED:pairing_uri_round_trip")
+
         override fun toString(): String = "PairingInvite(redacted)"
     }
 
