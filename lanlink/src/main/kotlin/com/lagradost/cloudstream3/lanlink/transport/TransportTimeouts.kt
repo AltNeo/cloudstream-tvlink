@@ -1,5 +1,6 @@
 package com.lagradost.cloudstream3.lanlink.transport
 
+import java.util.concurrent.TimeUnit
+
 /** One budget shared by TCP establishment and the authenticated handshake. */
-val TRANSPORT_HANDSHAKE_TIMEOUT_NANOS: Long
-    get() = throw NotImplementedError("TVLINK-RED:tcp_and_lanlink_share_handshake_budget")
+val TRANSPORT_HANDSHAKE_TIMEOUT_NANOS: Long = TimeUnit.SECONDS.toNanos(5)

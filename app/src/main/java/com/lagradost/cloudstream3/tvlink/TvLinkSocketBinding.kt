@@ -4,8 +4,10 @@ import com.lagradost.cloudstream3.lanlink.transport.FrameCodec
 import com.lagradost.cloudstream3.lanlink.transport.FrameSink
 import com.lagradost.cloudstream3.lanlink.transport.TimedFrameSource
 import com.lagradost.cloudstream3.lanlink.transport.TimedInboundTransport
+import com.lagradost.cloudstream3.lanlink.transport.TRANSPORT_HANDSHAKE_TIMEOUT_NANOS
 import com.lagradost.cloudstream3.lanlink.transport.TransportDeadlineScheduler
 import com.lagradost.cloudstream3.lanlink.transport.timedInboundTransport
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -13,8 +15,6 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
-
-private const val HANDSHAKE_TIMEOUT_NANOS = 5_000_000_000L
 
 /** Never call on the main thread. Connecting consumes the handshake budget. */
 internal fun connectTvLinkSocket(
@@ -26,12 +26,12 @@ internal fun connectTvLinkSocket(
     val startedAtNanos = scheduler.nowNanos()
     val socket = socketFactory()
     try {
-        val remainingNanos = startedAtNanos + HANDSHAKE_TIMEOUT_NANOS - scheduler.nowNanos()
+        val remainingNanos = startedAtNanos + TRANSPORT_HANDSHAKE_TIMEOUT_NANOS - scheduler.nowNanos()
         if (remainingNanos <= 0L) {
             throw SocketTimeoutException("TV Link connect budget exhausted")
         }
         val timeoutMillis = ((remainingNanos + 999_999L) / 1_000_000L)
-            .coerceIn(1L, 5_000L)
+            .coerceIn(1L, TRANSPORT_HANDSHAKE_TIMEOUT_NANOS / 1_000_000L)
             .toInt()
         socket.connect(InetSocketAddress(address, port), timeoutMillis)
         return adoptTvLinkSocket(socket, scheduler, startedAtNanos)
@@ -101,11 +101,20 @@ private class TvLinkSocketBinding(
             if (closed || transport.end != null) {
                 throw IOException("TV Link socket is closed")
             }
-            val output = socket.getOutputStream()
+            val frame = ByteArrayOutputStream()
             FrameCodec.write(FrameSink { source, offset, length ->
-                output.write(source, offset, length)
+                frame.write(source, offset, length)
                 length
             }, payload)
+            try {
+                val output = socket.getOutputStream()
+                output.write(frame.toByteArray())
+                output.flush()
+            } catch (failure: IOException) {
+                closed = true
+                transport.cancel()
+                throw failure
+            }
         }
     }
 
