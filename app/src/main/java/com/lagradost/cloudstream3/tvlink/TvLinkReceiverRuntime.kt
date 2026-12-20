@@ -4,7 +4,9 @@ import android.os.Build
 import com.lagradost.cloudstream3.BuildConfig
 import com.lagradost.cloudstream3.lanlink.noise.NoiseRole
 import com.lagradost.cloudstream3.lanlink.noise.NoiseTransport
+import com.lagradost.cloudstream3.lanlink.pairing.DefaultPairingUriCodec
 import com.lagradost.cloudstream3.lanlink.pairing.DefaultTvPairingExchange
+import com.lagradost.cloudstream3.lanlink.pairing.PairingInvite
 import com.lagradost.cloudstream3.lanlink.pairing.PairingHandshakeSource
 import com.lagradost.cloudstream3.lanlink.pairing.PairingOffer
 import com.lagradost.cloudstream3.lanlink.pairing.PairingWindow
@@ -40,6 +42,7 @@ internal class TvLinkReceiverRuntime(
     private var alarms: Timer? = null
     private var listener: TvLinkReceiverListener? = null
     private var currentOffer: ByteArray? = null
+    private var pairingScreenVisible = false
     private val transports = HashSet<NoiseTransport>()
     private val sockets = HashSet<TvLinkSocket>()
 
@@ -59,16 +62,90 @@ internal class TvLinkReceiverRuntime(
         }
     }
 
-    fun setPairingScreenVisible(visible: Boolean) = Unit
+    fun setPairingScreenVisible(visible: Boolean) {
+        val revoke = synchronized(lock) {
+            pairingScreenVisible = visible
+            if (!visible) {
+                invalidateOfferLocked()
+                true
+            } else {
+                false
+            }
+        }
+        if (revoke) pairingWindow.close()
+    }
 
-    fun issuePairingOffer(): PairingOffer? = null
+    fun issuePairingOffer(): PairingOffer? {
+        synchronized(lock) {
+            if (!active || !pairingScreenVisible || authorization.current() == null) {
+                invalidateOfferLocked()
+                pairingWindow.close()
+                return null
+            }
+        }
+        val offer = pairingWindow.issue()
+        val keep = synchronized(lock) {
+            if (!active || !pairingScreenVisible || authorization.current() == null) {
+                false
+            } else {
+                invalidateOfferLocked()
+                currentOffer = offer.token
+                true
+            }
+        }
+        if (!keep) {
+            pairingWindow.close()
+            return null
+        }
+        return offer
+    }
+
+    fun issuePairingUri(): String? {
+        val offer = issuePairingOffer() ?: return null
+        val tokenBytes = offer.token
+        val keyIdBytes = state.localKeyId()
+        val hostValue = try {
+            chooseLanAddress().hostAddress
+        } catch (_: Exception) {
+            null
+        }
+        val portValue = synchronized(lock) { listener?.localPort } ?: DEFAULT_PORT
+        val hostAddressValue = hostValue?.takeIf { it.isNotBlank() }
+        if (hostAddressValue == null || portValue !in 1..65535) {
+            invalidateOffer()
+            tokenBytes.fill(0)
+            keyIdBytes.fill(0)
+            return null
+        }
+        val hostAddress: String = hostAddressValue
+        val invite = object : PairingInvite {
+            override val host = hostAddress
+            override val port = portValue
+            override val keyId = keyIdBytes
+            override val secret = tokenBytes
+            override val expiresAtMillis = offer.expiresAtMillis
+            override val name = Build.MODEL?.takeIf { it.isNotBlank() } ?: "TV"
+            override fun close() {
+                tokenBytes.fill(0)
+                keyIdBytes.fill(0)
+            }
+        }
+        return try {
+            DefaultPairingUriCodec.encode(invite)
+        } catch (_: Exception) {
+            invalidateOffer()
+            null
+        } finally {
+            invite.close()
+        }
+    }
 
     fun start() {
         synchronized(lock) {
             if (active) return
             active = true
-            val offer = pairingWindow.issue()
-            currentOffer = offer.token
+            invalidateOfferLocked()
+            pairingWindow.close()
             val nextAcceptor = Executors.newSingleThreadExecutor()
             val nextWorkers = Executors.newFixedThreadPool(WORKER_THREADS)
             acceptor = nextAcceptor
@@ -106,7 +183,15 @@ internal class TvLinkReceiverRuntime(
                 false
             }
         }
-        if (run) bound.runListener() else bound.close()
+        if (!run) {
+            bound.close()
+            return
+        }
+        bound.runListener()
+        val exitedCurrentListener = synchronized(lock) {
+            active && acceptor === owner && listener === bound
+        }
+        if (exitedCurrentListener) stopReceiver()
     }
 
     private fun handleConnection(socket: TvLinkSocket) {
@@ -282,6 +367,7 @@ internal class TvLinkReceiverRuntime(
         val ownedAlarms: Timer?
         synchronized(lock) {
             active = false
+            pairingScreenVisible = false
             ownedListener = listener
             listener = null
             ownedSockets = sockets.toList()
