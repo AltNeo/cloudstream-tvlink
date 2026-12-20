@@ -26,6 +26,7 @@ internal object TvLinkReceiverBridge {
     private var serviceOwner: Any? = null
     private var runtimeOwner: Any? = null
     private var desired = false
+    private var pairingScreenVisible = false
     private val pairingWindow = PairingWindow()
 
     @Volatile
@@ -74,6 +75,25 @@ internal object TvLinkReceiverBridge {
         runtime?.invalidateOffer()
     }
 
+    fun setPairingScreenVisible(visible: Boolean) {
+        pairingScreenVisible = visible
+        val current = runtime
+        if (visible) {
+            current?.setPairingScreenVisible(true)
+        } else {
+            current?.setPairingScreenVisible(false)
+            pairingWindow.close()
+        }
+    }
+
+    fun issuePairingOfferUri(): String? {
+        val owner = runtimeOwner ?: return null
+        if (serviceOwner !== owner) return null
+        val current = runtime ?: return null
+        if (!isCurrentRuntime(owner, current)) return null
+        return current.issuePairingUri()
+    }
+
     private fun startServiceIfReady() {
         val context = appContext ?: return
         if (!desired || state == null || noise == null || authorization?.current() == null) return
@@ -105,6 +125,7 @@ internal object TvLinkReceiverBridge {
             stopReceiver = stopReceiver,
             publishError = publishError,
         )
+        created.setPairingScreenVisible(pairingScreenVisible)
         serviceOwner = owner
         runtimeOwner = owner
         runtime = created
@@ -144,6 +165,7 @@ internal object TvLinkReceiverBridge {
 class TvLinkService : Service() {
     private var runtime: TvLinkReceiverRuntime? = null
     private var failurePending = false
+    private var failureSource: TvLinkReceiverRuntime? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate() {
@@ -157,16 +179,37 @@ class TvLinkService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        if (runtime == null) {
-            runtime = TvLinkReceiverBridge.createRuntime(
-                owner = this,
-                stopReceiver = ::stopReceiver,
-                publishError = ::publishError,
-            )
-        }
-        failurePending = false
-        runtime?.start()
+        val started = startReceiverServiceRuntime(
+            create = ::createOwnedRuntime,
+            start = { instance ->
+                failurePending = false
+                failureSource = null
+                instance.start()
+            },
+            stopService = {
+                TvLinkReceiverBridge.requestStopForService(this, this)
+                stopSelf()
+            },
+            publishError = { failure ->
+                TvLinkReceiverBridge.publishError(failure)
+                stopSelf()
+            },
+        )
+        if (started == null) return START_NOT_STICKY
         return START_NOT_STICKY
+    }
+
+    private fun createOwnedRuntime(): TvLinkReceiverRuntime? {
+        runtime?.let { return it }
+        val holder = arrayOfNulls<TvLinkReceiverRuntime>(1)
+        val created = TvLinkReceiverBridge.createRuntime(
+            owner = this,
+            stopReceiver = { holder[0]?.let(::stopReceiver) },
+            publishError = { failure -> holder[0]?.let { publishError(it, failure) } },
+        ) ?: return null
+        holder[0] = created
+        runtime = created
+        return created
     }
 
     private fun onMain(action: () -> Unit) {
@@ -177,23 +220,29 @@ class TvLinkService : Service() {
         }
     }
 
-    private fun stopReceiver() = onMain {
+    private fun stopReceiver(instance: TvLinkReceiverRuntime) = onMain {
         if (!TvLinkReceiverBridge.isCurrentService(this)) return@onMain
-        val current = runtime
-        if (current == null || !TvLinkReceiverBridge.isCurrentRuntime(this, current)) {
+        if (runtime !== instance || !TvLinkReceiverBridge.isCurrentRuntime(this, instance)) {
             return@onMain
         }
         runtime = null
-        current.stop()
-        TvLinkReceiverBridge.onRuntimeStopped(this, current)
+        instance.stop()
+        TvLinkReceiverBridge.onRuntimeStopped(this, instance)
         failurePending = true
+        failureSource = instance
         TvLinkReceiverBridge.requestStopForService(this, this)
         stopSelf()
     }
 
-    private fun publishError(failure: IOException) = onMain {
-        if (!TvLinkReceiverBridge.isCurrentService(this) || !failurePending) return@onMain
+    private fun publishError(instance: TvLinkReceiverRuntime, failure: IOException) = onMain {
+        if (!TvLinkReceiverBridge.isCurrentService(this) ||
+            !failurePending ||
+            failureSource !== instance
+        ) {
+            return@onMain
+        }
         failurePending = false
+        failureSource = null
         TvLinkReceiverBridge.publishError(failure)
         stopSelf()
     }
@@ -201,6 +250,8 @@ class TvLinkService : Service() {
     override fun onDestroy() {
         val current = runtime
         runtime = null
+        failurePending = false
+        failureSource = null
         current?.stop()
         TvLinkReceiverBridge.onRuntimeStopped(this, current)
         TvLinkReceiverBridge.detachService(this, current)

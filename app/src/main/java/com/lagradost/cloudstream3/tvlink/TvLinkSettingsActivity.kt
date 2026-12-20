@@ -20,16 +20,34 @@ import com.mihon.presentation.settings.SearchableSettings
 import com.mihon.presentation.settings.widget.TextPreferenceWidget
 
 class TvLinkSettingsActivity : ComponentActivity() {
+    private var tvRole = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         updateTv()
         TvLink.attach(this)
         val role = if (isLayout(TV)) TvLinkUiRole.TV else TvLinkUiRole.PHONE
+        tvRole = role == TvLinkUiRole.TV
         setContent {
             CloudStreamThemeAppSettings {
                 TvLinkSettingsRoute(role = role)
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (tvRole) TvLinkReceiverBridge.setPairingScreenVisible(true)
+    }
+
+    override fun onStop() {
+        if (tvRole) TvLinkReceiverBridge.setPairingScreenVisible(false)
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        if (tvRole) TvLinkReceiverBridge.setPairingScreenVisible(false)
+        super.onDestroy()
     }
 }
 
@@ -58,13 +76,26 @@ internal fun TvLinkSettingsRoute(
         dispatch = { event ->
             val update = reducer.reduce(state, event)
             state = update.state
-            update.effect?.let(onEffect)
+            update.effect?.let { effect ->
+                onEffect(effect)
+                if (effect is TvLinkUiEffect.RequestQr) {
+                    val issued = TvLinkRuntimeEffects.issueQr(effect.generation)
+                    if (issued != null) {
+                        state = reducer.reduce(state, issued).state
+                    }
+                }
+            }
         },
     )
 }
 
 internal object TvLinkRuntimeEffects {
     fun handle(effect: TvLinkUiEffect) {
-        // Narrow seam for later QR, pairing and reconnect runtime effects.
+        // The settings route handles RequestQr and dispatches QrIssued itself.
+    }
+
+    fun issueQr(generation: Int): TvLinkUiEvent? {
+        val uri = TvLinkReceiverBridge.issuePairingOfferUri() ?: return null
+        return TvLinkUiEvent.QrIssued(generation, TvLinkQrPayload(uri))
     }
 }
