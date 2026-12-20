@@ -2,7 +2,6 @@ package com.lagradost.cloudstream3.lanlink.transport
 
 import kotlin.concurrent.withLock
 
-private const val HANDSHAKE_TIMEOUT_NANOS = 5_000_000_000L
 private const val IDLE_TIMEOUT_NANOS = 45_000_000_000L
 
 internal fun createTimedInboundTransport(
@@ -16,7 +15,7 @@ private class TimedInboundTransportImpl(
     private val scheduler: TransportDeadlineScheduler,
     startedAtNanos: Long,
 ) : InboundTransportCore(timedSource), TimedInboundTransport {
-    private val handshakeDeadlineNanos = startedAtNanos + HANDSHAKE_TIMEOUT_NANOS
+    private val handshakeDeadlineNanos = startedAtNanos + TRANSPORT_HANDSHAKE_TIMEOUT_NANOS
 
     private var handshakeCompleted = false
     private var activeDeadlineNanos = handshakeDeadlineNanos
