@@ -1,4 +1,17 @@
 {
   "version": 1,
-  "entries": []
+  "entries": [
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/DiscoveryEndpointHintsTest.kt",
+      "id": "discovery_hints_replace_and_deduplicate_resolutions",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/DiscoveryEndpointHintsTest.kt",
+      "id": "discovery_hints_evict_old_services_when_bound_is_reached",
+      "scope": "app-tvlink"
+    }
+  ]
 }
