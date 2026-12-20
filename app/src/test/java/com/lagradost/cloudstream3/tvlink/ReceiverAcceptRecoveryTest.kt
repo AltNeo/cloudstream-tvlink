@@ -5,9 +5,12 @@ import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
@@ -53,12 +56,18 @@ class ReceiverAcceptRecoveryTest {
         val scheduler = object : TransportDeadlineScheduler by SocketTestScheduler() {
             override fun nowNanos(): Long = throw failure
         }
+        val reported = mutableListOf<IOException>()
         bindTvLinkReceiver(
             { loopback }, 0, scheduler = scheduler, executor = unusedExecutor,
             allowLoopbackForTest = true, serverFactory = { server },
+            onAcceptFailure = {
+                assertTrue(raw.isClosed)
+                assertTrue(server.isClosed)
+                reported.add(it)
+            },
         ) {}.use { listener ->
-            assertSame(failure, assertThrows(IllegalStateException::class.java, listener::runListener))
-            assertTrue(raw.isClosed)
+            runBounded(listener::runListener)
+            assertSame(failure, reported.single().cause)
         }
     }
 
@@ -76,6 +85,112 @@ class ReceiverAcceptRecoveryTest {
         }
     }
 
+    @Test
+    fun receiver_interrupted_backoff_closes_then_reports_and_restores_interrupt() {
+        val firstAccept = CountDownLatch(1)
+        val server = ScriptedServer(listOf(IOException("Accept failed")), firstAccept)
+        val reported = AtomicReference<IOException>()
+        val restoredInterrupt = AtomicBoolean()
+        val callbackInterrupt = AtomicBoolean()
+        bindTvLinkReceiver(
+            { loopback }, 0, scheduler = SocketTestScheduler(), executor = unusedExecutor,
+            allowLoopbackForTest = true, serverFactory = { server }, retryDelaysForTest = listOf(10_000L),
+            onAcceptFailure = {
+                assertTrue(server.isClosed)
+                callbackInterrupt.set(Thread.currentThread().isInterrupted)
+                reported.set(it)
+            },
+        ) {}.use { listener ->
+            val thread = Thread {
+                listener.runListener()
+                restoredInterrupt.set(Thread.currentThread().isInterrupted)
+            }
+            thread.start()
+            try {
+                awaitBackoff(firstAccept, thread)
+                thread.interrupt()
+                thread.join(2_000)
+                assertFalse(thread.isAlive)
+                assertTrue(reported.get()?.cause is InterruptedException)
+                assertFalse(callbackInterrupt.get())
+                assertTrue(restoredInterrupt.get())
+            } finally {
+                listener.close()
+                thread.interrupt()
+                thread.join(2_000)
+            }
+        }
+    }
+
+    @Test
+    fun receiver_close_wakes_default_backoff_without_reporting_failure() {
+        val firstAccept = CountDownLatch(1)
+        val server = ScriptedServer(listOf(IOException("Accept failed")), firstAccept)
+        val reported = AtomicReference<IOException>()
+        bindTvLinkReceiver(
+            { loopback }, 0, scheduler = SocketTestScheduler(), executor = unusedExecutor,
+            allowLoopbackForTest = true, serverFactory = { server }, retryDelaysForTest = listOf(10_000L),
+            onAcceptFailure = { reported.set(it) },
+        ) {}.use { listener ->
+            val thread = Thread(listener::runListener)
+            thread.start()
+            try {
+                awaitBackoff(firstAccept, thread)
+                thread.join(150)
+                assertEquals(Thread.State.TIMED_WAITING, thread.state)
+                listener.close()
+                thread.join(2_000)
+                assertFalse(thread.isAlive)
+                assertEquals(null, reported.get())
+                assertEquals(1, server.attempts)
+            } finally {
+                listener.close()
+                thread.interrupt()
+                thread.join(2_000)
+            }
+        }
+    }
+
+    @Test
+    fun receiver_rejects_inline_executor_before_invoking_session_handler() {
+        val raw = Socket()
+        val server = ScriptedServer(listOf(raw) + List(6) { IOException("Accept failed") })
+        var handlers = 0
+        bindTvLinkReceiver(
+            { loopback }, 0, scheduler = SocketTestScheduler(), executor = Executor { it.run() },
+            adopt = { _, _, _ -> stubSocket },
+            allowLoopbackForTest = true, serverFactory = { server },
+            awaitAcceptRetry = {}, onAcceptFailure = {},
+        ) { handlers++ }.use { listener ->
+            runBounded(listener::runListener)
+            assertEquals(0, handlers)
+            assertTrue(raw.isClosed)
+        }
+    }
+
+    @Test
+    fun receiver_service_failure_stops_before_publishing_error() {
+        val events = mutableListOf<String>()
+        val failure = IOException("Receiver failed")
+        receiverServiceFailureHandler(
+            stopReceiver = { events.add("stop") },
+            publishError = {
+                assertSame(failure, it)
+                events.add("error")
+            },
+        )(failure)
+        assertEquals(listOf("stop", "error"), events)
+    }
+
+    private fun awaitBackoff(accepted: CountDownLatch, thread: Thread) {
+        assertTrue(accepted.await(2, TimeUnit.SECONDS))
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        while (thread.isAlive && thread.state != Thread.State.TIMED_WAITING && System.nanoTime() < deadline) {
+            Thread.sleep(1)
+        }
+        assertEquals(Thread.State.TIMED_WAITING, thread.state)
+    }
+
     private fun runBounded(action: () -> Unit) {
         val thread = Executors.newSingleThreadExecutor()
         try {
@@ -85,12 +200,13 @@ class ReceiverAcceptRecoveryTest {
         }
     }
 
-    private class ScriptedServer(private val script: List<Any>) : ServerSocket() {
+    private class ScriptedServer(private val script: List<Any>, private val firstAccept: CountDownLatch? = null) : ServerSocket() {
         var attempts = 0
             private set
 
         override fun accept(): Socket {
             check(!isClosed)
+            firstAccept?.countDown()
             return when (val next = script.getOrNull(attempts++)) {
                 is IOException -> throw next
                 is Socket -> next

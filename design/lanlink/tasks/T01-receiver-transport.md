@@ -23,3 +23,11 @@ Registered listener tests are `receiver_bounds_pending_connections`, `receiver_c
 While open, retry an accept IOException after 25, 50, 100, 100 and 100 ms for the first five consecutive failures. An accepted socket resets the count. On the sixth consecutive failure close the listener and all owned sockets, then report the original failure once through the failure callback. A close-induced exception ends quietly. Closing wakes the production backoff without waiting for another accept.
 
 Close a newly accepted raw socket if reading the clock fails before adoption. The supplied executor must dispatch asynchronously. An interrupted close may return before in-flight admissions settle. Require a site-local, non-loopback bind address in production. Only explicit loopback test fixtures may opt into loopback.
+
+<a id="receiver-terminal-failure"></a>
+
+### Receiver terminal failure and shutdown
+
+After a clock failure on an accepted socket, close that raw socket, settle its admission, close the listener and all owned sockets, then report the cause through the accept failure callback. An interrupt during retry wait follows the same shutdown and reporting path, then restores the interrupt flag. A normal close wakes the default retry wait and ends quietly. Reject inline executor tasks before running the session callback and close the rejected socket.
+
+The service-facing listener binding passes its own explicit failure callback. It requests receiver stop before publishing the failure to the service's error sink. P0.4c.2 owns attaching that binding and sink to the Android foreground service.
