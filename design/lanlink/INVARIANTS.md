@@ -23,3 +23,4 @@ Record one line per invariant with the executable guard that enforces it.
 - Failed forget preserves trust; its close callback runs outside the store lock. Guarded by `failed_forget_keeps_peer_and_returns_false` and `forget_callback_runs_outside_store_lock`.
 - Identity replacement clears old owned key bytes; peer text limits use UTF-8 bytes. Guarded by `replacing_identity_clears_old_private_key` and `peer_text_limits_use_utf8_bytes`.
 - Discovery resolves are serial before API 34 and capped at eight thereafter. Guarded by `nsd_serial_resolves_pre34` and `nsd_modern_resolves_are_bounded`.
+- QR issuance alone never marks pairing ready. Guarded by `tv_pairing_qr_state`.
