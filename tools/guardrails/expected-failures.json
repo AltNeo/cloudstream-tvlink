@@ -1,4 +1,17 @@
 {
   "version": 1,
-  "entries": []
+  "entries": [
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverDispatchAuthorizationTest.kt",
+      "id": "receiver_dispatch_rejects_unauthenticated_session",
+      "scope": "app-tvlink"
+    },
+    {
+      "suite": "tvlink-app-unit",
+      "path": "app/src/test/java/com/lagradost/cloudstream3/tvlink/ReceiverDispatchAuthorizationTest.kt",
+      "id": "receiver_dispatch_rejects_session_after_account_fence",
+      "scope": "app-tvlink"
+    }
+  ]
 }
