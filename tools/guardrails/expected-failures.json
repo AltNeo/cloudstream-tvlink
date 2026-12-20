@@ -1,4 +1,35 @@
 {
   "version": 1,
-  "entries": []
+  "entries": [
+    {
+      "suite": "guardrails-unittest",
+      "path": "tools/guardrails/tests/test_red_spec_policy.py",
+      "id": "test_app_host_registry_accepts_allowlisted_real_test_id",
+      "scope": "guardrails"
+    },
+    {
+      "suite": "guardrails-unittest",
+      "path": "tools/guardrails/tests/test_red_spec_policy.py",
+      "id": "test_ci_rejects_red_commit_that_skipped_local_hook",
+      "scope": "guardrails"
+    },
+    {
+      "suite": "guardrails-unittest",
+      "path": "tools/guardrails/tests/test_red_spec_policy.py",
+      "id": "test_message_hook_rejects_new_red_without_spec",
+      "scope": "guardrails"
+    },
+    {
+      "suite": "guardrails-unittest",
+      "path": "tools/guardrails/tests/test_red_spec_policy.py",
+      "id": "test_message_hook_rejects_unstaged_or_forged_section",
+      "scope": "guardrails"
+    },
+    {
+      "suite": "guardrails-unittest",
+      "path": "tools/guardrails/tests/test_red_spec_policy.py",
+      "id": "test_tagged_stub_and_registry_cannot_bypass_spec",
+      "scope": "guardrails"
+    }
+  ]
 }
