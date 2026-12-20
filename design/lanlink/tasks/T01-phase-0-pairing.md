@@ -101,3 +101,9 @@ The binding adopts an accepted socket with its monotonic start timestamp and sch
 - **P0.2 wire start.** With a real socket peer, assert the first framed payload is the qualified Noise handshake message. Validate it with the existing handshake engine.
 
 The Stage 1 exit gate requires P0.4c.2, P0.4c.3 and P0.4c.4 to be green.
+
+<a id="p04c4-dispatch-authorization"></a>
+
+### P0.4c.4 receiver dispatch authorization
+
+Dispatch only for a live authenticated session that matches the current receiver authorization. Beginning a fresh authorization invalidates prior session authorization. Account fencing or session closure revokes eligibility immediately. A denied action must not invoke its handler. An authorized current session must invoke its handler once. The gate runs on the receiver dispatch owner, which serializes session replacement, account fencing and effect dispatch.
