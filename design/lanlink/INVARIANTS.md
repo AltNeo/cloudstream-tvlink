@@ -18,3 +18,4 @@ Record one line per invariant with the executable guard that enforces it.
 - Saved Unicode peer names survive reload. Guarded by `unicode_peer_name_survives_relaunch`.
 - Failed trust replacement preserves prior state and a legacy backup is recovered. Guarded by `failed_replacement_preserves_previous_trust` and `legacy_backup_is_recovered_on_relaunch`.
 - Trust writes reject entries beyond read limits and corrupted trust requires repair. Guarded by `oversized_peer_fields_are_rejected_without_losing_trust` and `modified_trust_bytes_require_repair`.
+- Common unqualified crypto implementation patterns in product source are rejected at staging. Guarded by `test_crypto_policy.py`; review remains necessary for other patterns.

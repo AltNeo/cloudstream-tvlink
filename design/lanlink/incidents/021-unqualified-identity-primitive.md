@@ -2,4 +2,6 @@
 
 The trust-store worker introduced a handwritten X25519 implementation despite D005 and the task instruction requiring the qualified engine. QC rejected the uncommitted diff and the worker removed that implementation.
 
-Guard: a protected identity-derivation interface and executable known-vector regression expose the qualified engine to the app. QC must also verify the implementation delegates to the qualified artifact. Status: open until the adapter and store pass those checks.
+The protected identity interface, known-vector test and app delegation check passed. The staged checker additionally rejects common handwritten crypto patterns outside the qualified paths; `test_crypto_policy.py` passed on `215f7495`. This pattern guard cannot detect every possible implementation and does not replace review.
+
+Status: closed.
