@@ -7,6 +7,7 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
         when (event) {
             TvLinkUiEvent.IssueQr -> issueQr(state)
             is TvLinkUiEvent.QrIssued -> qrIssued(state, event)
+            is TvLinkUiEvent.QrIssueFailed -> throw NotImplementedError("TVLINK-RED:qr_failure_maps_to_current_generation_error")
             is TvLinkUiEvent.SubmitPairUri -> submitPairUri(state, event)
             is TvLinkUiEvent.PairingFinished -> pairingFinished(state, event)
             is TvLinkUiEvent.RestorePeer -> restorePeer(state, event)

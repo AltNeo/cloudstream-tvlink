@@ -23,6 +23,8 @@ data class TvLinkUiState(
 sealed interface TvLinkUiEvent {
     data object IssueQr : TvLinkUiEvent
     class QrIssued(val generation: Int, val payload: TvLinkQrPayload) : TvLinkUiEvent
+    class QrIssueFailed(val generation: Int) : TvLinkUiEvent
+    /** Transient input. Keep out of saved state, diagnostics and logs. */
     class SubmitPairUri(val uri: String) : TvLinkUiEvent
     class PairingFinished(val peerId: String?) : TvLinkUiEvent
     class RestorePeer(val peerId: String) : TvLinkUiEvent
@@ -32,6 +34,7 @@ sealed interface TvLinkUiEvent {
 
 sealed interface TvLinkUiEffect {
     class RequestQr(val generation: Int) : TvLinkUiEffect
+    /** Transient input. Release references after dispatch because String values cannot be wiped. */
     class PairUri(val uri: String) : TvLinkUiEffect
     class Reconnect(val peerId: String, val endpoint: ManualEndpoint) : TvLinkUiEffect
 }
