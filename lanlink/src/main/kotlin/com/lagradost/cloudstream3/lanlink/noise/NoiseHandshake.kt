@@ -21,6 +21,18 @@ class NoiseHandshake internal constructor(
     preSharedKeys: List<ByteArray>,
     ephemeralPrivateKey: ByteArray?,
 ) {
+    init {
+        require(localStaticPrivateKey.size == KEY_SIZE) { "invalid X25519 private key" }
+        require(ephemeralPrivateKey == null || ephemeralPrivateKey.size == KEY_SIZE) { "invalid X25519 private key" }
+        require(protocolName == XXPSK3 || protocolName == IK) { "unsupported Noise protocol" }
+        require(remoteStaticPublicKey == null || remoteStaticPublicKey.size == KEY_SIZE) { "invalid remote static key" }
+        require(protocolName != XXPSK3 || remoteStaticPublicKey == null) { "XX does not accept a remote static key" }
+        require(preSharedKeys.size == if (protocolName == XXPSK3) 1 else 0) { "invalid PSK count" }
+        require(preSharedKeys.all { it.size == KEY_SIZE }) { "invalid PSK length" }
+        require(role != NoiseRole.INITIATOR || protocolName == XXPSK3 || remoteStaticPublicKey != null) {
+            "initiator requires responder static key"
+        }
+    }
     private val preSharedKeys = preSharedKeys.map(ByteArray::copyOf)
     private val xx = protocolName == XXPSK3
     private val initiator = role == NoiseRole.INITIATOR
@@ -53,13 +65,6 @@ class NoiseHandshake internal constructor(
     }
 
     init {
-        require(protocolName == XXPSK3 || protocolName == IK) { "unsupported Noise protocol" }
-        require(localStaticPrivateKey.size == KEY_SIZE) { "invalid static key" }
-        require(remoteStaticPublic == null || remoteStaticPublic!!.size == KEY_SIZE) { "invalid remote static key" }
-        require(!xx || remoteStaticPublic == null) { "XX does not accept a remote static key" }
-        require(preSharedKeys.size == if (xx) 1 else 0) { "invalid PSK count" }
-        require(preSharedKeys.all { it.size == KEY_SIZE }) { "invalid PSK length" }
-        require(!initiator || xx || remoteStaticPublic != null) { "initiator requires responder static key" }
         val protocol = protocolName.toByteArray(Charsets.UTF_8)
         hash = if (protocol.size <= HASH_SIZE) protocol.copyOf(HASH_SIZE) else sha256(protocol)
         chainingKey = hash.copyOf()
