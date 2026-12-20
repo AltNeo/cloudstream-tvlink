@@ -162,7 +162,7 @@ class NoiseHandshake internal constructor(
 
     fun handshakeHash(): ByteArray {
         checkNotFailed()
-        check(messageIndex == patterns.size) { "Noise handshake is incomplete" }
+        if (messageIndex != patterns.size) throw NoiseException("Noise handshake is incomplete")
         return hash.copyOf()
     }
 
@@ -229,7 +229,7 @@ class NoiseHandshake internal constructor(
 
     fun toTransport(): NoiseTransport {
         checkNotFailed()
-        check(messageIndex == patterns.size) { "Noise handshake is incomplete" }
+        if (messageIndex != patterns.size) throw NoiseException("Noise handshake is incomplete")
         if (splitConsumed) throw NoiseException("Noise split has already been consumed")
         val keys = deriveKeys(chainingKey, ByteArray(0), 2)
         val first = if (initiator) keys[0] else keys[1]
