@@ -7,6 +7,29 @@ import org.junit.Test
 
 class NoiseConstructionTest {
     @Test
+    fun incomplete_handshake_hash_reports_noise_exception() = withIncompleteHandshake {
+        assertThrows(NoiseException::class.java) { it.handshakeHash() }
+    }
+
+    @Test
+    fun incomplete_handshake_split_reports_noise_exception() = withIncompleteHandshake {
+        assertThrows(NoiseException::class.java) { it.toTransport() }
+    }
+
+    private fun withIncompleteHandshake(block: (NoiseHandshake) -> Unit) {
+        val engine = NoiseEngine(XX)
+        val handshake = engine.newHandshake(
+            NoiseRole.INITIATOR, ByteArray(0), ByteArray(32) { 1 },
+            preSharedKeys = listOf(ByteArray(32) { 2 }),
+        )
+        try {
+            block(handshake)
+        } finally {
+            handshake.close()
+        }
+    }
+
+    @Test
     fun noise_factory_accepts_only_qualified_protocol_names() {
         for (name in listOf(XX, IK)) {
             assertEquals(name, NoiseEngineFactory.create(name)?.protocolName)
