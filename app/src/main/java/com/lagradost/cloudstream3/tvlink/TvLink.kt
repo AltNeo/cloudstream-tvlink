@@ -10,12 +10,14 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import com.lagradost.cloudstream3.MainActivity
+import com.lagradost.cloudstream3.lanlink.discovery.ManualEndpoint
 import com.lagradost.cloudstream3.ui.settings.Globals.TV
 import com.lagradost.cloudstream3.ui.settings.Globals.isLayout
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 internal object TvLink {
@@ -29,6 +31,10 @@ internal object TvLink {
     private val mainScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
     private val foregroundOwner = ForegroundOwner()
     private val activities = HashMap<ComponentActivity, LifecycleEventObserver>()
+    private val discoveryHints = discoveryEndpointHints()
+
+    /** Untrusted discovery candidates for the authenticated reconnect owner. */
+    val discoveryEndpoints: StateFlow<List<ManualEndpoint>> = discoveryHints.endpoints
 
     /** Attaches an eligible app activity once on the main thread. */
     fun attach(activity: ComponentActivity) {
@@ -77,9 +83,16 @@ internal object TvLink {
             pairedPeerCount = state.pairedPeerCount,
             apiLevel = Build.VERSION.SDK_INT,
             operations = frameworkNsdOperations(appContext),
-        ) { _, _ ->
-            // Discovered candidates stay untrusted endpoint hints for the reconnect owner.
+            onResolved = discoveryHints::resolved,
+        )
+        mainScope.launch {
+            state.pairedPeerCount.collect { count ->
+                if (count == 0) discoveryHints.clear()
+            }
         }
+        foregroundOwner.lifecycle.addObserver(LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) discoveryHints.clear()
+        })
     }
 
     private fun trackActivity(activity: ComponentActivity) {
