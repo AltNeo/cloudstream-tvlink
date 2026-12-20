@@ -125,8 +125,8 @@ class ReceiverWireAcceptanceTest {
                     val reader = readers.submit { phone.runReceiver() }
                     val action = phoneWorker.submit { runPhone(phone) }
                     try {
-                        action.get(6, TimeUnit.SECONDS)
-                        result.get(3, TimeUnit.SECONDS)
+                        result.get(6, TimeUnit.SECONDS)
+                        action.get(3, TimeUnit.SECONDS)
                     } finally {
                         phone.close()
                         reader.get(3, TimeUnit.SECONDS)
