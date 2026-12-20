@@ -155,7 +155,7 @@ Frame = `u32 length ‖ Noise ciphertext(JSON Envelope)`.
 | ↔ | `ExtInventory`/`ExtSuggest`/`ExtResult` | §9 |
 | ↔ | `Bye{reason}` | |
 
-Unknown `t` ⇒ ignored. Major `proto` mismatch ⇒ `Bye(version)` plus an "update the other device" UI.
+Unknown `t` ⇒ ignored. Unknown JSON keys are ignored. Major `proto` mismatch ⇒ `Bye(version)` plus an "update the other device" UI.
 
 ---
 

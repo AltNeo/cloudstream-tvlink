@@ -12,6 +12,7 @@ import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.security.SecureRandom
 
+/** Single-thread owned: callers must not access this handshake concurrently from multiple threads. */
 class NoiseHandshake internal constructor(
     private val protocolName: String,
     private val role: NoiseRole,
@@ -374,6 +375,7 @@ private enum class Token { E, S, EE, ES, SE, SS, PSK }
 
 private data class MessagePattern(val sender: NoiseRole, val tokens: List<Token>)
 
+/** Single-thread owned: callers must not access this transport concurrently from multiple threads. */
 class NoiseTransport internal constructor(
     private val writeKey: ByteArray,
     private val readKey: ByteArray,

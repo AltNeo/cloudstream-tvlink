@@ -8,7 +8,7 @@ Base local development on the verified T00a candidate `d7f3ae24`. The owner auth
 
 ## User flow
 
-Open **Settings → TV Link → Pair a phone** on the foreground TV. It advertises `_cstvlink._tcp` when enabled and discoverable and displays a single-use, five-minute QR. The phone uses the pairing URI to authenticate the TV and both sides store trust. Pairing has no additional TV approval prompt. The phone shows **Ready** after authentication and **Open CloudStream on TV** when the receiver is unavailable. Returning to the app reconnects to the pinned peer, cached endpoint first and NSD second. Manual IP supplies an endpoint for an already paired TV. Forget removes trust and closes its session. Keep the Settings UI Compose/MVI and focusable with a TV remote.
+Open **Settings → TV Link → Pair a phone** on the foreground TV. It advertises `_cstvlink._tcp` when enabled and discoverable and displays a single-use, five-minute QR. Re-issuing the QR cancels the outstanding QR. The phone uses the pairing URI to authenticate the TV and both sides store trust. Pairing has no additional TV approval prompt. The phone shows **Ready** after authentication and **Open CloudStream on TV** when the receiver is unavailable. Returning to the app reconnects to the pinned peer, cached endpoint first and NSD second. Manual IP supplies an endpoint for an already paired TV. Forget removes trust and closes its session. Keep the Settings UI Compose/MVI and focusable with a TV remote.
 
 Architecture §13 puts Direct handoff and the TV profile gate in P1, and playback controls, the player port and phone media bar in P2. Phase 0 sends only pairing, session and readiness traffic. Keep PIN pairing in P6 and retain all Architecture §2 restrictions.
 
