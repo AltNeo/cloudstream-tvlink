@@ -30,3 +30,4 @@ Record one line per invariant with the executable guard that enforces it.
 - Resolver lint inspects executable Kotlin string templates. Guarded by `test_forbids_resolver_calls_and_imports_in_codec_and_wrapper`.
 - Successful pairing transfers working transports for authenticated acknowledgement. Guarded by `pairing_exchange_authenticates_both_peers`.
 - Discovery resolve callbacks emit at most once per request and do not hold the discovery state lock. Guarded by `android_nsd_ignores_duplicate_resolve_callback` and `android_nsd_callback_does_not_hold_discovery_lock`.
+- Android framework NSD end callbacks belong to their browse session. Stale callbacks leave the replacement session alone, and a failed current start releases multicast once. Guarded by `FrameworkNsdLifecycleTest`.
