@@ -12,6 +12,8 @@ class PairingDnsLintTests(unittest.TestCase):
             "import java.net.InetAddress as Addr\nval a = Addr.getAllByName(host)",
             "val a = java.net.InetAddress.getByName(host)",
             "import java.net.InetAddress\nfun resolve(h: String) = InetAddress.getAllByName(h)",
+            'val result = "${java.net.InetAddress.getByName(host)}"',
+            'val result = """${java.net.InetAddress.getAllByName(host)}"""',
         ):
             for path in (codec, wrapper):
                 with self.subTest(path=path, sample=sample):
