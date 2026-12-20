@@ -41,14 +41,26 @@ class ForegroundDiscoveryTest {
         assertEquals(listOf("acquire", "start", "release"), platform.calls)
     }
 
-    private class FakePlatform(private val failStart: Boolean = false) : DiscoveryPlatform {
+    @Test
+    fun multicast_lock_released_when_browse_stop_fails() {
+        val platform = FakePlatform(failStop = true)
+        val discovery = ForegroundDiscovery(platform)
+        discovery.update(true, 1)
+        assertThrows(IllegalStateException::class.java) { discovery.update(false, 1) }
+        assertEquals(listOf("acquire", "start", "stop", "release"), platform.calls)
+    }
+
+    private class FakePlatform(private val failStart: Boolean = false, private val failStop: Boolean = false) : DiscoveryPlatform {
         val calls = mutableListOf<String>()
         override fun acquireMulticastLock() { calls += "acquire" }
         override fun startBrowse() {
             calls += "start"
             if (failStart) throw IllegalStateException("synthetic browse failure")
         }
-        override fun stopBrowse() { calls += "stop" }
+        override fun stopBrowse() {
+            calls += "stop"
+            if (failStop) throw IllegalStateException("synthetic stop failure")
+        }
         override fun releaseMulticastLock() { calls += "release" }
     }
 }
