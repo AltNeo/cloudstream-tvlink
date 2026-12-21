@@ -40,3 +40,6 @@ Record one line per invariant with the executable guard that enforces it.
 - Android discovery ignores late endpoint resolutions while inactive and clears existing hints on stop. Guarded by `inactive_discovery_cannot_republish_a_late_resolution`.
 - Live receiver authorization gates wire actions, closes revoked sessions and bounds session metadata. Guarded by `ReceiverDispatchConcurrencyTest` and `ReceiverDispatchRuntimeTest`.
 - Pairing UI effects reject expired invites, clear owned secrets, and preserve both reconnect outcomes and current-generation QR failures. Guarded by `DispatchTvLinkEffectTest`.
+- The Android gate runs its Gradle child in UTC. Guarded by `test_android_gate_uses_utc_for_gradle`.
+- Inbound transport stops socket reads at capacity and wakes blocked operations on shutdown. Guarded by `transport_queue_backpressure_and_close` and `transport_cancel_wakes_waiters`.
+- Transport deadlines expire inclusively and prior callbacks cannot close a renewed session. Guarded by `transport_keepalive_and_deadlines` and `transport_idle_expires_with_full_queue`.
