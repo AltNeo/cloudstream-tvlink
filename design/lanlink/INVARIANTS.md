@@ -39,3 +39,4 @@ Record one line per invariant with the executable guard that enforces it.
 - Android framework NSD end callbacks belong to their browse session. Stale callbacks leave the replacement session alone, and a failed current start releases multicast once. Guarded by `FrameworkNsdLifecycleTest`.
 - Android discovery ignores late endpoint resolutions while inactive and clears existing hints on stop. Guarded by `inactive_discovery_cannot_republish_a_late_resolution`.
 - Live receiver authorization gates wire actions, closes revoked sessions and bounds session metadata. Guarded by `ReceiverDispatchConcurrencyTest` and `ReceiverDispatchRuntimeTest`.
+- Pairing UI effects reject expired invites, clear owned secrets, and preserve both reconnect outcomes and current-generation QR failures. Guarded by `DispatchTvLinkEffectTest`.
