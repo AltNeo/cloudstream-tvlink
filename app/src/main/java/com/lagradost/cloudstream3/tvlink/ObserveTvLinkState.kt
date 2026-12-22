@@ -1,5 +1,8 @@
 package com.lagradost.cloudstream3.tvlink
 
+import com.lagradost.cloudstream3.lanlink.noise.NoiseHandshake
+import java.security.MessageDigest
+import java.util.ArrayList
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -14,6 +17,9 @@ private class DefaultObservedTvLinkState(
     private val delegate: TvLinkStateContract,
 ) : ObservedTvLinkState {
     private val countLock = Any()
+    private val listenerLock = Any()
+    private val trustLock = Any()
+    private val listeners = ArrayList<(String) -> Unit>()
     private val count = MutableStateFlow(delegate.peers().size)
 
     override val pairedPeerCount: StateFlow<Int> = count
@@ -33,8 +39,54 @@ private class DefaultObservedTvLinkState(
 
     override fun forgetPeer(deviceId: String): Boolean {
         val forgotten = delegate.forgetPeer(deviceId)
-        if (forgotten) publishCount()
+        if (forgotten) {
+            publishCount()
+            val snapshot = synchronized(listenerLock) { listeners.toList() }
+            snapshot.forEach { listener -> runCatching { listener(deviceId) } }
+        }
         return forgotten
+    }
+
+    override fun createPinnedReconnectHandshake(
+        peerStaticPublicKey: ByteArray,
+        prologue: ByteArray,
+    ): NoiseHandshake? = (delegate as? TvLinkPinnedHandshakeSource)
+        ?.createPinnedReconnectHandshake(peerStaticPublicKey, prologue)
+
+    override fun updatePeerEndpointIfPinned(
+        deviceId: String,
+        staticPublicKey: ByteArray,
+        endpoint: String,
+    ): Boolean = (delegate as? TvLinkPinnedTrustStore)
+        ?.updatePeerEndpointIfPinned(deviceId, staticPublicKey, endpoint)
+        ?: false
+
+    override fun trustPairingPeerIfCompatible(peer: TvLinkPeer): Boolean {
+        val atomicStore = delegate as? TvLinkPinnedTrustStore
+        if (atomicStore != null) {
+            val accepted = try {
+                atomicStore.trustPairingPeerIfCompatible(peer)
+            } catch (_: java.io.IOException) {
+                false
+            }
+            if (accepted) publishCount()
+            return accepted
+        }
+        return synchronized(trustLock) {
+            val existing = delegate.peer(peer.deviceId)
+            if (existing != null && !MessageDigest.isEqual(existing.staticPublicKey, peer.staticPublicKey)) {
+                return@synchronized false
+            }
+            trustPeer(if (existing != null) peer.copy(grants = existing.grants) else peer)
+            true
+        }
+    }
+
+    override fun addPeerForgottenListener(listener: (String) -> Unit): AutoCloseable {
+        synchronized(listenerLock) { listeners += listener }
+        return AutoCloseable {
+            synchronized(listenerLock) { listeners.remove(listener) }
+        }
     }
 
     override val requiresRepair: Boolean

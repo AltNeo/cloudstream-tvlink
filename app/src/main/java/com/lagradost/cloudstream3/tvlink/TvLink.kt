@@ -23,6 +23,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
@@ -30,6 +31,9 @@ import kotlinx.coroutines.launch
 internal object TvLink {
     private val stateLock = Any()
     private val stateDeferred = CompletableDeferred<ObservedTvLinkState>()
+    private val phoneActionsDeferred = CompletableDeferred<TvLinkPhoneActions>()
+    private val phoneStateFlow = MutableStateFlow(TvLinkPhoneState())
+    private var phoneRuntime: TvLinkPhoneRuntime? = null
     private var initialized = false
     private var runtimeRole: TvLinkUiRole? = null
     private var mounted = false
@@ -51,6 +55,12 @@ internal object TvLink {
 
     /** Untrusted discovery candidates for the authenticated reconnect owner. */
     val discoveryEndpoints: StateFlow<List<ManualEndpoint>> = discoveryHints.endpoints
+
+    /** Observable immutable phone connection state for the task 3 UI. */
+    val phoneState: StateFlow<TvLinkPhoneState> = phoneStateFlow
+
+    /** Phone state/actions, ready once an eligible phone activity has attached. */
+    suspend fun awaitPhoneActions(): TvLinkPhoneActions = phoneActionsDeferred.await()
 
     /** Attaches an eligible app activity once on the main thread. */
     fun attach(activity: ComponentActivity) {
@@ -115,11 +125,20 @@ internal object TvLink {
             return
         }
         if (runtimeRole != TvLinkUiRole.PHONE) return
+        val phone = productionTvLinkPhoneRuntime(
+            state = state,
+            noise = noise,
+            discoveryHints = discoveryHints,
+            phoneStateSink = phoneStateFlow,
+        )
+        phoneRuntime = phone
+        TvLinkPhoneBridge.install(phone)
+        phoneActionsDeferred.complete(phone)
         fun updateActive(pairedCount: Int) {
-            discoveryHints.setActive(
-                foregroundOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
-                    pairedCount > 0,
-            )
+            val started = foregroundOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            discoveryHints.setActive(started && pairedCount > 0)
+            phone.setPairedPeerCount(pairedCount)
+            phone.setForeground(started && pairedCount > 0)
         }
         foregroundOwner.lifecycle.addObserver(LifecycleEventObserver { _, _ ->
             updateActive(state.pairedPeerCount.value)

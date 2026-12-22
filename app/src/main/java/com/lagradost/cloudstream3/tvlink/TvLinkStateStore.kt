@@ -6,6 +6,7 @@ import com.lagradost.cloudstream3.lanlink.noise.NoiseException
 import com.lagradost.cloudstream3.lanlink.noise.NoiseHandshake
 import com.lagradost.cloudstream3.lanlink.noise.NoiseRole
 import com.lagradost.cloudstream3.lanlink.noise.QualifiedIdentityPublicKey
+import com.lagradost.cloudstream3.lanlink.session.PinnedIkReconnect
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -26,7 +27,7 @@ class TvLinkStateStore(
     private val directory: File,
     private val random: SecureRandom = SecureRandom(),
     private val onSessionClose: (String) -> Unit = {},
-) : TvLinkStateContract {
+) : TvLinkStateContract, TvLinkPinnedHandshakeSource, TvLinkPinnedTrustStore {
     private val lock = Any()
     private var privateKey = ByteArray(KEY_SIZE)
     private var publicKey = ByteArray(KEY_SIZE)
@@ -57,6 +58,58 @@ class TvLinkStateStore(
             engine.newHandshake(role, prologue, key, preSharedKeys = preSharedKeys)
         } finally {
             key.fill(0)
+        }
+    }
+
+    override fun createPinnedReconnectHandshake(
+        peerStaticPublicKey: ByteArray,
+        prologue: ByteArray,
+    ): NoiseHandshake = synchronized(lock) {
+        PinnedIkReconnect(privateKey, peerStaticPublicKey).use { pins ->
+            pins.newPhoneHandshake(prologue)
+        }
+    }
+
+    override fun trustPairingPeerIfCompatible(peer: TvLinkPeer): Boolean {
+        require(peer.staticPublicKey.size == KEY_SIZE) { "static public key must be 32 bytes" }
+        val entry = copyPeer(peer)
+        synchronized(lock) {
+            val existing = trusted[entry.deviceId]
+            if (existing != null && !MessageDigest.isEqual(existing.staticPublicKey, entry.staticPublicKey)) {
+                return false
+            }
+            val compatible = if (existing != null) {
+                entry.copy(grants = LinkedHashSet(existing.grants))
+            } else {
+                entry
+            }
+            val updated = LinkedHashMap(trusted)
+            updated[compatible.deviceId] = compatible
+            persistTrust(updated)
+            trusted = updated
+            return true
+        }
+    }
+
+    override fun updatePeerEndpointIfPinned(
+        deviceId: String,
+        staticPublicKey: ByteArray,
+        endpoint: String,
+    ): Boolean {
+        require(staticPublicKey.size == KEY_SIZE) { "static public key must be 32 bytes" }
+        synchronized(lock) {
+            val existing = trusted[deviceId] ?: return false
+            if (!MessageDigest.isEqual(existing.staticPublicKey, staticPublicKey)) return false
+            val entry = copyPeer(existing).copy(endpoint = endpoint)
+            val updated = LinkedHashMap(trusted)
+            updated[deviceId] = entry
+            return try {
+                persistTrust(updated)
+                trusted = updated
+                true
+            } catch (_: IOException) {
+                false
+            }
         }
     }
 

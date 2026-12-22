@@ -91,7 +91,8 @@ class TvLinkPhoneRuntimeTest {
 
                     sendAck.complete(Unit)
                     assertEquals(tvHello.deviceId, withTimeout(4_000) { pairing.await() })
-                    serverTask.get(4, TimeUnit.SECONDS)
+                    assertEquals(TvLinkPhoneStatus.READY, actions.phoneState.value.status)
+                    assertEquals(tvHello.deviceId, actions.phoneState.value.peerId)
 
                     val persisted = requireNotNull(TvLinkStateStore(directory).peer(tvHello.deviceId))
                     assertArrayEquals(tvPublic, persisted.staticPublicKey)
@@ -100,6 +101,9 @@ class TvLinkPhoneRuntimeTest {
                     assertEquals(TvLinkPeer.DEFAULT_GRANTS, persisted.grants)
                     assertEquals(1, state.pairedPeerCount.value)
                     assertArrayEquals(tvPublic, requireNotNull(state.peer(tvHello.deviceId)).staticPublicKey)
+                    actions.close()
+                    serverTask.get(4, TimeUnit.SECONDS)
+                    assertEquals(TvLinkPhoneStatus.UNAVAILABLE, actions.phoneState.value.status)
                 } finally {
                     invite.close()
                 }
@@ -164,6 +168,7 @@ class TvLinkPhoneRuntimeTest {
                         }
 
                         assertNull(actions.pair(invite))
+                        actions.close()
                         serverTask.get(4, TimeUnit.SECONDS)
                         withTimeout(3_000) { serverClosed.await() }
                         assertTrue(state.peers().isEmpty())
@@ -229,6 +234,7 @@ class TvLinkPhoneRuntimeTest {
 
                     withTimeout(3_000) { pairing.cancelAndJoin() }
                     assertTrue(pairing.isCancelled)
+                    actions.close()
                     withTimeout(4_000) { serverClosed.await() }
                     serverTask.get(4, TimeUnit.SECONDS)
 
@@ -260,7 +266,7 @@ class TvLinkPhoneRuntimeTest {
     private fun productionActions(
         state: ObservedTvLinkState,
         store: TvLinkStateStore,
-    ): TvLinkPairingActions {
+    ): TvLinkPhoneRuntime {
         val noise = object : TvLinkReceiverNoise {
             override fun createHandshake(
                 protocolName: String,
@@ -274,7 +280,7 @@ class TvLinkPhoneRuntimeTest {
                 preSharedKeys,
             )
         }
-        return productionTvLinkPairingActions(state, noise)
+        return productionTvLinkPhoneRuntime(state, noise)
     }
 
     private fun inviteFor(port: Int, psk: ByteArray): PairingInvite = requireNotNull(
