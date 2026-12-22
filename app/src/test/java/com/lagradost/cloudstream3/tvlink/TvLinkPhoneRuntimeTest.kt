@@ -23,6 +23,10 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -246,6 +250,212 @@ class TvLinkPhoneRuntimeTest {
                 }
             }
         } finally {
+            worker.shutdownNow()
+            window.close()
+            psk.fill(0)
+        }
+    }
+
+
+    @Test
+    fun first_pair_succeeds_while_count_and_foreground_notifications_fire(): Unit = runBlocking {
+        val directory = folder.newFolder()
+        val store = TvLinkStateStore(directory)
+        val state = observeTvLinkState(store)
+        val actions = productionActions(state, store)
+        val window = testWindow()
+        val psk = window.issue().token
+        val finalReceived = CompletableDeferred<Unit>()
+        val sendAck = CompletableFuture<Unit>()
+        val worker = Executors.newSingleThreadExecutor()
+        val notifications = CoroutineScope(Dispatchers.Unconfined + Job())
+        try {
+            ServerSocket(0, 1, loopback).use { server ->
+                server.soTimeout = 3_000
+                val invite = inviteFor(server.localPort, psk)
+                try {
+                    val serverTask = worker.submit {
+                        server.accept().use { socket ->
+                            socket.soTimeout = 3_000
+                            DefaultTvPairingExchange(tvSource(), psk, window).use { exchange ->
+                                val first = requireNotNull(socket.readFrame())
+                                socket.writeFrame(exchange.respond(first))
+                                val final = requireNotNull(socket.readFrame())
+                                val step = exchange.finish(final)
+                                try {
+                                    finalReceived.complete(Unit)
+                                    sendAck.get(3, TimeUnit.SECONDS)
+                                    socket.writeFrame(step.transport.writeMessage(
+                                        WireCodec.encode(WireCodec.helloEnvelope(tvHello, 0L)).encodeToByteArray(),
+                                    ))
+                                    readUntilEof(socket)
+                                } finally {
+                                    step.transport.close()
+                                }
+                            }
+                        }
+                    }
+                    val collector = notifications.launch {
+                        state.pairedPeerCount.collect { count ->
+                            actions.setPairedPeerCount(count)
+                            actions.setForeground(true)
+                            if (count == 0) actions.setPairedPeerCount(0)
+                        }
+                    }
+                    val pairing = async(Dispatchers.IO) { actions.pair(invite) }
+                    withTimeout(3_000) { finalReceived.await() }
+                    // Repeated lifecycle-style notifications while pairing is in flight.
+                    actions.setPairedPeerCount(0)
+                    actions.setForeground(true)
+                    actions.setForeground(true)
+                    actions.setPairedPeerCount(0)
+                    assertFalse(pairing.isCompleted)
+                    sendAck.complete(Unit)
+                    assertEquals(tvHello.deviceId, withTimeout(4_000) { pairing.await() })
+                    assertEquals(TvLinkPhoneStatus.READY, actions.phoneState.value.status)
+                    assertEquals(tvHello.deviceId, actions.phoneState.value.peerId)
+                    assertEquals(1, state.pairedPeerCount.value)
+                    assertArrayEquals(tvPublic, requireNotNull(TvLinkStateStore(directory).peer(tvHello.deviceId)).staticPublicKey)
+                    collector.cancel()
+                    actions.close()
+                    serverTask.get(4, TimeUnit.SECONDS)
+                } finally {
+                    invite.close()
+                }
+            }
+        } finally {
+            notifications.cancel()
+            actions.close()
+            worker.shutdownNow()
+            window.close()
+            psk.fill(0)
+        }
+    }
+
+    @Test
+    fun genuine_background_during_pairing_cancels_attempt_without_trust(): Unit = runBlocking {
+        val directory = folder.newFolder()
+        val store = TvLinkStateStore(directory)
+        val state = observeTvLinkState(store)
+        val actions = productionActions(state, store)
+        val window = testWindow()
+        val psk = window.issue().token
+        val finalReceived = CompletableDeferred<Unit>()
+        val sendAck = CompletableFuture<Unit>()
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+            ServerSocket(0, 1, loopback).use { server ->
+                server.soTimeout = 3_000
+                val invite = inviteFor(server.localPort, psk)
+                try {
+                    val serverTask = worker.submit {
+                        server.accept().use { socket ->
+                            socket.soTimeout = 3_000
+                            DefaultTvPairingExchange(tvSource(), psk, window).use { exchange ->
+                                val first = requireNotNull(socket.readFrame())
+                                socket.writeFrame(exchange.respond(first))
+                                val final = requireNotNull(socket.readFrame())
+                                val step = exchange.finish(final)
+                                try {
+                                    finalReceived.complete(Unit)
+                                    sendAck.get(3, TimeUnit.SECONDS)
+                                    runCatching {
+                                        socket.writeFrame(step.transport.writeMessage(
+                                            WireCodec.encode(WireCodec.helloEnvelope(tvHello, 0L)).encodeToByteArray(),
+                                        ))
+                                    }
+                                    runCatching { readUntilEof(socket) }
+                                } finally {
+                                    step.transport.close()
+                                }
+                            }
+                        }
+                    }
+                    actions.setForeground(true)
+                    val pairing = async(Dispatchers.IO) { actions.pair(invite) }
+                    withTimeout(3_000) { finalReceived.await() }
+                    actions.setForeground(false)
+                    sendAck.complete(Unit)
+                    assertNull(withTimeout(4_000) { pairing.await() })
+                    assertEquals(TvLinkPhoneStatus.UNAVAILABLE, actions.phoneState.value.status)
+                    assertTrue(state.peers().isEmpty())
+                    assertEquals(0, state.pairedPeerCount.value)
+                    assertTrue(TvLinkStateStore(directory).peers().isEmpty())
+                    serverTask.get(4, TimeUnit.SECONDS)
+                } finally {
+                    invite.close()
+                }
+            }
+        } finally {
+            actions.close()
+            worker.shutdownNow()
+            window.close()
+            psk.fill(0)
+        }
+    }
+
+    @Test
+    fun background_after_trust_returns_persisted_peer_without_ready(): Unit = runBlocking {
+        val directory = folder.newFolder()
+        val store = TvLinkStateStore(directory)
+        val state = observeTvLinkState(store)
+        val actions = productionActions(state, store)
+        val window = testWindow()
+        val psk = window.issue().token
+        val worker = Executors.newSingleThreadExecutor()
+        val notifications = CoroutineScope(Dispatchers.Unconfined + Job())
+        try {
+            ServerSocket(0, 1, loopback).use { server ->
+                server.soTimeout = 3_000
+                val invite = inviteFor(server.localPort, psk)
+                try {
+                    val serverTask = worker.submit {
+                        server.accept().use { socket ->
+                            socket.soTimeout = 3_000
+                            DefaultTvPairingExchange(tvSource(), psk, window).use { exchange ->
+                                val first = requireNotNull(socket.readFrame())
+                                socket.writeFrame(exchange.respond(first))
+                                val final = requireNotNull(socket.readFrame())
+                                val step = exchange.finish(final)
+                                try {
+                                    socket.writeFrame(step.transport.writeMessage(
+                                        WireCodec.encode(WireCodec.helloEnvelope(tvHello, 0L)).encodeToByteArray(),
+                                    ))
+                                    runCatching { readUntilEof(socket) }
+                                } finally {
+                                    step.transport.close()
+                                }
+                            }
+                        }
+                    }
+                    actions.setForeground(true)
+                    val collector = notifications.launch {
+                        state.pairedPeerCount.collect { count ->
+                            actions.setPairedPeerCount(count)
+                            if (count > 0) actions.setForeground(false)
+                        }
+                    }
+                    val result = withTimeout(4_000) { actions.pair(invite) }
+                    assertEquals(tvHello.deviceId, result)
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+                    while (actions.phoneState.value.status != TvLinkPhoneStatus.UNAVAILABLE &&
+                        System.nanoTime() < deadline
+                    ) {
+                        Thread.sleep(10)
+                    }
+                    assertEquals(TvLinkPhoneStatus.UNAVAILABLE, actions.phoneState.value.status)
+                    assertEquals(1, state.pairedPeerCount.value)
+                    assertArrayEquals(tvPublic, requireNotNull(TvLinkStateStore(directory).peer(tvHello.deviceId)).staticPublicKey)
+                    collector.cancel()
+                    actions.close()
+                    serverTask.get(4, TimeUnit.SECONDS)
+                } finally {
+                    invite.close()
+                }
+            }
+        } finally {
+            notifications.cancel()
+            actions.close()
             worker.shutdownNow()
             window.close()
             psk.fill(0)

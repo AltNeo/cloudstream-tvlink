@@ -138,7 +138,7 @@ internal object TvLink {
             val started = foregroundOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
             discoveryHints.setActive(started && pairedCount > 0)
             phone.setPairedPeerCount(pairedCount)
-            phone.setForeground(started && pairedCount > 0)
+            phone.setForeground(started)
         }
         foregroundOwner.lifecycle.addObserver(LifecycleEventObserver { _, _ ->
             updateActive(state.pairedPeerCount.value)

@@ -123,22 +123,23 @@ internal class TvLinkPhoneRuntime(
         val launchLoop: Boolean
         synchronized(lock) {
             if (closed) return
-            if (this.foreground == foreground) {
-                launchLoop = foreground
+            if (foreground) {
+                // Activation must not revoke a valid foreground pairing or reconnect attempt.
+                this.foreground = true
+                launchLoop = true
             } else {
-                this.foreground = foreground
+                // Actual backgrounding always revokes the active connection attempt and session.
+                this.foreground = false
                 generation++
                 job = reconnectJob.also { reconnectJob = null }
                 attempt = activeAttempt.also { activeAttempt = null }
-                if (!foreground) {
-                    session = liveSession.also { liveSession = null }
-                    mutablePhoneState.value = TvLinkPhoneState(
-                        TvLinkPhoneStatus.UNAVAILABLE,
-                        targetPeerId,
-                        null,
-                    )
-                }
-                launchLoop = foreground
+                session = liveSession.also { liveSession = null }
+                mutablePhoneState.value = TvLinkPhoneState(
+                    TvLinkPhoneStatus.UNAVAILABLE,
+                    targetPeerId,
+                    null,
+                )
+                launchLoop = false
             }
         }
         job?.cancel()
@@ -157,11 +158,14 @@ internal class TvLinkPhoneRuntime(
             if (count > 0) {
                 launchLoop = foreground
             } else {
+                val pairingActive = activeAttempt?.isPairing == true
                 targetPeerId = null
-                generation++
                 job = reconnectJob.also { reconnectJob = null }
-                attempt = activeAttempt.also { activeAttempt = null }
                 session = liveSession.also { liveSession = null }
+                if (!pairingActive) {
+                    generation++
+                    attempt = activeAttempt.also { activeAttempt = null }
+                }
                 mutablePhoneState.value = TvLinkPhoneState(TvLinkPhoneStatus.UNAVAILABLE, null, null)
                 launchLoop = false
             }
@@ -221,7 +225,7 @@ internal class TvLinkPhoneRuntime(
     ): String? {
         val numericEndpoint = validateNumericEndpoint(ManualEndpoint(invite.host, invite.port))
             ?: return null
-        val handle = AttemptHandle(synchronized(lock) { generation })
+        val handle = AttemptHandle(synchronized(lock) { generation }, isPairing = true)
         if (!registerAttempt(handle)) return null
         var socket: TvLinkSocket? = null
         var exchange: PhonePairingExchange? = null
@@ -285,8 +289,14 @@ internal class TvLinkPhoneRuntime(
             if (!accepted) return null
             onTrustPersisted(peer.deviceId)
             publishPersistedPeerAvailableId(peer.deviceId, handle.generation)
-            if (Thread.currentThread().isInterrupted) return null
-            if (!stillValid(handle, peer.deviceId, peer.staticPublicKey)) return null
+            if (Thread.currentThread().isInterrupted) {
+                publishPersistedPeerUnavailable(peer.deviceId)
+                return if (trustStillPersisted(peer)) peer.deviceId else null
+            }
+            if (!stillValid(handle, peer.deviceId, peer.staticPublicKey)) {
+                publishPersistedPeerUnavailable(peer.deviceId)
+                return if (trustStillPersisted(peer)) peer.deviceId else null
+            }
             val session = createLiveSession(
                 peer.deviceId,
                 endpoint,
@@ -296,7 +306,11 @@ internal class TvLinkPhoneRuntime(
                 scheduler,
                 handle,
                 handle.generation,
-            ) ?: return null
+            )
+            if (session == null) {
+                publishPersistedPeerUnavailable(peer.deviceId)
+                return if (trustStillPersisted(peer)) peer.deviceId else null
+            }
             onSchedulerTransferred()
             keepLive = true
             return session.peerId
@@ -391,7 +405,7 @@ internal class TvLinkPhoneRuntime(
         token: Long,
     ): Boolean {
         val endpoint = validateNumericEndpoint(candidate) ?: return false
-        val handle = AttemptHandle(token)
+        val handle = AttemptHandle(token, isPairing = false)
         if (!registerAttempt(handle)) return false
         var scheduler: RealtimePhonePairingScheduler? = RealtimePhonePairingScheduler()
         var transferredScheduler = false
@@ -598,6 +612,11 @@ internal class TvLinkPhoneRuntime(
         }
     }
 
+    private fun trustStillPersisted(peer: TvLinkPeer): Boolean {
+        val persisted = state.peer(peer.deviceId) ?: return false
+        return MessageDigest.isEqual(persisted.staticPublicKey, peer.staticPublicKey)
+    }
+
     private fun stillValid(
         token: Long,
         peerId: String?,
@@ -715,7 +734,10 @@ internal class TvLinkPhoneRuntime(
     private fun endpointOf(host: String, port: Int): String =
         if (host.contains(':')) "[$host]:$port" else "$host:$port"
 
-    private inner class AttemptHandle(val generation: Long) : AutoCloseable {
+    private inner class AttemptHandle(
+        val generation: Long,
+        val isPairing: Boolean = false,
+    ) : AutoCloseable {
         private val handleLock = Any()
         private var closedHandle = false
         private var transferred = false
@@ -791,10 +813,11 @@ internal class TvLinkPhoneRuntime(
         fun startMonitor() {
             synchronized(monitorLock) {
                 if (closed.get() || monitorThread != null) return
-                monitorThread = Thread(::runMonitor, "tvlink-phone-session-monitor").apply {
+                val thread = Thread(::runMonitor, "tvlink-phone-session-monitor").apply {
                     isDaemon = true
-                    start()
                 }
+                monitorThread = thread
+                thread.start()
             }
         }
 
@@ -840,8 +863,16 @@ internal class TvLinkPhoneRuntime(
             if (!closed.compareAndSet(false, true)) return
             closeResources()
             val monitor = synchronized(monitorLock) { monitorThread }
-            if (Thread.currentThread() !== monitor) joinQuietly(monitor)
-            if (Thread.currentThread() !== readerThread) joinQuietly(readerThread)
+            val pending = listOfNotNull(monitor, readerThread)
+                .filter { it !== Thread.currentThread() }
+            if (pending.isEmpty()) return
+            // Join off the lifecycle/main caller; the socket is already closed synchronously.
+            Thread({
+                pending.forEach(::joinQuietly)
+            }, "tvlink-phone-session-cleanup").apply {
+                isDaemon = true
+                start()
+            }
         }
     }
 
