@@ -13,6 +13,7 @@ import com.lagradost.cloudstream3.lanlink.wire.WireCodec
 import java.io.File
 import java.net.ConnectException
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutorService
@@ -30,6 +31,7 @@ import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import org.junit.rules.Timeout
 
 /**
  * Integration regressions composing the agreed receiver contracts over the
@@ -41,23 +43,27 @@ import org.junit.rules.TemporaryFolder
  * ReceiverDispatchRuntimeTest).
  */
 class ReceiverRuntimeIntegrationTest {
+    @get:Rule val timeout = Timeout.seconds(15)
     @get:Rule val folder = TemporaryFolder()
 
     @Test
     fun receiver_rejects_pinned_peer_without_main_authorization_then_accepts_after_fresh_main() {
         Harness(folder.newFolder()).use { harness ->
-            // Cold-restored Settings in a fresh process: receiver may run,
-            // but no Main has authorized admissions in this process yet.
+            // Start the runtime directly to exercise its admission guard in a
+            // process where Settings has not seen a fresh authorized Main.
             harness.runtime.start()
             assertNull(harness.authorization.current())
             assertFalse(
                 "TVLINK-RED:receiver_rejects_pinned_peer_without_main_authorization_then_accepts_after_fresh_main",
                 harness.attemptPinnedIk(),
             )
-            // Rejection must not mutate trust.
+            // Rejection must not authorize admissions or mutate trust.
+            assertNull(harness.authorization.current())
             assertNotNull(harness.state.peer("phone-1"))
+            assertEquals(0, harness.dispatches.get())
 
-            harness.authorization.authorizeMain()
+            harness.startMain(Any())
+            assertNotNull(harness.authorization.current())
             harness.establishPinned().use { established ->
                 established.sendBye()
                 established.assertClosed(
@@ -86,6 +92,12 @@ class ReceiverRuntimeIntegrationTest {
                 assertEquals(1, harness.dispatches.get())
                 assertEquals(0, harness.stops.get())
             }
+            harness.gate.stopped(settings)
+            assertEquals(1, harness.stops.get())
+            assertNull(harness.authorization.current())
+            harness.assertListenerClosed(
+                "TVLINK-RED:main_to_settings_retains_live_session_until_last_host_stops",
+            )
         }
     }
 
@@ -101,13 +113,11 @@ class ReceiverRuntimeIntegrationTest {
                     "TVLINK-RED:receiver_background_stop_closes_live_session_and_listener",
                 )
             }
+            assertNull(harness.authorization.current())
             // Listener is gone too: a new connection to the old port is refused.
-            try {
-                Socket(loopback, harness.port()).close()
-                fail("TVLINK-RED:receiver_background_stop_closes_live_session_and_listener")
-            } catch (_: ConnectException) {
-                // Expected once the background stop has closed the listener.
-            }
+            harness.assertListenerClosed(
+                "TVLINK-RED:receiver_background_stop_closes_live_session_and_listener",
+            )
         }
     }
 
@@ -118,14 +128,32 @@ class ReceiverRuntimeIntegrationTest {
         val dir = File("src/main/java/com/lagradost/cloudstream3/tvlink")
         val app = File(dir, "TvLink.kt").readText()
         val service = File(dir, "TvLinkService.kt").readText()
+        val marker = "TVLINK-RED:receiver_runtime_wiring_reaches_foreground_gate_and_stop"
+        val stopReceiverService = Regex("""fun stopReceiverService\(\)\s*\{([^}]*)\}""")
+            .find(app)?.groupValues?.get(1)
+        assertNotNull(marker, stopReceiverService)
+        val requestStop = Regex("""fun requestStop\([^)]*\)\s*\{([^}]*)\}""")
+            .find(service)?.groupValues?.get(1)
+        assertNotNull(marker, requestStop)
+        val stopBody = requireNotNull(stopReceiverService)
+        val requestStopBody = requireNotNull(requestStop)
+        val fenceIndex = stopBody.indexOf("receiverAuthorization.fence()")
+        val requestStopIndex = stopBody.indexOf("TvLinkReceiverBridge.requestStop(")
         assertTrue(
-            "TVLINK-RED:receiver_runtime_wiring_reaches_foreground_gate_and_stop",
+            marker,
             app.contains("receiverAuthorization.authorizeMain()") &&
                 app.contains("receiverGate.started(activity, host, receiverAuthorized(host))") &&
+                app.contains("receiverGate.stopped(activity)") &&
+                app.contains("receiverGate.fenceAuthorization()") &&
                 app.contains("receiverAuthorization.current() != null") &&
-                Regex("""fun stopReceiverService\(\)[\s\S]*?receiverAuthorization\.fence\(\)[\s\S]*?requestStop""")
-                    .containsMatchIn(app) &&
-                service.contains("runtime?.stop()"),
+                app.contains("startReceiver = { startReceiverService() }") &&
+                app.contains("stopReceiver = { stopReceiverService() }") &&
+                app.contains("TvLinkReceiverBridge.requestStart(context)") &&
+                service.contains("startReceiverServiceRuntime(") &&
+                service.contains("current?.stop()") &&
+                fenceIndex >= 0 &&
+                requestStopIndex > fenceIndex &&
+                requestStopBody.indexOf("runtime?.stop()") >= 0,
         )
     }
 
@@ -183,21 +211,39 @@ class ReceiverRuntimeIntegrationTest {
         fun port(): Int = listenerPort.get(3, TimeUnit.SECONDS)
 
         /** One pinned-IK attempt; true only if an authenticated Hello arrives. */
-        fun attemptPinnedIk(): Boolean = try {
-            establishPinned().use { it.transport.readMessage(requireNotNull(it.phone.take())).isNotEmpty() }
-        } catch (_: Exception) {
-            false
+        fun attemptPinnedIk(): Boolean {
+            val established = try {
+                establishPinned()
+            } catch (_: Exception) {
+                return false
+            }
+            established.use { return true }
+        }
+
+        fun assertListenerClosed(marker: String) {
+            try {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(loopback, port()), 1_000)
+                }
+                fail(marker)
+            } catch (_: ConnectException) {
+                // Expected once the receiver has stopped its listener.
+            }
         }
 
         fun establishPinned(): Established {
             val phone = connectTvLinkSocket(loopback, port(), clock)
             val reader = phoneExecutor.submit<InboundEnd> { phone.runReceiver() }
-            val reconnect = PinnedIkReconnect(phoneKey, QualifiedIdentityPublicKey.publicKey(tvKey))
-            val handshake = reconnect.newPhoneHandshake(FIXTURE_PROLOGUE)
+            var reconnect: PinnedIkReconnect? = null
+            var handshake: NoiseHandshake? = null
             try {
-                phone.send(handshake.writeMessage(ByteArray(0)))
-                handshake.readMessage(requireNotNull(phone.take()))
-                val transport = handshake.toTransport()
+                val activeReconnect = PinnedIkReconnect(phoneKey, QualifiedIdentityPublicKey.publicKey(tvKey))
+                reconnect = activeReconnect
+                val activeHandshake = activeReconnect.newPhoneHandshake(FIXTURE_PROLOGUE)
+                handshake = activeHandshake
+                phone.send(activeHandshake.writeMessage(ByteArray(0)))
+                activeHandshake.readMessage(requireNotNull(phone.take()))
+                val transport = activeHandshake.toTransport()
                 try {
                     transport.readMessage(requireNotNull(phone.take()))
                     phone.completeHandshake()
@@ -205,11 +251,24 @@ class ReceiverRuntimeIntegrationTest {
                     transport.close()
                     throw failure
                 }
-                return Established(phone, transport, reader, handshake, reconnect)
+                return Established(phone, transport, reader, activeHandshake, activeReconnect)
             } catch (failure: Throwable) {
-                reconnect.close()
-                handshake.close()
+                try {
+                    reconnect?.close()
+                } catch (_: Exception) {
+                    // Preserve the establishment failure.
+                }
+                try {
+                    handshake?.close()
+                } catch (_: Exception) {
+                    // Preserve the establishment failure.
+                }
                 phone.close()
+                try {
+                    reader.get(3, TimeUnit.SECONDS)
+                } catch (_: Exception) {
+                    // Cleanup wait is bounded and must not mask the failure.
+                }
                 throw failure
             }
         }
