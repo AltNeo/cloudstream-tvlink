@@ -10,11 +10,11 @@ Call the injected LAN interface chooser and bind only to its selected address. R
 
 Closing stops the listener and closes all owned sockets before returning, including ones handed to workers that have not started yet. A concurrent accept cannot escape that close. Run the actual callback on the supplied worker executor and treat every socket as untrusted until the separate authorized handshake path succeeds. Do not send a response or mutate trust here.
 
-Only the supplied acceptor and worker executor own threads. The host red uses real loopback sockets to prove a foreground listener binds to the selected address, two admitted connections can exchange framed payloads, a third is closed before work dispatch, a released slot is reusable, and closing stops both the listener and all connections. Positive acceptance means a transport connection only. Real authorized pairing/reconnect and denial outside foreground are verified by P0.4c.2 integration and P0.4c.4 dispatch assertions.
+Only the supplied acceptor and worker executor own threads. Tests use real loopback sockets to verify that a foreground listener binds to the selected address, two admitted connections can exchange framed payloads, a third is closed before work dispatch, a released slot is reusable, and closing stops both the listener and all connections. Positive acceptance means a transport connection only. Real authorized pairing/reconnect and denial outside foreground are verified by P0.4c.2 integration and P0.4c.4 dispatch assertions.
 
 P0.4c.2 owns `receiver_accepts_authorized_xxpsk3_peer_over_tcp` and `receiver_accepts_pinned_ik_peer_over_tcp`. Both run the qualified Noise engines through the real listener and require authenticated acceptance before readiness. P0.4c.4 owns `receiver_dispatch_rejects_unauthenticated_session` and `receiver_dispatch_rejects_session_after_account_fence`. Raw framed socket checks here assert transport mechanics only.
 
-Registered listener tests are `receiver_bounds_pending_connections`, `receiver_close_releases_listener_and_active_sessions`, `receiver_binds_only_the_chosen_interface`, `receiver_default_cap_is_four_and_nonpositive_caps_are_rejected`, and `receiver_expires_unstarted_handshake_and_reclaims_its_slot`.
+Listener tests: `receiver_bounds_pending_connections`, `receiver_close_releases_listener_and_active_sessions`, `receiver_binds_only_the_chosen_interface`, `receiver_default_cap_is_four_and_nonpositive_caps_are_rejected`, and `receiver_expires_unstarted_handshake_and_reclaims_its_slot`.
 
 <a id="receiver-accept-recovery"></a>
 
@@ -30,7 +30,7 @@ Close a newly accepted raw socket if reading the clock fails before adoption. Th
 
 After a clock failure on an accepted socket, close that raw socket, settle its admission, close the listener and all owned sockets, then report the cause through the accept failure callback. An interrupt during retry wait follows the same shutdown and reporting path, then restores the interrupt flag. A normal close wakes the default retry wait and ends quietly. Reject inline executor tasks before running the session callback and close the rejected socket.
 
-The service-facing listener binding passes its own explicit failure callback. It requests receiver stop before publishing the failure to the service's error sink. P0.4c.2 owns attaching that binding and sink to the Android foreground service.
+The service-facing listener binding passes its own explicit failure callback. It requests receiver stop before publishing the failure to the service's error sink. P0.4c.2 attaches that binding and sink to the Android foreground service.
 <a id="receiver-authenticated-wire-accept"></a>
 
 ## Receiver authenticated wire acceptance
@@ -43,7 +43,7 @@ The loopback tests `receiver_accepts_authorized_xxpsk3_peer_over_tcp` and `recei
 
 ### Android receiver service wiring
 
-Register a non-exported connected-device foreground service using H6. Start it only from the existing foreground callback gate and upstream-authorized TV app hosts. Use the service-facing listener factory and its failure callback to stop the service and report failure. Close the live listener, sessions and outstanding pairing offer when eligibility is fenced or the last eligible host stops. Use the qualified Noise wire paths and production trust from the TV Link app. Android API 23 compatibility and the existing H3 and H6 budgets apply. An unknown authorization state must keep the receiver stopped.
+Register a non-exported connected-device foreground service using H6. Start it only from the existing foreground callback gate and upstream-authorized TV app hosts. Use the service-facing listener factory and its failure callback to stop the service and report failure. Close the live listener, sessions and outstanding pairing offer when eligibility is fenced or the last eligible host stops. Use the qualified Noise wire paths and production trust from the TV Link app. Keep Android API 23 compatibility and the H3 and H6 upstream edits small. An unknown authorization state must keep the receiver stopped.
 
 <a id="receiver-live-authorization"></a>
 

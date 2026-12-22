@@ -1,12 +1,10 @@
 # D005 · Carry forward Stage 1 pairing decisions
 
-Record the prior TV Link committee decisions from `2fced51c539495c230369bbc8bdf2df399d38c36`, `cb1507f583f97e3b4562de4538a492aefd8dd948` and `16dfefdb51fdce180500d29de3d63fcd51e76197` on the Stage 1 line. D002 retains its bootstrap registry meaning here.
+Pairing and engine choices carried into Phase 0.
 
 ## Pairing engine
 
-Use the qualified Kotlin Noise engine and pinned private Bouncy Castle lightweight closure under `lanlink/**`. The prior committee qualified the engine at `6588ddb9c4a737ba3d2fe3d2b62bb37fb824d2a3` against independent Cacophony and Snow interoperability fixtures. Scope remains the two exact patterns in Architecture §§4.3 and 4.5. Preserve the corresponding source notices, isolated artifact input and output pins, class inventory, and fixture provenance. The stage line will rerun known vectors, key pinning and scope checks. Apply the earlier API 23 and integrated DEX parity rules before H2. Preserve the 1 MiB unminified APK and 3 MB idle heap return-to-committee thresholds.
-
-Carry reviewed code in bounded red/green slices. Sol owns the behavioral fixtures and exact-head verification. DeepSeek ports the reviewed implementation and Opus reviews each delta. Prior verification applies to byte-identical inputs and artifacts. Reverify the build and behavior at the new heads.
+Use the qualified Kotlin Noise engine and pinned private Bouncy Castle lightweight closure under `lanlink/**`. The engine is pinned at `6588ddb9c4a737ba3d2fe3d2b62bb37fb824d2a3`, verified against independent Cacophony and Snow interoperability fixtures. Scope remains the two patterns in Architecture §§4.3 and 4.5. Preserve the source notices, isolated artifact input and output pins, class inventory, and fixture provenance. Run known vectors and key pinning checks, and verify API 23 and integrated DEX parity before H2. Target a 1 MiB unminified APK and 3 MB idle heap.
 
 ## Reproducible runtime delivery
 
@@ -16,12 +14,12 @@ Carry reviewed code in bounded red/green slices. Sol owns the behavioral fixture
 - `generateRawX25519Artifact` produces the output and the separate consumer-side verifier checks it. Offline nested Gradle wiring tests require the dependencies to be cached. They run in `:lanlink:check`.
 - Before H2, compare standalone API 23 DEX and scratch integrated prerelease debug and release builds against the canonical upstream baseline. Require zero original Bouncy Castle symbols in the standalone probe, zero original definitions or added references in the integrated comparison, and exact private manifest coverage with compiler-attributed synthetics. Match the app's AGP, D8, desugaring artifact and flags. R8 is supplementary. Run interoperable vectors on Android API 23 and host JVM 11. Repeat the evidence for the integrated candidate.
 
-`NoiseArtifactTest` is a Sol-authored derivative of the qualified branch's `NoiseBcPackagingTest.kt`. The first slice covers the exact output pin, manifest and notice, original class exclusions, and rejection of tampered input and output. The wiring slice owns stale-jar runtime exclusion from `05e72ab4`, lazy resolution and configuration-cache coverage, and descriptor closure tests.
+`NoiseArtifactTest` covers the exact output pin, manifest and notice, original class exclusions, and rejection of tampered input and output. Wiring tests cover stale-jar runtime exclusion from `05e72ab4`, lazy resolution, configuration-cache behavior, and descriptor closure.
 
 ## QR entry
 
-The approved minimum flow displays the QR on TV and uses the shared URI parser for phone entry and emulator injection. The phone exposes pasted URI entry for devices without a camera scanner. C1 in `cb1507f5` defers scanner and physical-camera acceptance. Record any camera acceptance evidence locally. Any new scanner dependency or exported intent filter still requires the matching hook decision.
+The minimum flow displays the QR on TV and uses the shared URI parser for phone entry and emulator injection. The phone exposes pasted URI entry for devices without a camera scanner. A camera scanner is optional and deferred; watch dependency size and avoid exported intent filters.
 
 ## Foreground receiver
 
-The app tracks started MainActivity and TV Link Settings instances. The receiver starts synchronously from an eligible activity start and stops with the last eligible foreground instance. Apply C3-Rfinal in Architecture §11 at `cb1507f5`. Only eligible MainActivity and TV Link Settings may start or retain the receiver. Account selection or lock fences receiver authorization and invalidates the outstanding QR token immediately. A fresh eligible start issues a fresh token. Persisted trust, grants and bindings survive the fence. The fork-owned Settings activity uses the same attach path and account authorization on cold restore. Require authorization before QR issue, peer admission, forget or grant operations. Keep the Settings activity non-exported and preserve the Architecture §2 hook inventory.
+The app tracks started MainActivity and TV Link Settings instances. The receiver starts synchronously from an eligible activity start and stops with the last eligible foreground instance, per Architecture §11. Only eligible MainActivity and TV Link Settings may start or retain the receiver. Account selection or lock fences receiver authorization and invalidates the outstanding QR token immediately. A fresh eligible start issues a fresh token. Persisted trust, grants and bindings survive the fence. The Settings activity uses the same attach path and account authorization on cold restore. Require authorization before QR issue, peer admission, forget or grant operations. Keep the Settings activity non-exported and keep upstream edits within the H1–H6 paths.

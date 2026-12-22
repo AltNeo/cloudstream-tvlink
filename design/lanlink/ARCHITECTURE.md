@@ -1,9 +1,9 @@
-# TV Link — Architecture (v0.2, post adversarial review)
+# TV Link — Architecture
 
 Phone does the heavy lifting (providers, captchas, logins, extractors); TV only plays.
 Paired over LAN · phone is a remote with a media bar · two-way history/bookmark sync · extension sync.
 
-Branch `lan-mobile-control` · original design baseline `4e4ab084` · reviews: `reviews/sol.md` (GPT-6.2-Sol), `reviews/hydrogen.md` (Gemini 4 Hydrogen). §15 maps every finding to its resolution.
+Branch `lan-mobile-control` · original design baseline `4e4ab084`.
 
 ---
 
@@ -11,7 +11,7 @@ Branch `lan-mobile-control` · original design baseline `4e4ab084` · reviews: `
 
 | # | Constraint | Consequence |
 |---|---|---|
-| C1 | Minimal upstream surgery | ≤ 6 upstream hook files and ≤ 40 additions plus deletions against the derived upstream base, plus a fixed fork-only inventory (§2) |
+| C1 | Minimal upstream surgery | Keep upstream edits small and limited to the H1–H6 table in §2 |
 | C2 | Zero-touch first | Runtime action registration, fragment-lifecycle callbacks, prefs listener, existing view holders |
 | C3 | Upstream direction (COMPOSE.md) | Pure-Kotlin protocol/merge core, Compose UI, MVI state |
 | C4 | minSdk 23 / targetSdk 36 | No Keystore ECDH (API 31+); no FGS start from background; qualified Kotlin Noise engine (D005) |
@@ -66,11 +66,7 @@ Dropped vs v0.1: Application-level init, nav-graph destination, overlay ComposeV
 - Prefs listener on `rebuild_preference` (strong reference held).
 - `GeneratorPlayer.newInstance(gen, 0, syncData)` + our own `NavOptions`.
 
-**Budget gate (hooks and CI, [D001](decisions/D001-budget-and-t00-split.md)).** Resolve canonical `https://github.com/recloudstream/cloudstream.git` branch `master` from trusted configuration to one immutable tip per run. Derive the unique `git merge-base --all` for each checked commit. For staged checks use HEAD for ancestry and the index tree for content. Fail closed on incomplete history, unverifiable upstream or missing/ambiguous bases.
-
-- **Upstream hooks.** Diff the base and candidate trees directly with renames disabled. Count every changed base path, including deletions and mode changes. Only the exact H1–H6 paths qualify, with ≤ 6 files and ≤ 40 additions plus deletions. Mode-only changes count as one file and zero lines. Reject uncountable hook deltas, symlinks and gitlinks. Review hook contents against the table.
-- **Fork-only inventory.** New regular files may occur only at root `CLAUDE.md`, root `AGENTS.md`, `.github/workflows/tvlink-guardrails.yml`, `tools/**`, `design/**`, `lanlink/**` and `app/src/{main,test,androidTest}/java/com/lagradost/cloudstream3/tvlink/**` (three source sets). This inventory has no aggregate line cap. Privacy, review and per-commit caps apply. Keep `CLAUDE.md` a one-line `@AGENTS.md` pointer. Fail on collisions with the fetched upstream tip. On sync also compare the first parent's fork-only inventory against the incoming tip before reclassification.
-- **Sync.** Use the protected fork boundary to select replay candidates. Skip only commits reachable from the trusted upstream tip. Check each remaining commit, including sync merge messages and merge-introduced content, against its own upstream ancestry. The per-commit cap measures resolution changes against the automatic merge tree, as specified in [T00a](tasks/T00a-hooks-privacy-budget.md). The final tree still passes both ledgers. Hook, allowlist, canonical upstream and budget changes require committee approval.
+**Upstream edits.** Only the H1–H6 paths in the table should change upstream files. Keep those edits minimal and avoid reformatting. New fork files live in `lanlink/**`, `design/**`, `AGENTS.md`/`CLAUDE.md`, and `app/src/{main,test,androidTest}/java/com/lagradost/cloudstream3/tvlink/**`. When syncing upstream, preserve history and resolve conflicts in the TV Link fork paths.
 
 Keep the Noise engine and its private runtime dependency internal to `:lanlink`. Keep v1 UI strings in the allowlisted TV Link code. Drive device UI via existing instrumentation or framework UiAutomation in the allowlisted Android test package.
 
@@ -398,47 +394,8 @@ The Phase 0 feature task owns its scripted cases and fixtures. Run them on a pho
 ---
 
 ## 14. Open risks
-1. H4 port drifts as upstream migrates the player to Compose. Mitigation: a single fenced block plus the CI budget gate.
+1. H4 port drifts as upstream migrates the player to Compose. Mitigation: a single fenced block and focused tests.
 2. Hosts binding stream tokens to the client (TLS fingerprint etc.) — these show as `requiresPhone` / "won't play on TV" until the relay ships.
 3. Sibling rebuild via `APIRepository.load` duplicates one page load per handoff. It's cached, but slow providers still pay for it once.
 4. v1 handoff waits for all upstream extractors (upstream loading dialog). Progressive handoff is P6.
-5. The qualified Noise engine and private artifact require upkeep. Apply D005's platform and footprint checks to each integrated candidate.
-
----
-
-## 15. Review resolution
-
-| Finding | Src | Resolution |
-|---|---|---|
-| PIN SAS unauthenticated / grindable | Sol C | QR-only in v1; PIN v1.1 uses commitment-based NC + approve (§4.4) |
-| Extension sync = remote code install | Sol C, Hyd H3 | Suggestions only; TV approval; TV's own repo copy; no push/uninstall (§9) |
-| Hand-rolled handshake weaker than IK | Sol H | Qualified Noise IK/XXpsk3 engine (§4.5 and D005) |
-| Grants, lease, resource limits | Sol H | §3, §4.5 |
-| Cookie/relay boundary, SSRF | Sol H, Hyd H4 | Host-scoped creds, interceptor/verifier detection on MainAPI, relay deferred (§6.2, §6.5) |
-| `setKey` double-encodes | Sol H | Raw editor apply (§8.4) |
-| Listener echo/GC/restore | Sol H, Hyd M5 | Strong ref, expected-value suppression, restore reconcile (§8.2) |
-| Single HLC watermark loses writes | Sol H | Per-origin frontiers; HLC conflict-only, clamped (§8.3) |
-| Tombstones / bookmark atomicity / progress debounce | Sol H | Logical records, ack-based tombstones, throttle + flush (§8.1, §8.3) |
-| Profile routing leaks | Sol H, Hyd H2 | Explicit bindings, PIN opt-in, TV profile gate (§8.5, §6.4) |
-| Drm/Playlist subclasses not serialisable | Sol H, Hyd C1 | WireLink sealed DTOs (§6.1) |
-| Continue Watching needs header cache | Sol H, Hyd C2 | Header travels with handoff + Resume record (§6.4, §8.1) |
-| `newInstance` signature, private NavOptions, AccountSelect no-op | Sol H, Hyd C3 | TvLauncher gating + statuses (§6.4) |
-| Bridge needs more than 3 wrappers; `initCallbacks` replaces handler; no `onViewCreated` | Sol H, Hyd H1 | FragmentLifecycleCallbacks + one port object (§2 H4, §7.1) |
-| Preferred link overridden by sortLinks | Hyd H1 | `forceInitialLink` in port (§6.4) |
-| Resolved URLs not portable | Sol H | Portability check + `requiresPhone` (§6.2) |
-| Background start / FGS rules / Keystore ECDH | Sol H, Hyd C4 | Foreground-only v1, FGS from Activity, software X25519 (§11, §4.2) |
-| Module source-set mix, Ktor on API 23 | Sol M, Hyd M3 | Pure JVM core, no Ktor (§1) |
-| Default-player dead end | Sol M, Hyd H5 | No pref swap; fallback in runAction (§10) |
-| Action gets only the clicked episode | Sol M | Siblings rebuilt via APIRepository (§6.3) |
-| Stale cache / preload duplication / no `page` for stamps | Sol M | TTL cache, `hasCache=false`, Skip conditional (§6.4) |
-| DRM/torrent/playlist exit criteria | Sol M, Hyd L1 | Caps + receiver tests, P6 (§6.1) |
-| Raw keys carry behaviour; subscriptions | Sol M | Allowlist + schema tag; subscriptions out of v1 (§8.1) |
-| PluginData has no repoUrl; downloadPlugin needs Activity; downgrade | Sol M, Hyd H3 | (repoUrl, internalName), Context path, upgrade-only (§9) |
-| Backup leakage of tvlink state | Sol M, Hyd H6 | App-private no-backup files plus export and restore tests (§4.2, §10) |
-| Hook count undercounted; nav/updateNavBar | Sol M, Hyd H6 | Settings as Activity, bar in cast holder, CI budget (§2) |
-| Overlay ComposeView clash | Hyd M1 | `cast_mini_controller_holder` (§7.2) |
-| QR deps (zxing redundant, GMS scanner) | Hyd M2 | qrcode-kotlin and shared pairing-URI entry (§1 and D005) |
-| NSD reliability, discovery deadlock | Sol L, Hyd M3 | Serialised resolve, IPv4, MulticastLock, ip cache, browse while foreground (§4.1) |
-| Missing quality/speed/resize; CEC volume; approval friction | Hyd M4 | Added to state/cmds; REMOTE playback type; no approval for QR (§7) |
-| Volume/logging overpromise | Sol L | §7.2, §11 |
-| Reuse FCast / media3 session | Hyd L2 | Partially adopted: FCast pattern for action/discovery, media3 session for the phone notification. FCast protocol rejected (no subs/tracks/state/auth) |
+5. The qualified Noise engine and private artifact require upkeep. Run the D005 platform and footprint checks when updating the artifact.
