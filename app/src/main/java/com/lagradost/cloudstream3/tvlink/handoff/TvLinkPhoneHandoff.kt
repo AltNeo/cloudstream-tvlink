@@ -50,6 +50,8 @@ internal class TvLinkPhoneHandoff(
     private val reconnectSaved: (suspend (String) -> Boolean)? = null,
 ) : TvLinkHandoffBackend, AutoCloseable {
     private val core = HandoffActorCore("phone")
+    private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val pendingSends = ConcurrentHashMap.newKeySet<kotlinx.coroutines.CompletableDeferred<Unit>>()
     private val scope = effectScope ?: CoroutineScope(SupervisorJob() + ioDispatcher)
     private val newConsentId = newConsentRequestId
     private val newHandoffId = newHandoffId
@@ -94,8 +96,10 @@ internal class TvLinkPhoneHandoff(
     private val mappedRequests = ConcurrentHashMap<SendToTvRequest, MappedHandoff>()
 
     override suspend fun send(peerId: String, request: SendToTvRequest) {
+        if (closed.get()) throw CancellationException("ClosedHandoff")
         val waiter = kotlinx.coroutines.CompletableDeferred<Unit>()
-        submit {
+        pendingSends.add(waiter)
+        val accepted = if (closed.get()) false else submit {
             if (preparing || isActivePhase(state.phase)) {
                 mutableNotice.value = HandoffText.ALREADY_SENDING
                 waiter.complete(Unit)
@@ -136,6 +140,7 @@ internal class TvLinkPhoneHandoff(
                 waiters.remove(request.operationId)?.complete(Unit)
             })
         }
+        if (!accepted) waiter.cancel()
         try { waiter.await() } catch (cancel: CancellationException) {
             submit {
                 if (waiters[request.operationId] === waiter) {
@@ -148,6 +153,8 @@ internal class TvLinkPhoneHandoff(
                 }
             }
             throw cancel
+        } finally {
+            pendingSends.remove(waiter)
         }
     }
 
@@ -198,7 +205,7 @@ internal class TvLinkPhoneHandoff(
         }
     }
 
-    private fun submit(block: () -> Unit) { core.post(block) }
+    private fun submit(block: () -> Unit): Boolean = core.post(block)
 
     private fun submitEvent(event: PhoneEvent) = submit {
         val current = currentSession()
@@ -596,6 +603,9 @@ internal class TvLinkPhoneHandoff(
     }
 
     override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        pendingSends.forEach { it.cancel() }
+        pendingSends.clear()
         core.close()
         waiters.values.forEach { it.cancel() }
         waiters.clear()
