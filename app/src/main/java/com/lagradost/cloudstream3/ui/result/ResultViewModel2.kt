@@ -2521,6 +2521,7 @@ class ResultViewModel2 : ViewModel() {
         viewModelScope.launchSafe {
             if (autostart == null || activity == null) return@launchSafe
 
+            // region TvLink
             when (autostart.startAction) {
                 START_ACTION_RESUME_LATEST -> {
                     currentEpisodes[currentIndex]?.let { currentRange ->
@@ -2528,7 +2529,7 @@ class ResultViewModel2 : ViewModel() {
                             if (ep.getWatchProgress() > 0.9) continue
                             handleAction(
                                 EpisodeClickEvent(
-                                    getPlayerAction(activity),
+                                    if (TvLinkPlayChoice.hasConnectedTarget()) ACTION_CLICK_DEFAULT else getPlayerAction(activity),
                                     ep
                                 )
                             )
@@ -2548,12 +2549,13 @@ class ResultViewModel2 : ViewModel() {
                             ?: return@launchSafe
                     handleAction(
                         EpisodeClickEvent(
-                            getPlayerAction(activity),
+                            if (TvLinkPlayChoice.hasConnectedTarget()) ACTION_CLICK_DEFAULT else getPlayerAction(activity),
                             episode
                         )
                     )
                 }
             }
+            // endregion TvLink
         }
 
     data class LoadResponseFromSearch(

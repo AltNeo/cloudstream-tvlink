@@ -17,6 +17,33 @@ internal sealed interface TvLinkPlayOutcome {
     data object Cancelled : TvLinkPlayOutcome
 }
 
+internal fun tvLinkConnectedPlayTargets(targets: List<TvTarget>): List<TvTarget> =
+    targets.filter { it.paired && it.ready && it.playGranted }
+
+internal fun tvLinkPlayChoiceExitLog(reason: String, paired: Int, ready: Int, granted: Int): String =
+    "playchoice step=exit reason=$reason paired=$paired ready=$ready granted=$granted"
+
+internal fun tvLinkPlayChoiceExitLog(reason: String, targets: List<TvTarget>): String =
+    tvLinkPlayChoiceExitLog(
+        reason,
+        targets.count { it.paired },
+        targets.count { it.ready },
+        targets.count { it.playGranted },
+    )
+
+/** Shared connected-target gate for Play entry points; never true for TV role and never throws. */
+internal fun tvLinkPlayChoiceHasTarget(
+    tvRole: Boolean,
+    connectedTargets: () -> List<TvTarget>,
+): Boolean {
+    if (tvRole) return false
+    return try {
+        tvLinkConnectedPlayTargets(connectedTargets()).isNotEmpty()
+    } catch (_: Throwable) {
+        false
+    }
+}
+
 /**
  * Pure chooser coordinator. A TV outcome binds the selected peer for this click only; resolve
  * returns that exact peer/request to the actor send path. Concurrent clicks have separate sessions.
@@ -29,6 +56,9 @@ internal class TvLinkPlayChoiceCoordinator(
     private val log: (String, Throwable) -> Unit = { op, e ->
         TvLinkLog.log("op=$op class=${e.javaClass.simpleName}")
     },
+    private val exitLog: (String, Int, Int, Int) -> Unit = { reason, paired, ready, granted ->
+        TvLinkLog.log(tvLinkPlayChoiceExitLog(reason, paired, ready, granted))
+    },
 ) {
     fun intercept(
         episode: ResultEpisode,
@@ -36,14 +66,37 @@ internal class TvLinkPlayChoiceCoordinator(
         resolve: (String, (String, LinkLoadingResult) -> Unit) -> Unit,
         show: (List<TvTarget>, (TvLinkPlayOutcome) -> Unit) -> Unit,
     ): Boolean {
-        val targets = try {
-            if (!launcherAvailable()) return false
-            connectedTargets().filter { it.paired && it.ready && it.playGranted }
+        fun exit(reason: String, targets: List<TvTarget>) {
+            exitLog(
+                reason,
+                targets.count { it.paired },
+                targets.count { it.ready },
+                targets.count { it.playGranted },
+            )
+        }
+        val rawTargets = try {
+            connectedTargets()
         } catch (error: Throwable) {
             log("play-choice-targets", error)
+            exit("targets-error", emptyList())
             return false
         }
-        if (targets.isEmpty()) return false
+        val available = try {
+            launcherAvailable()
+        } catch (error: Throwable) {
+            log("play-choice-targets", error)
+            exit("targets-error", rawTargets)
+            return false
+        }
+        if (!available) {
+            exit("launcher-unavailable", rawTargets)
+            return false
+        }
+        val targets = tvLinkConnectedPlayTargets(rawTargets)
+        if (targets.isEmpty()) {
+            exit("no-connected-target", rawTargets)
+            return false
+        }
         val completed = AtomicBoolean(false)
         fun fallbackPhone() {
             try { dispatch(phoneAction()) } catch (error: Throwable) { log("play-choice-fallback", error) }
@@ -86,9 +139,11 @@ internal class TvLinkPlayChoiceCoordinator(
         }
         return try {
             show(targets, ::finish)
+            exit("shown", rawTargets)
             true
         } catch (error: Throwable) {
             log("play-choice-show", error)
+            exit("show-failed", rawTargets)
             completed.get()
         }
     }
@@ -98,15 +153,45 @@ internal class TvLinkPlayChoiceCoordinator(
 internal fun tvLinkPlayChoiceLabels(targets: List<TvTarget>): List<String> =
     targets.map { "Play on ${HandoffText.safeTvName(it.name)}" } + "Play on this phone"
 
-/** Production H7 hook called from the single approved else branch in ResultViewModel2. */
+/** Production H7/H8 hook called from approved ResultModel/Phone result entry points only. */
 internal object TvLinkPlayChoice {
+    /** Never true on TV role; never throws. Shared by Resume and autostart dispatch entries. */
+    fun hasConnectedTarget(): Boolean = try {
+        tvLinkPlayChoiceHasTarget(TvLink.isTvRole()) {
+            if (!TvLinkHandoffHost.hasPhoneController()) {
+                emptyList()
+            } else {
+                TvLink.currentHandoffBackend()?.targets?.value.orEmpty()
+            }
+        }
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun currentTargets(): List<TvTarget> = try {
+        TvLink.currentHandoffBackend()?.targets?.value.orEmpty()
+    } catch (_: Throwable) {
+        emptyList()
+    }
+
+    private fun logExit(reason: String, targets: List<TvTarget>) {
+        TvLinkLog.log(tvLinkPlayChoiceExitLog(reason, targets))
+    }
+
     fun intercept(
         context: Context,
         episode: ResultEpisode,
         dispatch: (Int) -> Unit,
         resolve: (String, (String, LinkLoadingResult) -> Unit) -> Unit,
     ): Boolean {
-        if (TvLink.isTvRole() || context !is Activity) return false
+        if (TvLink.isTvRole()) {
+            logExit("tv-role", currentTargets())
+            return false
+        }
+        if (context !is Activity) {
+            logExit("not-activity", currentTargets())
+            return false
+        }
         val coordinator = TvLinkPlayChoiceCoordinator(
             launcherAvailable = { TvLinkHandoffHost.hasPhoneController() && TvLink.currentHandoffBackend() != null },
             connectedTargets = { TvLink.currentHandoffBackend()?.targets?.value.orEmpty() },

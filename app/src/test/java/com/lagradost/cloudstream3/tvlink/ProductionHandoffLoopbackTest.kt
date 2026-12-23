@@ -188,6 +188,45 @@ class ProductionHandoffLoopbackTest {
         )
     }
 
+    private fun assertConnectedChoiceTarget(wiring: ProductionPhoneHandoffWiring, tvDeviceId: String) {
+        val connected = tvLinkConnectedPlayTargets(wiring.backend.targets.value)
+        assertEquals(
+            "production wiring must expose the connected TV to Play choice",
+            listOf(tvDeviceId),
+            connected.map { it.peerId },
+        )
+        val target = connected.single()
+        assertTrue("connected chooser target must be paired", target.paired)
+        assertTrue("connected chooser target must be ready", target.ready)
+        assertTrue("connected chooser target must have play grant", target.playGranted)
+    }
+
+    private fun assertProductionChooserShows(
+        wiring: ProductionPhoneHandoffWiring,
+        tvDeviceId: String,
+        episode: ResultEpisode,
+    ) {
+        assertConnectedChoiceTarget(wiring, tvDeviceId)
+        var shown: List<com.lagradost.cloudstream3.tvlink.handoff.TvTarget>? = null
+        var exit = ""
+        val coordinator = TvLinkPlayChoiceCoordinator(
+            launcherAvailable = { true },
+            connectedTargets = { wiring.backend.targets.value },
+            sendToPeer = { _, _ -> false },
+            phoneAction = { error("phone fallback must not run when chooser is shown") },
+            log = { op, error -> error("unexpected chooser error op=$op class=${error.javaClass.simpleName}") },
+            exitLog = { reason, paired, ready, granted ->
+                exit = tvLinkPlayChoiceExitLog(reason, paired, ready, granted)
+            },
+        )
+        val intercepted = coordinator.intercept(
+            episode, {}, { _, _ -> error("no resolve") },
+        ) { targets, _ -> shown = targets }
+        assertTrue("production wiring must show Play chooser", intercepted)
+        assertEquals(listOf(tvDeviceId), shown?.map { it.peerId })
+        assertEquals("playchoice step=exit reason=shown paired=1 ready=1 granted=1", exit)
+    }
+
     @Test
     fun production_wired_e2e_send_quote_approve_launch_and_playing() = runBlocking {
         val phoneDir = File(folder.root, "phone-state").apply { mkdirs() }
@@ -348,6 +387,7 @@ class ProductionHandoffLoopbackTest {
                 delay(20)
             }
             assertTrue("phone production wiring must become sendable", sendable)
+            assertConnectedChoiceTarget(wiring, tvDeviceId)
             delay(100)
 
             @Suppress("DEPRECATION")
@@ -380,6 +420,7 @@ class ProductionHandoffLoopbackTest {
                 parentId = 2001,
                 videoWatchState = VideoWatchState.None,
             )
+            assertProductionChooserShows(wiring, tvDeviceId, episode)
             val request = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-e2e-1")
             val sendJob = scope.launch { wiring.backend.send(tvDeviceId, request) }
 
@@ -411,6 +452,7 @@ class ProductionHandoffLoopbackTest {
             awaitStatus(wiring.backend, "op-e2e-1") { it is TvHandoffStatus.Playing }
             assertTrue("TV must launch player", tvHost.navigations.get() >= 1)
             sendJob.join()
+            assertProductionChooserShows(wiring, tvDeviceId, episode)
 
             // Second send AFTER SUCCESS: terminal Playing must not block a fresh operation.
             val afterSuccessReq = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-after-success")
@@ -451,6 +493,7 @@ class ProductionHandoffLoopbackTest {
             awaitStatus(wiring.backend, "op-e2e-direct") { it is TvHandoffStatus.Playing }
             assertTrue("TV must launch direct Handoff after automatic reconnect", tvHost.navigations.get() >= 3)
             directJob.join()
+            assertProductionChooserShows(wiring, tvDeviceId, episode)
 
             // Second send AFTER RECONNECT: the fresh session must accept another operation.
             val afterReconnectReq = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-after-reconnect")

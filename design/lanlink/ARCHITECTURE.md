@@ -11,7 +11,7 @@ Branch `lan-mobile-control` · original design baseline `4e4ab084`.
 
 | # | Constraint | Consequence |
 |---|---|---|
-| C1 | Minimal upstream surgery | Keep upstream edits small and limited to the H1–H7 table in §2 |
+| C1 | Minimal upstream surgery | Keep upstream edits small and limited to the H1–H8 table in §2 |
 | C2 | Zero-touch first | Runtime action registration, fragment-lifecycle callbacks, prefs listener, existing view holders |
 | C3 | Upstream direction (COMPOSE.md) | Pure-Kotlin protocol/merge core, Compose UI, MVI state |
 | C4 | minSdk 23 / targetSdk 36 | No Keystore ECDH (API 31+); no FGS start from background; qualified Kotlin Noise engine (D005) |
@@ -56,7 +56,8 @@ app/src/main/java/com/lagradost/cloudstream3/tvlink/   (NEW package, Android glu
 | H4 | `app/src/main/java/com/lagradost/cloudstream3/ui/player/GeneratorPlayer.kt` | one `internal val remotePort: PlayerRemotePort` object (fenced `// region TvLink`), delegating to existing private `loadLink`, `setSubtitles`, `sortLinks`, `shownTimestamp`, current selections; plus one fenced companion `discardUnconsumed(args)` that removes only the exact failed-navigation generator registration | ~20 incl. import |
 | H5 | `app/src/main/java/com/lagradost/cloudstream3/ui/settings/SettingsFragmentScreen.kt` | one category row launching `TvLinkSettingsActivity` (no nav-graph / `updateNavBar` change) | ~9 incl. import |
 | H6 | `app/src/main/AndroidManifest.xml` | service (`foregroundServiceType="connectedDevice"`), activity, `FOREGROUND_SERVICE_CONNECTED_DEVICE`, `CHANGE_NETWORK_STATE`, `CHANGE_WIFI_MULTICAST_STATE` | ~8 |
-| H7 | `app/src/main/java/com/lagradost/cloudstream3/ui/result/ResultViewModel2.kt` | `ACTION_CLICK_DEFAULT` else branch only, after Cast check, before existing `getPlayerAction`/`handleEpisodeClickEvent`: import + `// region TvLink` fenced `TvLinkPlayChoice.intercept(...)` returning to upstream when not intercepted or cancelled | ≤8 added, 0 deleted |
+| H7 | `app/src/main/java/com/lagradost/cloudstream3/ui/result/ResultViewModel2.kt` | `ACTION_CLICK_DEFAULT` else branch, after Cast check, before existing `getPlayerAction`/`handleEpisodeClickEvent`: import + `// region TvLink` fenced `TvLinkPlayChoice.intercept(...)` returning to upstream when not intercepted or cancelled; plus fenced `handleAutoStart` only, replacing both `START_ACTION_RESUME_LATEST` / `START_ACTION_LOAD_EP` dispatch actions with `if (TvLinkPlayChoice.hasConnectedTarget()) ACTION_CLICK_DEFAULT else getPlayerAction(activity)` | ≤8 added, 0 deleted for default hook; ≤6 changed (4 add, 2 del) for auto-start |
+| H8 | `app/src/main/java/com/lagradost/cloudstream3/ui/result/ResultFragmentPhone.kt` | `resumeAction` only: import + `// region TvLink` fenced `if (TvLinkPlayChoice.hasConnectedTarget()) ACTION_CLICK_DEFAULT else storedData.playerAction`; unchanged upstream action when no TV connected | ≤7 changed |
 
 Dropped vs v0.1: Application-level init, nav-graph destination, overlay ComposeView, wrappers in `onViewCreated` (doesn't exist in GeneratorPlayer).
 
@@ -67,7 +68,7 @@ Dropped vs v0.1: Application-level init, nav-graph destination, overlay ComposeV
 - Prefs listener on `rebuild_preference` (strong reference held).
 - `GeneratorPlayer.newInstance(gen, 0, syncData)` + our own `NavOptions`.
 
-**Upstream edits.** Only the H1–H7 paths in the table should change upstream files. Keep those edits minimal and avoid reformatting. New fork files live in `lanlink/**`, `design/**`, `AGENTS.md`/`CLAUDE.md`, and `app/src/{main,test,androidTest}/java/com/lagradost/cloudstream3/tvlink/**`. When syncing upstream, preserve history and resolve conflicts in the TV Link fork paths.
+**Upstream edits.** Only the H1–H8 paths in the table should change upstream files. Keep those edits minimal and avoid reformatting. New fork files live in `lanlink/**`, `design/**`, `AGENTS.md`/`CLAUDE.md`, and `app/src/{main,test,androidTest}/java/com/lagradost/cloudstream3/tvlink/**`. When syncing upstream, preserve history and resolve conflicts in the TV Link fork paths.
 
 Keep the Noise engine and its private runtime dependency internal to `:lanlink`. Keep v1 UI strings in the allowlisted TV Link code. Drive device UI via existing instrumentation or framework UiAutomation in the allowlisted Android test package.
 
