@@ -7,6 +7,7 @@ import com.lagradost.cloudstream3.tvlink.PlayerRemotePort
 import com.lagradost.cloudstream3.tvlink.TvLaunchHostKind
 import com.lagradost.cloudstream3.tvlink.TvLaunchHostPort
 import com.lagradost.cloudstream3.tvlink.TvLaunchHostSnapshot
+import com.lagradost.cloudstream3.tvlink.TvLaunchSession
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -25,6 +26,7 @@ data class TvLaunchRequest(
     val links: List<ExtractorLink>,
     val subtitles: List<SubtitleData>,
     val preferredLink: Int? = null,
+    val session: TvLaunchSession,
     val authenticatedPeerId: String,
 ) {
     override fun toString(): String =
@@ -88,8 +90,11 @@ class TvLauncher(
             return rejected(request, HandoffReason.busy)
         }
         var generator: RemoteLinkGenerator? = null
-        var started = false
+        val started = AtomicBoolean(false)
         try {
+            if (request.links.isEmpty()) {
+                return rejected(request, HandoffReason.unsupported)
+            }
             val initial = withContext(mainDispatcher) {
                 hostPort.captureSnapshot(request.authenticatedPeerId)
             } ?: return rejected(request, HandoffReason.not_ready)
@@ -118,9 +123,6 @@ class TvLauncher(
             if (target.kind != TvLaunchHostKind.MAIN) {
                 return rejected(request, HandoffReason.not_ready)
             }
-            if (request.links.isEmpty()) {
-                return rejected(request, HandoffReason.unsupported)
-            }
 
             val created = generatorFactory(request)
             generator = created
@@ -144,20 +146,27 @@ class TvLauncher(
                 return rejected(request, recheck.reason, recheck.detail)
             }
 
-            val navigated = withContext(mainDispatcher) {
-                hostPort.navigateToPlayer(rechecked, created)
+            var navigated = false
+            withContext(mainDispatcher) {
+                navigated = hostPort.navigateToPlayer(
+                    rechecked,
+                    created,
+                    request.session,
+                ) {
+                    started.set(true)
+                }
             }
             if (!navigated) {
                 return rejected(request, HandoffReason.not_ready)
             }
-            started = true
+            started.set(true)
             return TvLaunchResult.Started(request.handoffId, request.episode.id)
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (_: Exception) {
             return rejected(request, HandoffReason.not_ready)
         } finally {
-            if (!started) {
+            if (!started.get()) {
                 generator?.let { PlayerRemotePort.clearForcedInitialLink(it) }
             }
             launchInFlight.set(false)
@@ -171,6 +180,9 @@ class TvLauncher(
         if (snapshot.kind != TvLaunchHostKind.MAIN &&
             snapshot.kind != TvLaunchHostKind.SETTINGS
         ) {
+            return CheckFailure(HandoffReason.not_ready)
+        }
+        if (!request.session.isLive()) {
             return CheckFailure(HandoffReason.not_ready)
         }
         if (snapshot.profile?.locked == true) {

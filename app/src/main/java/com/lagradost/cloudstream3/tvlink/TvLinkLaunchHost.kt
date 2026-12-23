@@ -40,6 +40,18 @@ data class TvLaunchHostSnapshot(
             "authorized=${authorization != null}, hasCaller=${caller != null})"
 }
 
+/**
+ * Opaque live receiver-session handle supplied by the authenticated dispatch/handler.
+ * Implementations must consult the actual receiver connection/session identity; a closed,
+ * disconnected or replaced session must report false. Never use a constant-true handle.
+ */
+interface TvLaunchSession {
+    fun isLive(): Boolean
+
+    /** Runs [action] only while this exact session is still live; null if closed/stale. */
+    fun <T : Any> withLive(action: () -> T): T?
+}
+
 /** Testable host/lifecycle port consumed by TvLauncher and future handoff handler wiring. */
 interface TvLaunchHostPort {
     suspend fun captureSnapshot(authenticatedPeerId: String): TvLaunchHostSnapshot?
@@ -52,6 +64,8 @@ interface TvLaunchHostPort {
     suspend fun navigateToPlayer(
         mainSnapshot: TvLaunchHostSnapshot,
         generator: RemoteLinkGenerator,
+        session: TvLaunchSession,
+        onAccepted: () -> Unit,
     ): Boolean
 }
 
@@ -106,38 +120,46 @@ internal class TvLinkLaunchHost(
             if (System.nanoTime() >= deadline) return@withContext null
             delay(pollDelayMillis)
         }
+        null
     }
 
     override suspend fun navigateToPlayer(
         mainSnapshot: TvLaunchHostSnapshot,
         generator: RemoteLinkGenerator,
+        session: TvLaunchSession,
+        onAccepted: () -> Unit,
     ): Boolean = withContext(mainDispatcher) {
         if (mainSnapshot.kind != TvLaunchHostKind.MAIN) return@withContext false
-        val current = TvLink.currentLaunchHost() ?: return@withContext false
-        if (current.host != ReceiverHost.MAIN) return@withContext false
-        if (current.activity !== mainSnapshot.instance) return@withContext false
-        if (current.authorization == null ||
-            current.authorization !== mainSnapshot.authorization
-        ) {
-            return@withContext false
-        }
-        val caller = mainSnapshot.caller ?: return@withContext false
-        if (!caller.hasPlayGrant || !TvLink.isPinnedPlayCaller(caller.peerId)) {
-            return@withContext false
-        }
-        val activity = mainSnapshot.instance as? FragmentActivity ?: return@withContext false
-        val navHost = activity.supportFragmentManager.findFragmentById(R.id.nav_host_fragment)
-            as? NavHostFragment ?: return@withContext false
-        try {
-            navHost.navController.navigate(
-                R.id.global_to_navigation_player,
-                GeneratorPlayer.newInstance(generator, 0),
-                playerNavOptions,
-            )
-            navHost.navController.currentDestination?.id == R.id.navigation_player
-        } catch (_: Exception) {
-            false
-        }
+        session.withLive {
+            val current = TvLink.currentLaunchHost() ?: return@withLive false
+            if (current.host != ReceiverHost.MAIN) return@withLive false
+            if (current.activity !== mainSnapshot.instance) return@withLive false
+            if (current.authorization == null ||
+                current.authorization !== mainSnapshot.authorization
+            ) {
+                return@withLive false
+            }
+            val caller = mainSnapshot.caller ?: return@withLive false
+            if (!caller.hasPlayGrant || !TvLink.isPinnedPlayCaller(caller.peerId)) {
+                return@withLive false
+            }
+            val activity = mainSnapshot.instance as? FragmentActivity ?: return@withLive false
+            val navHost = activity.supportFragmentManager.findFragmentById(R.id.nav_host_fragment)
+                as? NavHostFragment ?: return@withLive false
+            try {
+                navHost.navController.navigate(
+                    R.id.global_to_navigation_player,
+                    GeneratorPlayer.newInstance(generator, 0),
+                    playerNavOptions,
+                )
+                val accepted =
+                    navHost.navController.currentDestination?.id == R.id.navigation_player
+                if (accepted) onAccepted()
+                accepted
+            } catch (_: Exception) {
+                false
+            }
+        } ?: false
     }
 
     private fun captureOnMain(authenticatedPeerId: String): TvLaunchHostSnapshot? {

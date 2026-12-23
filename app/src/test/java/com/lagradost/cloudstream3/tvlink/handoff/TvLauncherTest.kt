@@ -10,6 +10,7 @@ import com.lagradost.cloudstream3.tvlink.TvLaunchCaller
 import com.lagradost.cloudstream3.tvlink.TvLaunchHostKind
 import com.lagradost.cloudstream3.tvlink.TvLaunchHostPort
 import com.lagradost.cloudstream3.tvlink.TvLaunchHostSnapshot
+import com.lagradost.cloudstream3.tvlink.TvLaunchSession
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
@@ -58,6 +59,18 @@ class TvLauncherTest {
         }
     }
 
+    private class FakeSession : TvLaunchSession {
+        @Volatile
+        var live: Boolean = true
+
+        override fun isLive(): Boolean = live
+
+        override fun <T : Any> withLive(action: () -> T): T? =
+            synchronized(this) {
+                if (live) action() else null
+            }
+    }
+
     private class FakeHostPort(
         var snapshot: TvLaunchHostSnapshot?,
         val events: MutableList<String> = mutableListOf(),
@@ -71,6 +84,8 @@ class TvLauncherTest {
         var navigateCount: Int = 0
         val navigatedGenerators = mutableListOf<RemoteLinkGenerator>()
         var onNavigate: (() -> Unit)? = null
+        var beforeNavigate: (() -> Unit)? = null
+        var afterAccept: (suspend () -> Unit)? = null
 
         override suspend fun captureSnapshot(authenticatedPeerId: String): TvLaunchHostSnapshot? {
             captureCount += 1
@@ -93,12 +108,22 @@ class TvLauncherTest {
         override suspend fun navigateToPlayer(
             mainSnapshot: TvLaunchHostSnapshot,
             generator: RemoteLinkGenerator,
+            session: TvLaunchSession,
+            onAccepted: () -> Unit,
         ): Boolean {
-            navigateCount += 1
-            events += "navigate"
-            onNavigate?.invoke()
-            if (navigateResult) navigatedGenerators += generator
-            return navigateResult
+            beforeNavigate?.invoke()
+            val accepted = session.withLive {
+                navigateCount += 1
+                events += "navigate"
+                onNavigate?.invoke()
+                if (navigateResult) {
+                    navigatedGenerators += generator
+                    onAccepted()
+                }
+                navigateResult
+            } ?: false
+            if (accepted) afterAccept?.invoke()
+            return accepted
         }
     }
 
@@ -194,6 +219,7 @@ class TvLauncherTest {
             link("Other", "https://media.example/other.mp4"),
         ),
         preferredLink: Int? = 0,
+        session: TvLaunchSession = FakeSession(),
     ): TvLaunchRequest = TvLaunchRequest(
         handoffId = "handoff-1",
         profile = profileRef(),
@@ -202,6 +228,7 @@ class TvLauncherTest {
         links = links,
         subtitles = listOf(subtitle()),
         preferredLink = preferredLink,
+        session = session,
         authenticatedPeerId = peerId,
     )
 
@@ -497,4 +524,109 @@ class TvLauncherTest {
             assertTrue(next is TvLaunchResult.Started)
             assertNotNull(PlayerRemotePort.takeForcedInitialLink(created.last()))
         }
+    }
+
+    @Test
+    fun tv_launcher_rejects_session_closed_during_cache_before_navigation() = runBlocking {
+        val events = mutableListOf<String>()
+        val cachePort = FakeCachePort(events)
+        val host = FakeHostPort(hostSnapshot())
+        val session = FakeSession()
+        cachePort.onWrite = { session.live = false }
+        val created = mutableListOf<RemoteLinkGenerator>()
+        val result = launcher(host, cachePort, created = created).launch(
+            request(session = session),
+        )
+
+        assertTrue(result is TvLaunchResult.Rejected)
+        assertEquals(HandoffReason.not_ready, (result as TvLaunchResult.Rejected).reason)
+        assertEquals(0, host.navigateCount)
+        assertTrue(host.navigatedGenerators.isEmpty())
+        assertEquals(1, created.size)
+        assertNull(PlayerRemotePort.takeForcedInitialLink(created.single()))
+    }
+
+    @Test
+    fun tv_launcher_rejects_stale_or_replaced_session_before_navigation() = runBlocking {
+        val events = mutableListOf<String>()
+        val cachePort = FakeCachePort(events)
+        val host = FakeHostPort(hostSnapshot())
+        val staleSession = FakeSession()
+        val replacementSession = FakeSession()
+        cachePort.onWrite = {
+            staleSession.live = false
+            assertTrue(replacementSession.live)
+        }
+        val created = mutableListOf<RemoteLinkGenerator>()
+        val result = launcher(host, cachePort, created = created).launch(
+            request(session = staleSession),
+        )
+
+        assertTrue(result is TvLaunchResult.Rejected)
+        assertEquals(HandoffReason.not_ready, (result as TvLaunchResult.Rejected).reason)
+        assertEquals(0, host.navigateCount)
+        assertTrue(host.navigatedGenerators.isEmpty())
+        assertNull(PlayerRemotePort.takeForcedInitialLink(created.single()))
+
+        // Closing the session just before the main navigation critical step also rejects.
+        val atomicPort = FakeCachePort(mutableListOf())
+        val atomicHost = FakeHostPort(hostSnapshot())
+        val atomicSession = FakeSession()
+        atomicHost.beforeNavigate = { atomicSession.live = false }
+        val atomicCreated = mutableListOf<RemoteLinkGenerator>()
+        val atomicResult = launcher(atomicHost, atomicPort, created = atomicCreated).launch(
+            request(session = atomicSession),
+        )
+        assertTrue(atomicResult is TvLaunchResult.Rejected)
+        assertEquals(HandoffReason.not_ready, (atomicResult as TvLaunchResult.Rejected).reason)
+        assertEquals(0, atomicHost.navigateCount)
+        assertNull(PlayerRemotePort.takeForcedInitialLink(atomicCreated.single()))
+    }
+
+    @Test
+    fun tv_launcher_rejects_empty_links_before_closing_settings() = runBlocking {
+        val events = mutableListOf<String>()
+        val cachePort = FakeCachePort(events)
+        val settings = hostSnapshot(kind = TvLaunchHostKind.SETTINGS, instance = Any())
+        val host = FakeHostPort(settings).apply {
+            afterSettings = hostSnapshot(kind = TvLaunchHostKind.MAIN, instance = Any())
+        }
+        val created = mutableListOf<RemoteLinkGenerator>()
+        val result = launcher(host, cachePort, created = created).launch(
+            request(links = emptyList()),
+        )
+
+        assertTrue(result is TvLaunchResult.Rejected)
+        assertEquals(HandoffReason.unsupported, (result as TvLaunchResult.Rejected).reason)
+        assertEquals(0, host.transitionCount)
+        assertEquals(0, host.navigateCount)
+        assertTrue(cachePort.writtenIds.isEmpty())
+        assertTrue(created.isEmpty())
+    }
+
+    @Test
+    fun tv_launcher_cancellation_after_accepted_navigation_keeps_forced_link() = runBlocking {
+        val events = mutableListOf<String>()
+        val cachePort = FakeCachePort(events)
+        val host = FakeHostPort(hostSnapshot())
+        val accepted = CompletableDeferred<Unit>()
+        val holdAfterAccept = CompletableDeferred<Unit>()
+        host.afterAccept = {
+            accepted.complete(Unit)
+            holdAfterAccept.await()
+        }
+        val created = mutableListOf<RemoteLinkGenerator>()
+        val hostLauncher = launcher(host, cachePort, created = created)
+        val launchRequest = request()
+        val job = async { hostLauncher.launch(launchRequest) }
+        accepted.await()
+        job.cancelAndJoin()
+        assertTrue(job.isCancelled)
+        assertEquals(1, host.navigateCount)
+        assertEquals(1, host.navigatedGenerators.size)
+        assertEquals(1, created.size)
+        val forced = PlayerRemotePort.takeForcedInitialLink(created.single())
+        assertNotNull(forced)
+        assertSame(launchRequest.links[0], forced?.first)
+    }
 }
