@@ -16,6 +16,7 @@ import com.lagradost.cloudstream3.tvlink.handoff.HeaderCachePort
 import com.lagradost.cloudstream3.tvlink.handoff.HeaderCacheWriter
 import com.lagradost.cloudstream3.tvlink.handoff.PhoneActorState
 import com.lagradost.cloudstream3.tvlink.handoff.PhoneConnecting
+import com.lagradost.cloudstream3.tvlink.handoff.PhoneResumePositionStore
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingSessionContext
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingStore
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileSnapshot
@@ -27,12 +28,15 @@ import com.lagradost.cloudstream3.tvlink.handoff.HandoffFailure
 import com.lagradost.cloudstream3.tvlink.handoff.HandoffText
 import com.lagradost.cloudstream3.tvlink.handoff.TvHandoffStatus
 import com.lagradost.cloudstream3.tvlink.handoff.TvLinkPhoneHandoff
+import com.lagradost.cloudstream3.tvlink.handoff.TvResumePositionStore
+import com.lagradost.cloudstream3.tvlink.handoff.TvResumePositionWriter
 import com.lagradost.cloudstream3.tvlink.TvLaunchCaller
 import com.lagradost.cloudstream3.tvlink.TvLaunchHostKind
 import com.lagradost.cloudstream3.tvlink.TvLaunchHostPort
 import com.lagradost.cloudstream3.tvlink.TvLaunchHostSnapshot
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.DataStoreHelper.PosDur
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.ui.result.VideoWatchState
@@ -98,6 +102,26 @@ class ProductionHandoffLoopbackTest {
         override fun read(id: String): DownloadObjects.DownloadHeaderCached? {
             onRead?.invoke()
             return entries[id]
+        }
+    }
+
+    private class FakePhoneResumeStore(var position: Long?, var duration: Long?) : PhoneResumePositionStore {
+        override fun read(episodeId: Int): PosDur? {
+            val p = position ?: return null
+            val d = duration ?: return null
+            return PosDur(p, d)
+        }
+    }
+
+    private class FakeTvResumeStore(var position: Long, var duration: Long) : TvResumePositionStore {
+        data class Write(val account: Int, val episodeId: Int, val position: Long, val duration: Long)
+        val writes = mutableListOf<Write>()
+        override fun read(accountKeyIndex: Int, episodeId: Int): PosDur? =
+            if (position >= 0L) PosDur(position, duration) else null
+        override fun write(accountKeyIndex: Int, episodeId: Int, position: Long, duration: Long) {
+            writes += Write(accountKeyIndex, episodeId, position, duration)
+            this.position = position
+            this.duration = duration
         }
     }
 
@@ -287,6 +311,8 @@ class ProductionHandoffLoopbackTest {
             ),
             mainDispatcher = Dispatchers.Unconfined,
         )
+        val phoneResumeStore = FakePhoneResumeStore(62_056L, 310_656L)
+        val tvResumeStore = FakeTvResumeStore(38_068L, 310_656L)
         val receiverPort = createProductionReceiverSessionPort(
             bindingStore = tvBindingStore,
             launcher = tvLauncher,
@@ -306,6 +332,7 @@ class ProductionHandoffLoopbackTest {
                 )
             },
             onConsentState = { _, _ -> },
+            resumePositionWriter = TvResumePositionWriter(tvResumeStore, Dispatchers.IO),
         )
         val tvAuthorization = receiverLiveAuthorization()
         tvAuthorization.authorizeMain()
@@ -373,6 +400,7 @@ class ProductionHandoffLoopbackTest {
                 },
                 clockMillis = { System.nanoTime() / 1_000_000L },
                 ioDispatcher = Dispatchers.IO,
+                phoneResumePositionStore = phoneResumeStore,
             )
 
         try {
@@ -468,6 +496,12 @@ class ProductionHandoffLoopbackTest {
             awaitStatus(wiring.backend, "op-e2e-1") { it is TvHandoffStatus.Playing }
             assertTrue("TV must launch player", tvHost.navigations.get() >= 1)
             sendJob.join()
+            assertEquals(
+                "fresh active-profile phone position must advance older TV position",
+                listOf(FakeTvResumeStore.Write(4, 1001, 62_056L, 310_656L)),
+                tvResumeStore.writes.toList(),
+            )
+            assertEquals(62_056L, tvResumeStore.read(4, 1001)?.position)
             assertProductionChooserShows(wiring, tvDeviceId, episode)
 
             // Second send AFTER SUCCESS: terminal Playing must not block a fresh operation.

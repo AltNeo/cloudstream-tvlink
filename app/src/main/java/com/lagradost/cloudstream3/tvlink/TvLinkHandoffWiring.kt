@@ -2,6 +2,8 @@ package com.lagradost.cloudstream3.tvlink
 
 import com.lagradost.cloudstream3.tvlink.handoff.HeaderCachePort
 import com.lagradost.cloudstream3.tvlink.handoff.HeaderCacheWriter
+import com.lagradost.cloudstream3.tvlink.handoff.PhoneResumePositionStore
+import com.lagradost.cloudstream3.tvlink.handoff.UpstreamPhoneResumePositionStore
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingSessionContext
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingStore
 import com.lagradost.cloudstream3.tvlink.handoff.ProviderCapabilityLookup
@@ -31,6 +33,7 @@ internal fun createProductionPhoneHandoff(
     contextForTarget: (TvLinkPhoneTarget) -> ProfileBindingSessionContext?,
     clockMillis: () -> Long = { System.nanoTime() / 1_000_000L },
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    phoneResumePositionStore: PhoneResumePositionStore = UpstreamPhoneResumePositionStore,
 ): ProductionPhoneHandoffWiring {
     val adapter = PhoneLiveHandoffAdapter(runtime) { target -> contextForTarget(target) }
     val backend = TvLinkPhoneHandoff(
@@ -43,6 +46,7 @@ internal fun createProductionPhoneHandoff(
         ioDispatcher = ioDispatcher,
         effectScope = scope,
         reconnectSaved = { peerId -> runtime.reconnectSaved(peerId) },
+        phoneResumePositionStore = phoneResumePositionStore,
     )
     TvLinkPhoneBridge.installHandoff(backend)
     scope.coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { backend.close() }

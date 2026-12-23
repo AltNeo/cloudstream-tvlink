@@ -48,6 +48,7 @@ internal class TvLinkPhoneHandoff(
     effects: Executor = boundedEffectExecutor(),
     private val effectScope: CoroutineScope? = null,
     private val reconnectSaved: (suspend (String) -> Boolean)? = null,
+    private val phoneResumePositionStore: PhoneResumePositionStore = UpstreamPhoneResumePositionStore,
 ) : TvLinkHandoffBackend, AutoCloseable {
     private val core = HandoffActorCore("phone")
     private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -182,7 +183,20 @@ internal class TvLinkPhoneHandoff(
         catch (_: Exception) { null }
             ?: throw PreflightFailure(HandoffFailure.NO_LINKS)
         if (cached.id != parentId) throw PreflightFailure(HandoffFailure.NO_LINKS)
-        val mapped = WireMapper.map(cached, request.episode, request.links, capabilities, request.subtitles)
+        val stored = try {
+            phoneResumePositionStore.read(request.episode.id)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Throwable) {
+            null
+        }
+        TvLinkLog.log(if (stored != null) "tvresume source=phone" else "tvresume source=none")
+        val episode = if (stored != null) {
+            request.episode.copy(position = stored.position, duration = stored.duration)
+        } else {
+            request.episode
+        }
+        val mapped = WireMapper.map(cached, episode, request.links, capabilities, request.subtitles)
         if (mapped.links.isEmpty()) {
             val reason = when {
                 mapped.droppedBySource.values.any { it.credential > 0 || it.requiresPhone > 0 } -> HandoffFailure.REQUIRES_PHONE

@@ -4,12 +4,22 @@ import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
 import com.lagradost.cloudstream3.lanlink.wire.Handoff
 import com.lagradost.cloudstream3.tvlink.TvLinkLog
+import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.cloudstream3.utils.DataStoreHelper.PosDur
 import com.lagradost.cloudstream3.utils.VIDEO_POS_DUR
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+
+/** Active phone-profile saved resume position; read off-main while building a handoff. */
+internal interface PhoneResumePositionStore {
+    fun read(episodeId: Int): PosDur?
+}
+
+internal object UpstreamPhoneResumePositionStore : PhoneResumePositionStore {
+    override fun read(episodeId: Int): PosDur? = DataStoreHelper.getViewPos(episodeId)
+}
 
 /** Explicit-profile TV resume position store; never reads or mutates the global selected account. */
 internal interface TvResumePositionStore {
@@ -48,11 +58,10 @@ internal class TvResumePositionWriter(
         effectDispatcher: CoroutineDispatcher = ioDispatcher,
         beforeWrite: suspend () -> Unit,
     ): Boolean = withContext(effectDispatcher) {
-        if (accountKeyIndex < 0 || !isPhoneResumePositionEligible(handoff.startPositionMs, handoff.episode.duration)) {
+        if (accountKeyIndex < 0) {
+            TvLinkLog.log("tvresume source=none")
             return@withContext false
         }
-        val phonePosition = handoff.startPositionMs ?: return@withContext false
-        val duration = handoff.episode.duration
         val episodeId = handoff.episode.id
         val saved = try {
             store.read(accountKeyIndex, episodeId)
@@ -60,10 +69,21 @@ internal class TvResumePositionWriter(
             throw cancel
         } catch (_: Throwable) {
             TvLinkLog.log("tvresume step=read reason=failed")
+            TvLinkLog.log("tvresume source=none")
             return@withContext false
         }
+        val tvSource = if (saved != null) "tv" else "none"
+        if (!isPhoneResumePositionEligible(handoff.startPositionMs, handoff.episode.duration)) {
+            TvLinkLog.log("tvresume source=$tvSource")
+            return@withContext false
+        }
+        val phonePosition = handoff.startPositionMs ?: return@withContext false
+        val duration = handoff.episode.duration
         val tvPosition = saved?.position?.takeIf { it > 0L } ?: 0L
-        if (phonePosition <= tvPosition) return@withContext false
+        if (phonePosition <= tvPosition) {
+            TvLinkLog.log("tvresume source=$tvSource")
+            return@withContext false
+        }
         beforeWrite()
         try {
             store.write(accountKeyIndex, episodeId, phonePosition, duration)
@@ -71,8 +91,10 @@ internal class TvResumePositionWriter(
             throw cancel
         } catch (_: Throwable) {
             TvLinkLog.log("tvresume step=write reason=failed")
+            TvLinkLog.log("tvresume source=$tvSource")
             return@withContext false
         }
+        TvLinkLog.log("tvresume source=phone")
         true
     }
 }
