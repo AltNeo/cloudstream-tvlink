@@ -1,6 +1,7 @@
 package com.lagradost.cloudstream3.tvlink.handoff
 
 import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.newDrmExtractorLink
 import com.lagradost.cloudstream3.lanlink.wire.Handoff
 import com.lagradost.cloudstream3.lanlink.wire.HandoffState
 import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
@@ -17,6 +18,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import java.io.File
 import java.nio.file.Files
+import java.util.UUID
 import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
 import kotlinx.coroutines.CoroutineScope
@@ -278,7 +280,13 @@ class ActorPhoneReviewCoverageTest {
         // DRM link: UNSUPPORTED, no offer.
         val drm = Harness()
         try {
-            val drmLink = link(source = "DrmSource", url = "https://media.example/drm.mpd", type = ExtractorLinkType.DASH)
+            val drmLink = newDrmExtractorLink(
+                source = "DrmSource",
+                name = "Placeholder DRM",
+                url = "https://media.example/drm.mpd",
+                type = ExtractorLinkType.DASH,
+                uuid = UUID.fromString("00000000-0000-0000-0000-000000000000"),
+            )
             val job = drm.launchSend(request("op-drm", listOf(drmLink)))
             awaitUpdate(drm.backend, "op-drm") {
                 it is TvHandoffStatus.CantPlay && it.failure == HandoffFailure.UNSUPPORTED
@@ -456,6 +464,15 @@ class ActorPhoneReviewCoverageTest {
             h.backend.checkTimeouts(h.now)
             awaitUpdate(h.backend, "op-first") { it is TvHandoffStatus.CantPlay }
             job.join()
+            // Wait for the terminal decline effect to dispatch before taking the inert baseline.
+            val declineDeadline = System.nanoTime() + 2_000_000_000L
+            while (h.transport.decisions.none { it.requestId == savedOffer.requestId && !it.approved } &&
+                System.nanoTime() < declineDeadline
+            ) delay(10)
+            assertTrue(
+                "terminal consent timeout must dispatch its decline before dead-handle baseline",
+                h.transport.decisions.any { it.requestId == savedOffer.requestId && !it.approved },
+            )
             // Dead handle callbacks after terminal are inert: no sends, no new prompt, safe no-op.
             val offersBefore = h.transport.offers.size
             val decisionsBefore = h.transport.decisions.size

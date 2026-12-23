@@ -34,8 +34,22 @@ class HandoffActorStage3Test {
     @get:Rule val timeout = Timeout.seconds(20)
 
     private class FakeCache : HeaderCachePort {
-        override fun write(id: String, header: DownloadObjects.DownloadHeaderCached) {}
-        override fun read(id: String): DownloadObjects.DownloadHeaderCached? = null
+        private val entries = HashMap<String, DownloadObjects.DownloadHeaderCached>().apply {
+            put(
+                "2001",
+                DownloadObjects.DownloadHeaderCached(
+                    apiName = "PlaceholderProvider",
+                    url = "https://media.example/show-from-cache",
+                    type = TvType.Movie,
+                    name = "Placeholder Show",
+                    poster = "https://media.example/poster.jpg",
+                    cacheTime = 1L,
+                    id = 2001,
+                ),
+            )
+        }
+        override fun write(id: String, header: DownloadObjects.DownloadHeaderCached) { entries[id] = header }
+        override fun read(id: String): DownloadObjects.DownloadHeaderCached? = entries[id]
     }
 
     private class FakeTransport(var offerOk: Boolean = true) : HandoffTransportPort {
