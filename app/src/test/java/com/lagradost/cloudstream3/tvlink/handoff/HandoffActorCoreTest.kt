@@ -93,18 +93,17 @@ class HandoffActorCoreTest {
             )
             assertTrue(await(blockerEntered))
 
-            val authorized = CountDownLatch(1)
             val actionRan = AtomicBoolean(false)
             val completions = AtomicInteger(0)
             core.effect(
                 origin = origin,
                 operation = 9L,
-                guard = { authorized.countDown(); true },
                 block = { lease -> core.irreversible(lease) { actionRan.set(true) } },
                 completed = { completions.incrementAndGet() },
                 failed = { },
             )
-            assertTrue("second effect authorized/queued", await(authorized))
+            // Effect is queued behind the blocked I/O lane, before it can run/authorize.
+            Thread.sleep(100)
 
             val closed = CountDownLatch(1)
             core.post {
@@ -153,6 +152,72 @@ class HandoffActorCoreTest {
             assertTrue(await(blockerCompleted, 2_000L))
             Thread.sleep(100)
             assertTrue(completions.get() >= 0)
+        } finally {
+            core.close()
+        }
+    }
+
+    @Test
+    fun fence_peer_invalidates_own_queued_action_but_leaves_other_peer_usable() {
+        val core = HandoffActorCore("test")
+        val originA = ActorOrigin(1L, "peer-A")
+        val originB = ActorOrigin(2L, "peer-B")
+        try {
+            val setup = CountDownLatch(1)
+            core.post {
+                core.update(originB, 20L, true)
+                core.update(originA, 10L, true)
+                setup.countDown()
+            }
+            assertTrue(await(setup))
+
+            val blockerEntered = CountDownLatch(1)
+            val releaseBlocker = CountDownLatch(1)
+            core.effect(
+                origin = originA,
+                operation = 10L,
+                block = {
+                    blockerEntered.countDown()
+                    assertTrue(releaseBlocker.await(3, TimeUnit.SECONDS))
+                },
+                completed = { },
+                failed = { },
+            )
+            assertTrue(await(blockerEntered))
+
+            val actionA = AtomicBoolean(false)
+            val completionsA = AtomicInteger(0)
+            core.effect(
+                origin = originA,
+                operation = 10L,
+                block = { lease -> core.irreversible(lease) { actionA.set(true) } },
+                completed = { completionsA.incrementAndGet() },
+                failed = { },
+            )
+            Thread.sleep(100)
+
+            // Fencing peer-A invalidates its lease immediately while the other peer session survives.
+            core.fencePeer("peer-A")
+            releaseBlocker.countDown()
+            Thread.sleep(180)
+            assertFalse("fenced peer irreversible action must not run", actionA.get())
+            assertEquals(0, completionsA.get())
+
+            val updatedB = CountDownLatch(1)
+            core.post {
+                core.update(originB, 21L, true)
+                updatedB.countDown()
+            }
+            assertTrue(await(updatedB))
+            val actionB = CountDownLatch(1)
+            core.effect(
+                origin = originB,
+                operation = 21L,
+                block = { lease -> core.irreversible(lease) { actionB.countDown() } },
+                completed = { },
+                failed = { },
+            )
+            assertTrue("other peer remains usable after fencing peer-A", await(actionB))
         } finally {
             core.close()
         }

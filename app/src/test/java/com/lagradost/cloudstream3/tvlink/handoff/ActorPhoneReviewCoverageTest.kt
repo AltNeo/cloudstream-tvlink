@@ -52,6 +52,7 @@ class ActorPhoneReviewCoverageTest {
         var handoffOk: Boolean = true,
         var decisionOk: Boolean = true,
         var onHandoff: (() -> Unit)? = null,
+        var onDecision: (() -> Unit)? = null,
     ) : HandoffTransportPort {
         val offers = ArrayList<ProfileBindingOffer>()
         val quotes = ArrayList<ProfileBindingQuote>()
@@ -68,6 +69,7 @@ class ActorPhoneReviewCoverageTest {
         }
         override fun sendDecision(decision: ProfileBindingDecision, binding: HandoffTransportBinding): Boolean {
             decisions += decision
+            onDecision?.invoke()
             return decisionOk
         }
         override fun sendStatus(status: HandoffStatus, binding: HandoffTransportBinding): Boolean {
@@ -86,7 +88,7 @@ class ActorPhoneReviewCoverageTest {
     }
 
     private inner class Harness(
-        val store: ProfileBindingStore = newStore(),
+        val storeDir: File = File(Files.createTempDirectory("tvlink-actor-review").toFile(), "tvlink"),
         val cache: FakeCache = FakeCache(),
         val transport: FakeTransport = FakeTransport(),
         val sessionPort: SessionPort = SessionPort(context()),
@@ -96,6 +98,7 @@ class ActorPhoneReviewCoverageTest {
         val consentId: () -> String = { requestId },
         val handoffId: () -> String = { "handoff-1" },
     ) {
+        val store: ProfileBindingStore = ProfileBindingStore(storeDir)
         val backend = TvLinkPhoneHandoff(
             sessionPort = sessionPort,
             transport = transport,
@@ -486,6 +489,86 @@ class ActorPhoneReviewCoverageTest {
             assertEquals(offersBefore, h.transport.offers.size)
             assertEquals(decisionsBefore, h.transport.decisions.size)
             assertTrue(h.backend.promptOwner(savedOffer.requestId) == null)
+        } finally { h.stop() }
+    }
+
+    @Test
+    fun actor_blocked_persist_after_forget_cannot_recreate_binding_and_fresh_consent_works() = runBlocking<Unit> {
+        var requestSeq = 0
+        val decisionEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseDecision = java.util.concurrent.CountDownLatch(1)
+        val transport = FakeTransport().also { t ->
+            t.onDecision = {
+                decisionEntered.countDown()
+                releaseDecision.await(3, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        }
+        val h = Harness(
+            transport = transport,
+            consentId = { "req-${++requestSeq}" },
+            handoffId = { "handoff-${requestSeq}" },
+        )
+        try {
+            val firstJob = h.launchSend(request("op-forget-persist"))
+            var offerDeadline = System.nanoTime() + 3_000_000_000L
+            while (h.transport.offers.isEmpty() && System.nanoTime() < offerDeadline) delay(10)
+            val offer = h.transport.offers.single()
+            h.backend.deliverMessage(
+                TvLinkPhoneInbound.Quote(
+                    ProfileBindingQuote(offer.requestId, 2, "Phone Profile", "Living Room TV", "Pixel 9", bindingId),
+                ),
+                context(),
+            )
+            offerDeadline = System.nanoTime() + 2_000_000_000L
+            while (h.backend.promptOwner(offer.requestId) == null && System.nanoTime() < offerDeadline) delay(10)
+            val handle = requireNotNull(h.backend.promptOwner(offer.requestId))
+
+            // Hold the IO lane in the phone decision send, then queue persist behind it.
+            handle.allow()
+            assertTrue(decisionEntered.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            h.backend.deliverMessage(
+                TvLinkPhoneInbound.Decision(ProfileBindingDecision(offer.requestId, approved = true, bindingId = bindingId)),
+                context(),
+            )
+            Thread.sleep(120)
+
+            // Forget while persist is queued/blocked: synchronous fence must win when IO releases.
+            h.backend.onPeerForgotten(peerId)
+            releaseDecision.countDown()
+            Thread.sleep(250)
+            assertNull(h.store.bindingFor(peerId))
+            assertNull(ProfileBindingStore(h.storeDir).bindingFor(peerId))
+            firstJob.cancel()
+
+            // Fresh session + fresh explicit consent succeeds.
+            transport.onDecision = null
+            val freshCtx = context(token = "token-2", generation = 2L)
+            h.sessionPort.session = freshCtx
+            h.backend.onSessionChanged(freshCtx)
+            val freshJob = h.launchSend(request("op-fresh-after-forget"))
+            val freshOfferDeadline = System.nanoTime() + 3_000_000_000L
+            while (h.transport.offers.size < 2 && System.nanoTime() < freshOfferDeadline) delay(10)
+            assertEquals(2, h.transport.offers.size)
+            val freshOffer = h.transport.offers.last()
+            val freshBinding = "2".repeat(32)
+            h.backend.deliverMessage(
+                TvLinkPhoneInbound.Quote(
+                    ProfileBindingQuote(freshOffer.requestId, 2, "Phone Profile", "Living Room TV", "Pixel 9", freshBinding),
+                ),
+                freshCtx,
+            )
+            val freshPromptDeadline = System.nanoTime() + 2_000_000_000L
+            while (h.backend.promptOwner(freshOffer.requestId) == null && System.nanoTime() < freshPromptDeadline) delay(10)
+            val freshHandle = requireNotNull(h.backend.promptOwner(freshOffer.requestId))
+            freshHandle.allow()
+            h.backend.deliverMessage(
+                TvLinkPhoneInbound.Decision(ProfileBindingDecision(freshOffer.requestId, approved = true, bindingId = freshBinding)),
+                freshCtx,
+            )
+            val persistedDeadline = System.nanoTime() + 3_000_000_000L
+            while (h.store.bindingFor(peerId)?.bindingId != freshBinding && System.nanoTime() < persistedDeadline) delay(10)
+            assertEquals(freshBinding, h.store.bindingFor(peerId)?.bindingId)
+            freshJob.cancel()
         } finally { h.stop() }
     }
 

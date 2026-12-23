@@ -44,6 +44,7 @@ class ProfileBindingStoreTest {
         tvProfile: ProfileSnapshot = profile(4, "Living Room Profile"),
         phoneDecision: ProfileBindingDecision = decision(requestId, true, bindingId),
         tvDecision: ProfileBindingDecision = decision(requestId, true, bindingId),
+        stillCurrent: () -> Boolean = { true },
     ): Boolean = store.recordApprovedBinding(
         authenticatedPeerId = peerId,
         requestId = requestId,
@@ -52,7 +53,29 @@ class ProfileBindingStoreTest {
         tvProfile = tvProfile,
         phoneDecision = phoneDecision,
         tvDecision = tvDecision,
+        stillCurrent = stillCurrent,
     )
+
+    @Test
+    fun still_current_false_refuses_exact_peer_and_preserves_other_binding() {
+        val dir = directory()
+        val store = ProfileBindingStore(dir)
+        assertTrue(record(store, peerId = "peer-other", requestId = "request-other", bindingId = bindingId1))
+        assertFalse(
+            record(
+                store,
+                peerId = "peer-forgotten",
+                requestId = "request-forgotten",
+                bindingId = bindingId2,
+                stillCurrent = { false },
+            ),
+        )
+        assertNull(store.bindingFor("peer-forgotten"))
+        assertEquals(bindingId1, store.bindingFor("peer-other")?.bindingId)
+        val reopened = ProfileBindingStore(dir)
+        assertNull(reopened.bindingFor("peer-forgotten"))
+        assertEquals(bindingId1, reopened.bindingFor("peer-other")?.bindingId)
+    }
 
     @Test
     fun profile_binding_round_trip_and_bounds() {
