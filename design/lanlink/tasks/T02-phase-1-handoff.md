@@ -10,10 +10,12 @@ Status: **SPEC GATE PASS (core/non-UI)**. Phase 1 is in progress and not complet
   - Pairing UX (`7ec52657a`, via `tvlink/t01-pairing-ux`).
   - P1.8a consent UI component (`f02782927`, merge `4af631770`; `HandoffUiTextTest` 3/3 and androidTest compile PASS). Component only, not wired.
   - P1.5a player port hook (`a36816c9f`; `PlayerRemotePortTest` 1/1 PASS) and P1.5b remote link generator (`1a98499ef`; `RemoteLinkGeneratorTest` 3/3 PASS), merge `881ffeb0d`. Generator is not wired to the receiver.
-- **Parked, not merged: P1.2 URL/header policy.** Escalation tip `aff69edfd` (compile fix on `05282bbf8`). Focused wire and shared-policy tests 20/20 PASS. Full `:lanlink:test` 73/73 PASS. `PortabilityCheckTest` 5/6 PASS, 1 FAIL (referer expectation). No assemble run. Flash blocker: Unicode-space prefix in userinfo, and malformed `Referer` ports and brackets. Director notified; no third attempt.
-- **Implemented, not merged; re-review required:** P1.4 profile binding (`tvlink/t02-profile-gate`; random 128-bit TV-issued binding-id redesign, focused wire 13/13 and store/gate 15/15 PASS at `b0cfac6ab`). Simplified entry store with delete-on-revoke/forget, fresh atomic file after corrupt/failed write, no lifetime peer cap, no repair mode/tombstones/monotonic counters. This branch merges latest P1 feature `1de28066b`. Sonnet Medium security re-review required.
-- **In progress:** P1.6 header cache writer (author active). Not merged.
-- **Not started:** P1.3b wire mapper, P1.3c phone headers, P1.7a/b handoff wiring and consent transport, P1.8b phone overlay.
+- **Merged: P1.2 URL/header policy allowlist** (`04f1383dc`, merge `1de28066b`). Both reviewers PASS (finder 9664, Flash 95104). `:lanlink:test` 72/72, `PortabilityCheckTest` 6/6, `assemblePrereleaseDebug` PASS. One full-match allowlist; supersedes the old shared policy.
+- **Merged: P1.4 profile binding primitive** (`tvlink/t02-profile-gate` at `e939c578c`, merge `e0156538e`). Random 128-bit `bindingId` (32 lowercase hex), explicit approval on both devices, revoke/delete/reapprove issues a fresh id. Store 11/11 and gate 4/4 focused. Combined: `:lanlink:test` 72/72, app `tvlink.*` 217/217. Sonnet resolution PASS. Obsolete gen/tombstone/repair notes are superseded.
+- **Merged: P1.3c phone request headers** (`683dedaaf`, merge `ebd50669c`; `PhoneRequestHeadersTest` 3/3 PASS; Sonnet 9664 PASS).
+- **Merged: P1.6a header cache writer** (`ee4670891`, merge `f316a7021`; `HeaderCacheWriterTest` 4/4 PASS; Sonnet security PASS). Not wired to TvLauncher.
+- **Not started:** P1.3b wire mapper, P1.7a/b handoff wiring and consent transport, P1.8b phone overlay.
+- **Not claimed:** full P1 merged, and any device checks (none run).
 - **Not implemented:** full URL/header policy, receiver wiring. Credential headers fail closed per link and subtitle.
 - **Test scope:** placeholder hosts only (`media.example`). No real URLs, tokens, or secrets in docs.
 

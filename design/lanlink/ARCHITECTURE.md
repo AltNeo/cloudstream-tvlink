@@ -309,9 +309,9 @@ How they're executed:
 - Then the relevant UI refreshes once per batch (home resume list, library) through existing reload events.
 
 ### 8.5 Profiles
-- Account indices are device-local and get reused. So bindings are `ProfileBinding{peerId, localAccountKeyIndex, remoteAccountKeyIndex, bindingGen}`, explicitly approved on both devices. There's no implicit 0→0 default — the first-sync dialog asks.
+- Account indices are device-local and get reused. So bindings are `ProfileBinding{peerId, localAccountKeyIndex, remoteAccountKeyIndex, bindingId}`, where `bindingId` is a random 128-bit value (32 lowercase hex chars), not a counter. Each binding needs explicit approval on both devices before the first send. There's no implicit 0→0 default — the first-sync dialog asks.
 - PIN-locked profiles are excluded unless the user enables them in the binding dialog, which requires entering the PIN on that device.
-- Deleting, recreating or re-locking a profile bumps `bindingGen` and revokes the binding. Queued records for the old generation are dropped.
+- Deleting, recreating or re-locking a profile revokes the binding. Re-approval after a revoke requires explicit consent on both devices and issues a fresh random `bindingId`. Queued records for the revoked `bindingId` are dropped.
 - On the TV, handoff playback is accepted only when the TV's active profile is the bound one (§6.4). So `setViewPosAndResume` (which uses `currentAccount`) always writes into the right profile.
 
 ---

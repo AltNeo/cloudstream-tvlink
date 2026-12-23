@@ -10,6 +10,6 @@
 - **TV per-phone revoke.** Deferred.
 - **Scanner device checks.** NOT TESTED: actual phone camera scan, scanner open and cancel, download module flow, and API 23 scanner device. The emulator covers only the plain unavailable path.
 - **No exported deeplink.** Retained by decision; the obsolete camera-optional note is removed.
-- **P1.2 URL policy escalation (PARKED, Director notified).** Flash blocker: Unicode-space prefix in userinfo is not rejected, and malformed `Referer` ports and brackets. Escalation tip `aff69edfd`. `PortabilityCheckTest` 1 FAIL (referer expectation). No third attempt; no merge until approved.
-- **P1.4 profile binding fail-closed failures.** Two `ProfileBindingStoreTest` cases fail (pending-marker and stale-tombstone). Routed to author for correction.
-- **P1 URL and header policy.** Full host-scoped policy not implemented. Credential headers fail closed per link and subtitle until an approved H1–H6 hook exists.
+- **P1.2 URL policy: resolved.** Allowlist merged at `1de28066b` after both reviewers PASS. The earlier escalation notes are superseded.
+- **P1.4 profile binding: resolved.** Random 128-bit `bindingId` merged at `e0156538e`. Earlier generation, tombstone and repair failures are superseded. Device checks not run.
+- **P1 host-scoped credentials.** Allowlist policy is merged. Cookie and Authorization forwarding stays fail-closed per link and subtitle until an approved H1–H6 hook exists.
