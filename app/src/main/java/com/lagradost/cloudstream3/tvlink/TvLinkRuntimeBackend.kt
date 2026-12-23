@@ -13,10 +13,12 @@ import kotlinx.coroutines.withTimeoutOrNull
  */
 internal class TvLinkRuntimeBackend(
     private val initTimeoutMillis: Long = INIT_TIMEOUT_MILLIS,
+    private val phoneOverride: (suspend () -> TvLinkPhoneActions?)? = null,
 ) : TvLinkUiBackend {
     private suspend fun phone(): TvLinkPhoneActions? =
         try {
-            withTimeoutOrNull(initTimeoutMillis) { TvLink.awaitPhoneActions() }
+            if (phoneOverride != null) phoneOverride.invoke()
+            else withTimeoutOrNull(initTimeoutMillis) { TvLink.awaitPhoneActions() }
         } catch (cancel: kotlinx.coroutines.CancellationException) {
             throw cancel
         } catch (_: Throwable) {
@@ -33,6 +35,10 @@ internal class TvLinkRuntimeBackend(
 
     override suspend fun pair(invite: PairingInvite): String? =
         (phone() as? TvLinkPairingActions)?.pair(invite)
+
+    override suspend fun pairDetailed(invite: PairingInvite): TvLinkPairingOutcome =
+        (phone() as? TvLinkPairingActions)?.pairDetailed(invite)
+            ?: TvLinkPairingOutcome.Failed(TvLinkPairingFailure.OTHER)
 
     override suspend fun reconnect(peerId: String, endpoint: ManualEndpoint): Boolean =
         phone()?.reconnect(peerId, endpoint) ?: false

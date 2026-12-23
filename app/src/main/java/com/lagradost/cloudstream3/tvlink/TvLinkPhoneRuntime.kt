@@ -93,32 +93,37 @@ internal class TvLinkPhoneRuntime(
     override suspend fun issueQr(): TvLinkQrPayload? = null
 
     override suspend fun pairDetailed(invite: PairingInvite): TvLinkPairingOutcome = withContext(ioDispatcher) {
-        lastPairFailure = TvLinkPairingFailure.OTHER
-        val peer = pair(invite)
-        if (peer != null) TvLinkPairingOutcome.Success(peer)
-        else TvLinkPairingOutcome.Failed(lastPairFailure)
+        workMutex.withLock {
+            lastPairFailure = TvLinkPairingFailure.OTHER
+            val peer = pairLocked(invite)
+            if (peer != null) TvLinkPairingOutcome.Success(peer)
+            else TvLinkPairingOutcome.Failed(lastPairFailure)
+        }
     }
 
-    override suspend fun pair(invite: PairingInvite): String? = withContext(ioDispatcher) {
-        workMutex.withLock {
-            val scheduler = RealtimePhonePairingScheduler()
-            var transferred = false
-            var persistedPeerId: String? = null
-            try {
-                val result = runInterruptible {
-                    pairBlocking(invite, scheduler, { transferred = true }, { persistedPeerId = it })
-                }
-                currentCoroutineContext().ensureActive()
-                result
-            } catch (cancellation: CancellationException) {
-                persistedPeerId?.let { publishPersistedPeerUnavailable(it) }
-                throw cancellation
-            } catch (_: Exception) {
-                persistedPeerId?.let { publishPersistedPeerUnavailable(it) }
-                null
-            } finally {
-                if (!transferred) scheduler.close()
+    override suspend fun pair(invite: PairingInvite): String? = when (val outcome = pairDetailed(invite)) {
+        is TvLinkPairingOutcome.Success -> outcome.peerId
+        is TvLinkPairingOutcome.Failed -> null
+    }
+
+    private suspend fun pairLocked(invite: PairingInvite): String? {
+        val scheduler = RealtimePhonePairingScheduler()
+        var transferred = false
+        var persistedPeerId: String? = null
+        return try {
+            val result = runInterruptible {
+                pairBlocking(invite, scheduler, { transferred = true }, { persistedPeerId = it })
             }
+            currentCoroutineContext().ensureActive()
+            result
+        } catch (cancellation: CancellationException) {
+            persistedPeerId?.let { publishPersistedPeerUnavailable(it) }
+            throw cancellation
+        } catch (_: Exception) {
+            persistedPeerId?.let { publishPersistedPeerUnavailable(it) }
+            null
+        } finally {
+            if (!transferred) scheduler.close()
         }
     }
 
