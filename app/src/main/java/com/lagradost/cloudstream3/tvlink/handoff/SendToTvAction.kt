@@ -11,8 +11,10 @@ import com.lagradost.cloudstream3.utils.txt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 /** A saved TV as the phone sees it right now. Names are display text only. */
 internal data class TvTarget(
@@ -32,6 +34,8 @@ internal class SendToTvRequest(
     val episode: ResultEpisode,
     val links: List<ExtractorLink>,
     val subtitles: List<SubtitleData>,
+    /** Opaque id of this send. The backend tags every status for it with the same id. */
+    val operationId: String = UUID.randomUUID().toString(),
 ) {
     override fun toString(): String = "SendToTvRequest(links=${links.size}, subs=${subtitles.size})"
 }
@@ -61,6 +65,11 @@ internal sealed interface TvHandoffStatus {
     data object Declined : TvHandoffStatus
 }
 
+/** A status for one send. [operationId] must equal [SendToTvRequest.operationId]; null is ignored. */
+internal data class TvHandoffUpdate(val operationId: String?, val status: TvHandoffStatus) {
+    override fun toString(): String = "TvHandoffUpdate(status=${status.javaClass.simpleName})"
+}
+
 /**
  * The only thing the UI needs from the runtime. The backend owns profile consent and session
  * sending; the UI never approves anything. P1.7a provides the real implementation.
@@ -69,8 +78,11 @@ internal interface TvLinkHandoffBackend {
     /** Paired TVs with live readiness and grants. */
     val targets: StateFlow<List<TvTarget>>
 
-    /** Redacted status of the current handoff. */
-    val status: StateFlow<TvHandoffStatus>
+    /**
+     * Redacted status, tagged with the operation it belongs to. The UI ignores updates whose id is
+     * not the current send, so a stale or late status can never change a newer card.
+     */
+    val status: StateFlow<TvHandoffUpdate>
 
     /** Re-check that [peerId] is still connected with a play grant, right before sending. */
     fun isSendable(peerId: String): Boolean
@@ -134,8 +146,10 @@ internal data class HandoffUiState(
 
 /**
  * UI-side flow around the backend: picker, recheck after resolution, explicit local fallback.
- * Main-thread owner. The pending request is kept in memory only while a fallback can be offered
- * or a picker is open, and is dropped by [clear].
+ * Main-thread owner. Each [begin] is one operation: its send job is tracked and cancelled, and
+ * anything tagged with an older operation id (status, exception) is ignored. The request is held
+ * in memory only while a fallback can still be offered, and is dropped on success, a terminal
+ * failure without fallback, [clear] or [playHere].
  */
 internal class SendToTvController(
     private val backend: TvLinkHandoffBackend,
@@ -146,15 +160,14 @@ internal class SendToTvController(
     private val mutable = MutableStateFlow(HandoffUiState())
     val state: StateFlow<HandoffUiState> = mutable
 
-    private var pending: SendToTvRequest? = null
+    private var currentOp: String? = null
+    private var terminal = false
+    private var held: SendToTvRequest? = null
+    private var sendJob: Job? = null
     private var lastTvName: String = "TV"
 
     init {
-        scope.launch {
-            backend.status.collect { status ->
-                if (status != TvHandoffStatus.Idle) mutable.value = mutable.value.copy(status = status)
-            }
-        }
+        scope.launch { backend.status.collect(::onBackendUpdate) }
     }
 
     /** Whether the action should be offered now: a ready session with a play grant. */
@@ -162,80 +175,106 @@ internal class SendToTvController(
 
     /** Called after upstream has resolved every link. Re-reads readiness at this moment. */
     fun begin(request: SendToTvRequest) {
+        invalidate()
         mutable.value = HandoffUiState()
-        pending = null
+        currentOp = request.operationId
+        held = request
         val targets = backend.targets.value
         targets.firstOrNull()?.let { lastTvName = it.name }
         if (request.links.isEmpty()) {
-            fail(HandoffFailure.NO_LINKS, null)
+            fail(HandoffFailure.NO_LINKS, canPlayHere = false)
             return
         }
         val ready = targets.filter { it.sendable }
         when {
-            ready.isEmpty() -> {
-                pending = request
-                fail(HandoffFailure.DISCONNECTED, request, canPlayHere = true)
-            }
+            ready.isEmpty() -> fail(HandoffFailure.DISCONNECTED, canPlayHere = true)
             ready.size == 1 -> send(ready[0], request)
-            else -> {
-                pending = request
-                mutable.value = HandoffUiState(picker = TvPicker(targets))
-            }
+            else -> mutable.value = HandoffUiState(picker = TvPicker(targets))
         }
     }
 
     fun choose(peerId: String) {
-        val request = pending ?: return
+        val request = held ?: return
+        if (mutable.value.picker == null || currentOp != request.operationId) return
         val target = backend.targets.value.firstOrNull { it.peerId == peerId && it.sendable }
         if (target == null) {
             mutable.value = HandoffUiState()
-            fail(HandoffFailure.DISCONNECTED, request, canPlayHere = true)
+            fail(HandoffFailure.DISCONNECTED, canPlayHere = true)
             return
         }
-        pending = null
         send(target, request)
     }
 
-    /** Explicit "Play here". Runs the local fallback once, then clears. */
+    /** Explicit "Play here", only while a fallback is offered. Runs once, then clears. */
     fun playHere() {
-        val request = pending ?: return
-        pending = null
+        val offered = (mutable.value.status as? TvHandoffStatus.CantPlay)?.canPlayHere == true
+        val request = held
+        if (!offered || request == null) return
+        invalidate()
         mutable.value = HandoffUiState()
         playHere(request)
     }
 
-    /** Next action, Back, or session end. Drops any pending request. */
+    /** Next action, Back, or session end. Cancels the send and drops the held request. */
     fun clear() {
-        pending = null
+        invalidate()
         mutable.value = HandoffUiState()
+    }
+
+    private fun invalidate() {
+        sendJob?.cancel()
+        sendJob = null
+        currentOp = null
+        terminal = false
+        held = null
     }
 
     private fun send(target: TvTarget, request: SendToTvRequest) {
         lastTvName = target.name
         // Recheck right before sending: the session can drop while links resolve or the picker is open.
         if (!backend.isSendable(target.peerId)) {
-            pending = request
-            fail(HandoffFailure.DISCONNECTED, request, canPlayHere = true)
+            fail(HandoffFailure.DISCONNECTED, canPlayHere = true)
             return
         }
         mutable.value = HandoffUiState(status = TvHandoffStatus.Sending(target.name))
-        scope.launch {
+        val op = request.operationId
+        sendJob = scope.launch {
             try {
                 backend.send(target.peerId, request)
             } catch (cancel: CancellationException) {
-                throw cancel
+                throw cancel // a cancelled send is never a failure
             } catch (_: Throwable) {
-                // Never surface exception text: it could carry a URL.
-                mutable.value = HandoffUiState(
-                    status = TvHandoffStatus.CantPlay(target.name, HandoffFailure.NOT_READY),
-                )
+                // Never surface exception text: it could carry a URL. Ignore if no longer current.
+                if (currentOp == op && !terminal) fail(HandoffFailure.NOT_READY, canPlayHere = false)
             }
         }
     }
 
-    private fun fail(failure: HandoffFailure, request: SendToTvRequest?, canPlayHere: Boolean = false) {
-        mutable.value = HandoffUiState(
-            status = TvHandoffStatus.CantPlay(lastTvName, failure, canPlayHere = canPlayHere && request != null),
+    private fun onBackendUpdate(update: TvHandoffUpdate) {
+        val op = update.operationId ?: return
+        if (op != currentOp || terminal) return
+        when (val status = update.status) {
+            TvHandoffStatus.Idle -> return
+            is TvHandoffStatus.Sending -> mutable.value = HandoffUiState(status = status)
+            is TvHandoffStatus.Playing -> finish(status, keepRequest = false)
+            TvHandoffStatus.Declined -> finish(status, keepRequest = false)
+            is TvHandoffStatus.CantPlay -> {
+                lastTvName = status.tvName
+                finish(status, keepRequest = status.canPlayHere)
+            }
+        }
+    }
+
+    private fun finish(status: TvHandoffStatus, keepRequest: Boolean) {
+        terminal = true
+        if (!keepRequest) held = null
+        mutable.value = HandoffUiState(status = status)
+    }
+
+    private fun fail(failure: HandoffFailure, canPlayHere: Boolean) {
+        finish(
+            TvHandoffStatus.CantPlay(lastTvName, failure, canPlayHere = canPlayHere && held != null),
+            keepRequest = canPlayHere,
         )
     }
 }
