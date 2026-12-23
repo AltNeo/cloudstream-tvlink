@@ -1,11 +1,13 @@
 package com.lagradost.cloudstream3.tvlink
 
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.activity.compose.setContent
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.lagradost.cloudstream3.MainActivity
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -20,15 +22,12 @@ class TvLinkPairingScreenTest {
         val events = mutableListOf<TvLinkUiEvent>()
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
-                activity.setContent { TvLinkPairingScreen(TvLinkUiState(TvLinkUiRole.TV)) { events += it } }
+                activity.setContent { TvLinkPairingScreen(TvLinkUiState(TvLinkUiRole.TV)) { synchronized(events) { events += it } } }
             }
-            val instrumentation = InstrumentationRegistry.getInstrumentation()
-            instrumentation.waitForIdleSync()
-            val root = instrumentation.uiAutomation.rootInActiveWindow
-            val nodes = root.findAccessibilityNodeInfosByText("Pair a phone")
-            assertTrue(nodes.any { it.isFocusable && it.performAction(AccessibilityNodeInfo.ACTION_CLICK) })
-            instrumentation.waitForIdleSync()
-            assertTrue(events.any { it == TvLinkUiEvent.IssueQr })
+            val button = waitForNode("Pair a phone") { it.isFocusable }
+            assertNotNull("Pair a phone must be focusable", button)
+            assertTrue(button!!.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            assertTrue(waitUntil { synchronized(events) { events.any { it == TvLinkUiEvent.IssueQr } } })
         }
     }
 
@@ -42,20 +41,17 @@ class TvLinkPairingScreenTest {
         )
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
-                activity.setContent { TvLinkPairingScreen(state) { events += it } }
+                activity.setContent { TvLinkPairingScreen(state) { synchronized(events) { events += it } } }
             }
-            val instrumentation = InstrumentationRegistry.getInstrumentation()
-            instrumentation.waitForIdleSync()
-            val root = instrumentation.uiAutomation.rootInActiveWindow
+            waitForNode("Waiting for phone...")
+            val root = requireRoot()
             assertTrue(root.findAccessibilityNodeInfosByText("Waiting for phone...").isNotEmpty())
             assertTrue(root.findAccessibilityNodeInfosByText("Pairing QR code").isNotEmpty())
             assertTrue(root.findAccessibilityNodeInfosByText(invite).isNotEmpty())
             assertTrue(root.findAccessibilityNodeInfosByText("Hide pairing link").isNotEmpty())
-            val toggle = root.findAccessibilityNodeInfosByText("Hide pairing link")
-                .firstOrNull { it.isFocusable }
+            val toggle = waitForNode("Hide pairing link") { it.isFocusable }
             assertTrue(toggle != null && toggle.performAction(AccessibilityNodeInfo.ACTION_CLICK))
-            instrumentation.waitForIdleSync()
-            assertTrue(events.any { it == TvLinkUiEvent.ToggleInviteText })
+            assertTrue(waitUntil { synchronized(events) { events.any { it == TvLinkUiEvent.ToggleInviteText } } })
         }
     }
 
@@ -70,9 +66,8 @@ class TvLinkPairingScreenTest {
             scenario.onActivity { activity ->
                 activity.setContent { TvLinkPairingScreen(state) {} }
             }
-            val instrumentation = InstrumentationRegistry.getInstrumentation()
-            instrumentation.waitForIdleSync()
-            val root = instrumentation.uiAutomation.rootInActiveWindow
+            waitForNode("Saved TVs")
+            val root = requireRoot()
             assertTrue(root.findAccessibilityNodeInfosByText("Saved TVs").isNotEmpty())
             assertTrue(root.findAccessibilityNodeInfosByText("Living Room TV").isNotEmpty())
             assertTrue(root.findAccessibilityNodeInfosByText("Reconnect").isNotEmpty())
@@ -82,5 +77,45 @@ class TvLinkPairingScreenTest {
             assertTrue(root.findAccessibilityNodeInfosByText("Connect by address").isNotEmpty())
             assertTrue(root.findAccessibilityNodeInfosByText("TV address").isNotEmpty())
         }
+    }
+
+    /** Polls a fresh active-window root until a node with [text] matching [accept] appears. */
+    private fun waitForNode(
+        text: String,
+        accept: (AccessibilityNodeInfo) -> Boolean = { true },
+    ): AccessibilityNodeInfo? {
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val expiresAt = SystemClock.uptimeMillis() + WAIT_MILLIS
+        do {
+            val node = automation.rootInActiveWindow
+                ?.findAccessibilityNodeInfosByText(text)
+                ?.firstOrNull(accept)
+            if (node != null) return node
+            SystemClock.sleep(100)
+        } while (SystemClock.uptimeMillis() < expiresAt)
+        return null
+    }
+
+    private fun waitUntil(condition: () -> Boolean): Boolean {
+        val expiresAt = SystemClock.uptimeMillis() + WAIT_MILLIS
+        do {
+            if (condition()) return true
+            SystemClock.sleep(50)
+        } while (SystemClock.uptimeMillis() < expiresAt)
+        return false
+    }
+
+    private fun requireRoot(): AccessibilityNodeInfo {
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val expiresAt = SystemClock.uptimeMillis() + WAIT_MILLIS
+        do {
+            automation.rootInActiveWindow?.let { return it }
+            SystemClock.sleep(100)
+        } while (SystemClock.uptimeMillis() < expiresAt)
+        throw AssertionError("No active window root within ${WAIT_MILLIS}ms")
+    }
+
+    private companion object {
+        const val WAIT_MILLIS = 10_000L
     }
 }
