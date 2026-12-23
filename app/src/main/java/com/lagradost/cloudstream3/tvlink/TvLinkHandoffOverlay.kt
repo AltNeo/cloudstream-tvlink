@@ -23,11 +23,14 @@ import androidx.compose.ui.unit.dp
 import com.lagradost.cloudstream3.tvlink.handoff.HandoffText
 import com.lagradost.cloudstream3.tvlink.handoff.HandoffUiState
 import com.lagradost.cloudstream3.tvlink.handoff.TvHandoffStatus
+import com.lagradost.cloudstream3.tvlink.handoff.tvTargetLabel
 
 /** One status line the card shows. Pure so the exact words are unit-testable. */
 internal data class HandoffCardText(val lines: List<String>, val canPlayHere: Boolean)
 
-internal fun handoffCardText(status: TvHandoffStatus): HandoffCardText? = when (status) {
+internal fun handoffCardText(status: TvHandoffStatus, connecting: String? = null, retryable: Boolean = false): HandoffCardText? =
+    if (connecting != null) HandoffCardText(listOf(HandoffText.connecting(connecting)), false)
+    else when (status) {
     TvHandoffStatus.Idle -> null
     is TvHandoffStatus.Sending -> HandoffCardText(
         listOfNotNull(HandoffText.sending(status.tvName), HandoffText.dropNote(status.drops)), false,
@@ -53,6 +56,7 @@ internal fun TvLinkHandoffOverlay(
     onChoose: (peerId: String) -> Unit,
     onPlayHere: () -> Unit,
     onClear: () -> Unit,
+    onRetry: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     if (!state.visible) return
@@ -74,17 +78,17 @@ internal fun TvLinkHandoffOverlay(
                     picker.rows.forEach { row ->
                         Button(
                             onClick = { onChoose(row.peerId) },
-                            enabled = row.sendable,
+                            enabled = row.paired,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text(if (row.sendable) row.name else "${row.name}: ${HandoffText.UNAVAILABLE_ROW}")
+                            Text(tvTargetLabel(row))
                         }
                     }
                     OutlinedButton(onClick = onClear, modifier = Modifier.fillMaxWidth()) {
                         Text(BindingConsentText.CANCEL)
                     }
                 } else {
-                    val card = handoffCardText(state.status)
+                    val card = handoffCardText(state.status, state.connecting, state.retryable)
                     if (card != null) {
                         Column(
                             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
@@ -98,6 +102,9 @@ internal fun TvLinkHandoffOverlay(
                             }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (state.retryable) {
+                                Button(onClick = onRetry) { Text("Retry") }
+                            }
                             if (card.canPlayHere) {
                                 Button(onClick = onPlayHere) { Text(HandoffText.PLAY_HERE) }
                             }

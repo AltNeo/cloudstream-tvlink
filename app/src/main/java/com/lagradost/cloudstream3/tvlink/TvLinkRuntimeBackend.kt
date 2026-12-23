@@ -40,8 +40,18 @@ internal class TvLinkRuntimeBackend(
     override suspend fun reconnectSaved(peerId: String): Boolean =
         phone()?.reconnectSaved(peerId) ?: false
 
-    override suspend fun forgetPeer(peerId: String): Boolean =
-        phone()?.forgetPeer(peerId) ?: false
+    override suspend fun forgetPeer(peerId: String): Boolean {
+        if (TvLink.isTvRole()) {
+            return withContext(Dispatchers.IO) {
+                try {
+                    TvLinkReceiverBridge.forgetPeer(peerId)
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+        }
+        return phone()?.forgetPeer(peerId) ?: false
+    }
 
     override suspend fun loadPeers(): List<TvLinkUiPeer> {
         val state = withTimeoutOrNull(initTimeoutMillis) { TvLink.awaitState() }

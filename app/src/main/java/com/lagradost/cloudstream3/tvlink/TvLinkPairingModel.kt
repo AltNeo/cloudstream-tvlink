@@ -6,7 +6,7 @@ internal fun tvLinkStatusText(state: TvLinkUiState): String = when {
     state.status == TvLinkUiStatus.ERROR -> state.error ?: "Pairing failed"
     state.role == TvLinkUiRole.TV -> when {
         state.qr != null -> "Waiting for phone..."
-        state.pairedPhoneName != null -> "Paired with ${state.pairedPhoneName}"
+        state.pairedPhoneName != null -> "Paired with ${safePhoneName(state.pairedPhoneName)}"
         state.status == TvLinkUiStatus.CONNECTING -> "Creating QR code..."
         state.qrExpired -> "QR code expired. Show a new one to pair."
         else -> "Select Show QR code to start"
@@ -38,7 +38,18 @@ internal fun tvLinkControls(
     linkText: String = "",
 ): List<TvLinkControlSpec> {
     val usable = !state.runtimeFailed
-    if (state.role == TvLinkUiRole.TV) return listOf(TvLinkControlSpec("pair-phone", usable))
+    if (state.role == TvLinkUiRole.TV) {
+        val idle = usable && state.pending == TvLinkUiPending.NONE
+        val specs = mutableListOf(TvLinkControlSpec("pair-phone", idle && state.forgetConfirmPeerId == null))
+        val confirming = state.forgetConfirmPeerId
+        if (confirming != null) {
+            specs += TvLinkControlSpec("confirm-forget:$confirming", idle)
+            specs += TvLinkControlSpec("cancel-forget", usable && state.pending != TvLinkUiPending.FORGET)
+        } else {
+            for (peer in state.peers) specs += TvLinkControlSpec("forget:${peer.id}", idle)
+        }
+        return specs
+    }
     val idle = usable && state.pending == TvLinkUiPending.NONE
     val specs = mutableListOf(TvLinkControlSpec("scan-qr", idle))
     for (peer in state.peers) {
@@ -57,11 +68,14 @@ internal fun tvLinkControls(
     return specs
 }
 
-/** TV shows at most this many paired phones so the list can never push the QR off screen. */
-internal const val TV_PAIRED_LIST_MAX = 2
+internal fun safePhoneName(raw: String): String = BindingConsentText.clean(raw, "Phone")
 
-internal fun tvLinkPairedSummary(peers: List<TvLinkUiPeer>): List<String> {
-    val shown = peers.take(TV_PAIRED_LIST_MAX).map { it.name.ifBlank { "Phone" } }
-    val more = peers.size - shown.size
-    return if (more > 0) shown + "+$more more" else shown
+/** Full paired-phone list for the TV screen (names bounded/sanitized; no truncation). */
+internal fun tvLinkPairedNames(peers: List<TvLinkUiPeer>): List<String> =
+    peers.map { safePhoneName(it.name) }
+
+internal fun tvLinkPhoneReadiness(state: TvLinkUiState, peer: TvLinkUiPeer): String = when {
+    state.livePeerId == peer.id && state.liveStatus == TvLinkPhoneStatus.READY -> "Connected"
+    state.livePeerId == peer.id && state.liveStatus == TvLinkPhoneStatus.CONNECTING -> "Connecting..."
+    else -> "Paired"
 }

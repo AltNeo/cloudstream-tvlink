@@ -249,7 +249,7 @@ class TvLinkUiReducerTvSuccessTest {
             shown(listOf(phone)),
             TvLinkUiEvent.PairingSucceeded("p-1", "Pixel 9"),
         ).state
-        assertTrue(tvLinkControls(done).single().enabled)
+        assertTrue(tvLinkControls(done).first { it.id == "pair-phone" }.enabled)
         val again = DefaultTvLinkUiReducer.reduce(done, TvLinkUiEvent.IssueQr).state
         assertNull(again.pairedPhoneName)
         assertEquals(2, again.qrGeneration)
@@ -296,11 +296,64 @@ class TvLinkPairingModelTest {
     }
 
     @Test
-    fun tv_paired_list_is_bounded_and_has_no_link_control() {
+    fun tv_paired_list_is_full_focusable_and_has_no_link_control() {
         val many = (1..9).map { TvLinkUiPeer("p$it", "Phone $it") }
-        assertEquals(listOf("Phone 1", "Phone 2", "+7 more"), tvLinkPairedSummary(many))
-        assertEquals(emptyList<String>(), tvLinkPairedSummary(emptyList()))
+        assertEquals((1..9).map { "Phone $it" }, tvLinkPairedNames(many))
+        assertEquals(emptyList<String>(), tvLinkPairedNames(emptyList()))
         assertEquals(listOf("pair-phone"), tvLinkControls(TvLinkUiState(TvLinkUiRole.TV, qr = TvLinkQrPayload("x"))).map { it.id })
+        val withPeers = TvLinkUiState(TvLinkUiRole.TV, peers = many)
+        assertEquals(listOf("pair-phone") + many.map { "forget:${it.id}" }, tvLinkControls(withPeers).map { it.id })
+        assertTrue(tvLinkControls(withPeers).first { it.id == "pair-phone" }.enabled)
+        assertTrue(tvLinkControls(withPeers).all { it.enabled })
+    }
+
+    @Test
+    fun tv_forget_requires_exact_explicit_confirmation_and_cancel_is_noop() {
+        val phones = listOf(TvLinkUiPeer("p-1", "Pixel 9"), TvLinkUiPeer("p-2", "Tab\nSpoof"))
+        var s = DefaultTvLinkUiReducer.reduce(TvLinkUiState(TvLinkUiRole.TV), TvLinkUiEvent.PeersLoaded(phones)).state
+        val opened = DefaultTvLinkUiReducer.reduce(s, TvLinkUiEvent.RequestForget("p-1"))
+        assertEquals("p-1", opened.state.forgetConfirmPeerId)
+        assertNull(opened.effect)
+        val cancelled = DefaultTvLinkUiReducer.reduce(opened.state, TvLinkUiEvent.CancelForget)
+        assertNull(cancelled.state.forgetConfirmPeerId)
+        assertNull(cancelled.effect)
+        assertEquals(phones, cancelled.state.peers)
+        // Confirmation can never delete another peer/name.
+        val openedAgain = DefaultTvLinkUiReducer.reduce(cancelled.state, TvLinkUiEvent.RequestForget("p-1")).state
+        val wrong = DefaultTvLinkUiReducer.reduce(openedAgain, TvLinkUiEvent.ConfirmForget("p-2"))
+        assertNull(wrong.effect)
+        assertEquals(TvLinkUiPending.NONE, wrong.state.pending)
+        assertEquals(phones, wrong.state.peers)
+        // Focus order exposes confirm + cancel while confirmation is open.
+        val confirmControls = tvLinkControls(openedAgain)
+        assertEquals(listOf("pair-phone", "confirm-forget:p-1", "cancel-forget"), confirmControls.map { it.id })
+        assertTrue(confirmControls.all { it.enabled })
+        // Explicit confirmation dispatches exact peer effect.
+        val confirmed = DefaultTvLinkUiReducer.reduce(openedAgain, TvLinkUiEvent.ConfirmForget("p-1"))
+        assertEquals(TvLinkUiPending.FORGET, confirmed.state.pending)
+        assertEquals("p-1", (confirmed.effect as TvLinkUiEffect.ForgetPeer).peerId)
+    }
+
+    @Test
+    fun tv_forget_failure_preserves_peers_and_success_removes_only_exact_peer() {
+        val phones = listOf(TvLinkUiPeer("p-1", "Pixel 9"), TvLinkUiPeer("p-2", "Tab"))
+        var s = DefaultTvLinkUiReducer.reduce(TvLinkUiState(TvLinkUiRole.TV), TvLinkUiEvent.PeersLoaded(phones)).state
+        s = DefaultTvLinkUiReducer.reduce(s, TvLinkUiEvent.RequestForget("p-1")).state
+        s = DefaultTvLinkUiReducer.reduce(s, TvLinkUiEvent.ConfirmForget("p-1")).state
+        val failed = DefaultTvLinkUiReducer.reduce(s, TvLinkUiEvent.ForgetFinished("p-1", ok = false)).state
+        assertEquals(phones, failed.peers)
+        assertEquals(TvLinkUiStatus.ERROR, failed.status)
+        assertTrue(failed.error!!.contains("phone"))
+        assertEquals(TvLinkUiPending.NONE, failed.pending)
+        assertNull(failed.forgetConfirmPeerId)
+        // Retry confirmation succeeds: only p-1 gone, p-2 stays and remains controllable.
+        var retry = DefaultTvLinkUiReducer.reduce(failed, TvLinkUiEvent.RequestForget("p-1")).state
+        retry = DefaultTvLinkUiReducer.reduce(retry, TvLinkUiEvent.ConfirmForget("p-1")).state
+        val ok = DefaultTvLinkUiReducer.reduce(retry, TvLinkUiEvent.ForgetFinished("p-1", ok = true)).state
+        assertEquals(listOf("p-2"), ok.peers.map { it.id })
+        assertEquals(TvLinkUiPending.NONE, ok.pending)
+        assertNull(ok.error)
+        assertEquals(listOf("pair-phone", "forget:p-2"), tvLinkControls(ok).map { it.id })
     }
 
     @Test

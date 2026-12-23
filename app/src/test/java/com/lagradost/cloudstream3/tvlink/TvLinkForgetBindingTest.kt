@@ -8,6 +8,7 @@ import com.lagradost.cloudstream3.tvlink.handoff.ProfileGateOutcome
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileSnapshot
 import java.io.File
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -48,6 +49,8 @@ class TvLinkForgetBindingTest {
             stateStore.trustPeer(peer("peer-a", 1))
             stateStore.trustPeer(peer("peer-b", 2))
             assertTrue(stateStore.forgetPeer("peer-a"))
+            assertNull(stateStore.peer("peer-a"))
+            assertNotNull(stateStore.peer("peer-b"))
             assertNull(phoneStore.bindingFor("peer-a"))
             assertNull(tvStore.bindingFor("peer-a"))
             assertTrue(phoneStore.bindingFor("peer-b")?.bindingId == bindingB)

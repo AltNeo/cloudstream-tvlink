@@ -101,9 +101,11 @@ internal interface TvLinkHandoffBackend {
 
 /** Exact phone copy. Consent words are shared with [BindingConsentText]. */
 internal object HandoffText {
-    fun sending(tv: String) = BindingConsentText.sending(tv)
-    fun playing(tv: String) = "Playing on $tv"
-    fun headline(tv: String) = "Can't play on $tv"
+    fun safeTvName(raw: String): String = BindingConsentText.clean(raw, "TV")
+    fun sending(tv: String) = BindingConsentText.sending(safeTvName(tv))
+    fun connecting(tv: String) = "Connecting to ${safeTvName(tv)}..."
+    fun playing(tv: String) = "Playing on ${safeTvName(tv)}"
+    fun headline(tv: String) = "Can't play on ${safeTvName(tv)}"
     const val PICKER_TITLE = "Send to TV"
     const val UNAVAILABLE_ROW = "Open CloudStream on TV"
     const val PLAY_HERE = "Play here"
@@ -113,7 +115,7 @@ internal object HandoffText {
     fun reason(failure: HandoffFailure, detail: String? = null): String = when (failure) {
         HandoffFailure.NOT_READY -> "TV isn't ready"
         HandoffFailure.CONNECT_FAILED ->
-            "Can't reach ${detail?.takeIf { it.isNotBlank() } ?: "TV"}. Open CloudStream on the TV and try again"
+            "Can't reach ${safeTvName(detail.orEmpty())}. Open CloudStream on the TV and try again"
         HandoffFailure.PROFILE_LOCKED, HandoffFailure.PHONE_PROFILE_LOCKED -> BindingConsentText.PIN_LOCKED
         HandoffFailure.PROFILE_MISMATCH -> {
             val profile = detail?.let { BindingConsentText.clean(it, "") }.orEmpty()
@@ -142,16 +144,29 @@ internal object HandoffText {
             .sortedBy { it.name }
 }
 
-/** Choosing among several ready TVs. Unavailable rows are shown disabled. */
+/** Choosing among several paired TVs. Every paired row is enabled; readiness explains offline/grant. */
 internal data class TvPicker(val rows: List<TvTarget>)
+
+internal fun tvTargetReadiness(row: TvTarget): String = when {
+    row.ready && row.playGranted -> "Connected"
+    row.ready && !row.playGranted -> "No play permission"
+    else -> "Not connected"
+}
+
+internal fun tvTargetLabel(row: TvTarget): String =
+    "${HandoffText.safeTvName(row.name)}: ${tvTargetReadiness(row)}"
 
 internal data class HandoffUiState(
     val picker: TvPicker? = null,
     val status: TvHandoffStatus = TvHandoffStatus.Idle,
     /** Non-destructive feedback while the active operation stays visible. */
     val notice: String? = null,
+    /** Exact connecting copy while the selected paired TV reconnects (core owns deadline/effect). */
+    val connecting: String? = null,
+    /** True only for a connect failure with a held request; Retry starts a fresh operation. */
+    val retryable: Boolean = false,
 ) {
-    val visible: Boolean get() = picker != null || status != TvHandoffStatus.Idle || notice != null
+    val visible: Boolean get() = picker != null || status != TvHandoffStatus.Idle || notice != null || connecting != null
 }
 
 /**
@@ -175,12 +190,26 @@ internal class SendToTvController(
     private var held: SendToTvRequest? = null
     private var sendJob: Job? = null
     private var lastTvName: String = "TV"
+    private var activePeerId: String? = null
+    private var connectingPeerId: String? = null
 
     init {
         scope.launch { backend.status.collect(::onBackendUpdate) }
+        scope.launch {
+            backend.targets.collect { targets ->
+                val peer = connectingPeerId ?: return@collect
+                if (targets.firstOrNull { it.peerId == peer }?.ready == true) {
+                    connectingPeerId = null
+                    mutable.value = mutable.value.copy(connecting = null)
+                }
+            }
+        }
     }
 
-    /** Whether the action should be offered now: a ready session with a play grant. */
+    /** Whether Send to TV is offered: any paired TV, independent of live readiness/grant. */
+    fun hasPairedTarget(): Boolean = backend.targets.value.any { it.paired }
+
+    /** Existing live-sendable predicate retained for callers that need connected+grant. */
     fun hasSendableTarget(): Boolean = backend.targets.value.any { it.sendable }
 
     /** Called after upstream has resolved every link. Re-reads readiness at this moment. */
@@ -201,11 +230,52 @@ internal class SendToTvController(
             fail(HandoffFailure.NO_LINKS, canPlayHere = false)
             return
         }
-        val ready = targets.filter { it.sendable }
+        val paired = targets.filter { it.paired }
         when {
-            ready.isEmpty() -> fail(HandoffFailure.DISCONNECTED, canPlayHere = true)
-            ready.size == 1 -> send(ready[0], request)
-            else -> mutable.value = HandoffUiState(picker = TvPicker(targets))
+            paired.isEmpty() -> fail(HandoffFailure.DISCONNECTED, canPlayHere = true)
+            paired.size == 1 -> send(paired[0], request)
+            else -> mutable.value = HandoffUiState(picker = TvPicker(paired))
+        }
+    }
+
+    /** Explicit immutable peer target from the H7 Play chooser; no picker and no global selection. */
+    fun beginForPeer(peerId: String, request: SendToTvRequest) {
+        if (currentOp != null && !terminal) {
+            mutable.value = mutable.value.copy(notice = HandoffText.ALREADY_SENDING)
+            return
+        }
+        val target = backend.targets.value.firstOrNull { it.peerId == peerId && it.paired }
+        if (target == null) {
+            invalidate()
+            mutable.value = HandoffUiState()
+            currentOp = request.operationId
+            held = request
+            fail(HandoffFailure.DISCONNECTED, canPlayHere = true)
+            return
+        }
+        invalidate()
+        mutable.value = HandoffUiState()
+        currentOp = request.operationId
+        held = request
+        send(target, request)
+    }
+
+    /** Retry a connect failure: fresh request/operation id, new actor-owned 10 s deadline. */
+    fun retry() {
+        val old = held ?: return
+        val peer = activePeerId ?: return
+        val offered = mutable.value.status as? TvHandoffStatus.CantPlay
+        if (offered == null || offered.failure != HandoffFailure.CONNECT_FAILED || !mutable.value.retryable) return
+        val target = backend.targets.value.firstOrNull { it.peerId == peer && it.paired }
+        val fresh = SendToTvRequest(old.episode, old.links, old.subtitles)
+        invalidate()
+        mutable.value = HandoffUiState()
+        currentOp = fresh.operationId
+        held = fresh
+        if (target == null) {
+            fail(HandoffFailure.DISCONNECTED, canPlayHere = true)
+        } else {
+            send(target, fresh)
         }
     }
 
@@ -213,7 +283,7 @@ internal class SendToTvController(
         val request = held ?: return
         if (mutable.value.picker == null || currentOp != request.operationId) return
         if (mutable.value.notice != null) mutable.value = mutable.value.copy(notice = null)
-        val target = backend.targets.value.firstOrNull { it.peerId == peerId && it.sendable }
+        val target = backend.targets.value.firstOrNull { it.peerId == peerId && it.paired }
         if (target == null) {
             mutable.value = HandoffUiState()
             fail(HandoffFailure.DISCONNECTED, canPlayHere = true)
@@ -244,16 +314,29 @@ internal class SendToTvController(
         currentOp = null
         terminal = false
         held = null
+        activePeerId = null
+        connectingPeerId = null
     }
 
     private fun send(target: TvTarget, request: SendToTvRequest) {
-        lastTvName = target.name
-        // Recheck right before sending: the session can drop while links resolve or the picker is open.
-        if (!backend.isSendable(target.peerId)) {
+        lastTvName = HandoffText.safeTvName(target.name)
+        activePeerId = target.peerId
+        // Live TV without play grant fails immediately; never start a reconnect loop.
+        if (target.ready && !target.playGranted) {
+            fail(HandoffFailure.NOT_READY, canPlayHere = true)
+            return
+        }
+        if (!target.paired) {
             fail(HandoffFailure.DISCONNECTED, canPlayHere = true)
             return
         }
-        mutable.value = HandoffUiState(status = TvHandoffStatus.Sending(target.name))
+        if (!target.ready) {
+            connectingPeerId = target.peerId
+            mutable.value = HandoffUiState(status = TvHandoffStatus.Sending(lastTvName), connecting = lastTvName)
+        } else {
+            connectingPeerId = null
+            mutable.value = HandoffUiState(status = TvHandoffStatus.Sending(lastTvName))
+        }
         val op = request.operationId
         sendJob = scope.launch {
             try {
@@ -273,11 +356,16 @@ internal class SendToTvController(
         if (op != currentOp || terminal) return
         when (val status = update.status) {
             TvHandoffStatus.Idle -> return
-            is TvHandoffStatus.Sending -> mutable.value = HandoffUiState(status = status)
+            is TvHandoffStatus.Sending -> {
+                mutable.value = HandoffUiState(
+                    status = status,
+                    connecting = connectingPeerId?.let { lastTvName },
+                )
+            }
             is TvHandoffStatus.Playing -> finish(status, keepRequest = false)
             TvHandoffStatus.Declined -> finish(status, keepRequest = false)
             is TvHandoffStatus.CantPlay -> {
-                lastTvName = status.tvName
+                lastTvName = HandoffText.safeTvName(status.tvName)
                 finish(status, keepRequest = status.canPlayHere)
             }
         }
@@ -285,15 +373,18 @@ internal class SendToTvController(
 
     private fun finish(status: TvHandoffStatus, keepRequest: Boolean) {
         terminal = true
+        connectingPeerId = null
         if (!keepRequest) held = null
-        mutable.value = HandoffUiState(status = status)
+        mutable.value = HandoffUiState(
+            status = status,
+            retryable = status is TvHandoffStatus.CantPlay &&
+                status.failure == HandoffFailure.CONNECT_FAILED && held != null,
+        )
     }
 
     private fun fail(failure: HandoffFailure, canPlayHere: Boolean) {
-        finish(
-            TvHandoffStatus.CantPlay(lastTvName, failure, canPlayHere = canPlayHere && held != null),
-            keepRequest = canPlayHere,
-        )
+        val status = TvHandoffStatus.CantPlay(lastTvName, failure, canPlayHere = canPlayHere && held != null)
+        finish(status, keepRequest = canPlayHere && held != null)
     }
 }
 
@@ -308,7 +399,7 @@ internal class SendToTvAction(private val controller: SendToTvController) : Vide
     override val isPlayer = true
 
     override fun shouldShow(context: Context?, video: ResultEpisode?): Boolean =
-        controller.hasSendableTarget()
+        controller.hasPairedTarget()
 
     override suspend fun runAction(
         context: Context?,

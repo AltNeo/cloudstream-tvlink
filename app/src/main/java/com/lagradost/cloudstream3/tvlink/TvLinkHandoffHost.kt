@@ -294,6 +294,7 @@ internal fun TvLinkHandoffHostContent(
                     state = ui,
                     onChoose = parts.controller::choose,
                     onPlayHere = parts.controller::playHere,
+                    onRetry = parts.controller::retry,
                     onClear = parts.controller::clear,
                 )
             }
@@ -414,6 +415,14 @@ internal object TvLinkHandoffHost {
         if (role == TvLinkUiRole.PHONE) startPhoneOnce()
     }
 
+    internal fun hasPhoneController(): Boolean = phonePartsFlow.value != null
+
+    internal fun startPlayChoice(peerId: String, request: SendToTvRequest): Boolean {
+        val controller = phonePartsFlow.value?.controller ?: return false
+        controller.beginForPeer(peerId, request)
+        return true
+    }
+
     private fun ensureMounted(activity: ComponentActivity) {
         val view = mounted[activity] ?: return
         if (view.parent != null) return
@@ -476,6 +485,8 @@ internal object TvLinkHandoffHost {
 
     /** Explicit "Play here": replays the held, already-resolved links in the in-app player. */
     private fun playHereLocally(request: SendToTvRequest) {
+        // Explicit local fallback consumes actor state (never automatic); UI projection is already idle.
+        TvLink.currentPhoneHandoff()?.playHere(request)
         val activity = CommonActivity.activity as? FragmentActivity
         val navHost = activity?.supportFragmentManager?.findFragmentById(R.id.nav_host_fragment) as? NavHostFragment
         var generator: RemoteLinkGenerator? = null

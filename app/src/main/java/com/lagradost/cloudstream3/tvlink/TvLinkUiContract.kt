@@ -33,6 +33,8 @@ data class TvLinkUiState(
     /** TV only: user explicitly revealed the pairing link text for manual transfer. */
     /** TV role: name of the phone that just completed pairing with the current offer. */
     val pairedPhoneName: String? = null,
+    /** TV role: exact peer awaiting explicit Forget confirmation; null when closed. */
+    val forgetConfirmPeerId: String? = null,
 )
 
 sealed interface TvLinkUiEvent {
@@ -47,6 +49,11 @@ sealed interface TvLinkUiEvent {
     class ReconnectFinished(val ready: Boolean) : TvLinkUiEvent
     class ReconnectSaved(val peerId: String) : TvLinkUiEvent
     class ForgetPeer(val peerId: String) : TvLinkUiEvent
+    /** TV role: open confirmation for this exact phone (never deletes by name). */
+    class RequestForget(val peerId: String) : TvLinkUiEvent
+    data object CancelForget : TvLinkUiEvent
+    /** TV role: explicit confirmation. Only deletes if it matches the open peer. */
+    class ConfirmForget(val peerId: String) : TvLinkUiEvent
     class ForgetFinished(val peerId: String, val ok: Boolean) : TvLinkUiEvent
     class PeersLoaded(val peers: List<TvLinkUiPeer>) : TvLinkUiEvent
     /** TV role: an authenticated pairing exchange completed for [peerId]. */

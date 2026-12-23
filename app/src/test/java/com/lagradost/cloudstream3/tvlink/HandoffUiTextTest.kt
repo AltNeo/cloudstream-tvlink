@@ -92,5 +92,21 @@ class HandoffUiTextTest {
         )
         assertEquals(listOf("Profile binding declined"), handoffCardText(TvHandoffStatus.Declined)!!.lines)
         assertEquals(null, handoffCardText(TvHandoffStatus.Idle))
+
+        // Connecting copy is exact, sanitized/bounded, and connect failure keeps exact copy.
+        assertEquals("Connecting to Living Room TV...", HandoffText.connecting("Living Room TV"))
+        assertEquals(
+            listOf("Connecting to Living Room TV..."),
+            handoffCardText(TvHandoffStatus.Sending("Living Room TV"), connecting = "Living Room TV")!!.lines,
+        )
+        val rawTv = "  Living Room TV \n\u202E"
+        assertEquals("Living Room TV", HandoffText.safeTvName(rawTv))
+        assertFalse(HandoffText.connecting(rawTv).contains("\n"))
+        assertFalse(HandoffText.connecting(rawTv).contains("\u202E"))
+        assertEquals(64, HandoffText.safeTvName("T".repeat(200)).length)
+        assertEquals(
+            "Can't reach Living Room TV. Open CloudStream on the TV and try again",
+            HandoffText.reason(HandoffFailure.CONNECT_FAILED, " Living Room TV\n"),
+        )
     }
 }

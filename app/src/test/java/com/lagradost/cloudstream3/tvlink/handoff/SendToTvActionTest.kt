@@ -1,6 +1,7 @@
 package com.lagradost.cloudstream3.tvlink.handoff
 
 import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.tvlink.handoffCardText
 import com.lagradost.cloudstream3.ui.result.LinkLoadingResult
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.ui.result.VideoWatchState
@@ -59,11 +60,14 @@ class SendToTvActionTest {
     fun send_to_tv_action_visibility_grants_and_player_flags() {
         assertTrue(action.isPlayer)
         assertFalse(action.oneSource)
-        assertFalse(action.shouldShow(null, null)) // no targets
+        assertFalse(action.shouldShow(null, null)) // no paired TVs
+        backend.targets.value = listOf(tvA.copy(ready = false, paired = true))
+        assertTrue(action.shouldShow(null, null)) // paired offline still visible
+        backend.targets.value = listOf(tvA.copy(ready = true, playGranted = false, paired = true))
+        assertTrue(action.shouldShow(null, null)) // paired live without play grant still visible
+        assertFalse(controller.hasSendableTarget())
         backend.targets.value = listOf(tvA.copy(ready = false, paired = false))
-        assertFalse(action.shouldShow(null, null)) // no live session
-        backend.targets.value = listOf(tvA.copy(playGranted = false))
-        assertFalse(action.shouldShow(null, null)) // no play grant
+        assertFalse(action.shouldShow(null, null)) // unpaired hidden
         backend.targets.value = listOf(tvA.copy(ready = false, paired = false), tvB)
         assertTrue(action.shouldShow(null, null))
         assertTrue(action.shouldShowSafe(null, null))
@@ -100,7 +104,7 @@ class SendToTvActionTest {
     @Test
     fun disconnect_recheck_after_resolution_offers_explicit_local_fallback_only() {
         backend.targets.value = listOf(tvA)
-        backend.sendable = false // dropped while links resolved
+        backend.targets.value = listOf(tvA.copy(paired = false)) // unpaired before core begin
         click()
         val status = controller.state.value.status as TvHandoffStatus.CantPlay
         assertEquals(HandoffFailure.DISCONNECTED, status.failure)
@@ -122,6 +126,78 @@ class SendToTvActionTest {
         backend.targets.value = listOf(tvA.copy(ready = false, paired = false))
         click()
         assertTrue((controller.state.value.status as TvHandoffStatus.CantPlay).canPlayHere)
+        assertTrue(backend.sent.isEmpty())
+    }
+
+    @Test
+    fun paired_offline_single_target_shows_connecting_retry_new_op_and_explicit_play_here() {
+        backend.targets.value = listOf(tvA.copy(ready = false, paired = true, playGranted = true))
+        val gate = CompletableDeferred<Unit>()
+        backend.gates += gate
+        click()
+        val firstOp = requireNotNull(backend.lastOp)
+        assertEquals(listOf("peer-a"), backend.sent)
+        assertEquals("Living Room TV", controller.state.value.connecting)
+        assertEquals(listOf("Connecting to Living Room TV..."), handoffCardText(controller.state.value.status, controller.state.value.connecting)!!.lines)
+        // Actor runtime reports connect failure: card keeps held request and Retry.
+        backend.status.value = TvHandoffUpdate(
+            firstOp,
+            TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.CONNECT_FAILED, "Living Room TV", canPlayHere = true),
+        )
+        assertTrue(controller.state.value.retryable)
+        val card = handoffCardText(controller.state.value.status, controller.state.value.connecting, controller.state.value.retryable)!!
+        assertEquals(
+            listOf("Can't play on Living Room TV", "Can't reach Living Room TV. Open CloudStream on the TV and try again"),
+            card.lines,
+        )
+        assertTrue(card.canPlayHere)
+        // Retry starts a fresh operation id/deadline with the held request, not a recycled op.
+        backend.gates += CompletableDeferred()
+        controller.retry()
+        val retryOp = requireNotNull(backend.lastOp)
+        assertTrue(retryOp != firstOp)
+        assertEquals(listOf("peer-a", "peer-a"), backend.sent)
+        assertEquals("Living Room TV", controller.state.value.connecting)
+        // Explicit Play here is user-only and consumes once while card is held.
+        backend.status.value = TvHandoffUpdate(
+            retryOp,
+            TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.CONNECT_FAILED, "Living Room TV", canPlayHere = true),
+        )
+        assertTrue(controller.state.value.status is TvHandoffStatus.CantPlay)
+        assertTrue("no automatic playback", localPlays.isEmpty())
+        controller.playHere()
+        assertEquals(1, localPlays.size)
+        assertEquals(retryOp, localPlays.single().operationId)
+        assertFalse(controller.state.value.visible)
+    }
+
+    @Test
+    fun live_no_play_grant_fails_immediately_without_reconnect_loop_or_backend_send() {
+        backend.targets.value = listOf(tvA.copy(ready = true, playGranted = false, paired = true))
+        click()
+        val status = controller.state.value.status as TvHandoffStatus.CantPlay
+        assertEquals(HandoffFailure.NOT_READY, status.failure)
+        assertTrue(status.canPlayHere)
+        assertFalse(controller.state.value.retryable)
+        assertTrue("no reconnect/send path", backend.sent.isEmpty())
+        assertEquals("Can't play on Living Room TV", HandoffText.headline("Living Room TV"))
+        assertEquals("TV isn't ready", HandoffText.reason(HandoffFailure.NOT_READY))
+        controller.playHere()
+        assertEquals(1, localPlays.size)
+    }
+
+    @Test
+    fun multi_paired_picker_includes_offline_and_no_grant_rows_with_readiness() {
+        val offline = tvB.copy(ready = false, paired = true, playGranted = true)
+        val noGrant = TvTarget("peer-c", "Kitchen TV", ready = true, playGranted = false, paired = true)
+        backend.targets.value = listOf(tvA, offline, noGrant)
+        click()
+        val rows = controller.state.value.picker!!.rows
+        assertEquals(listOf("Living Room TV: Connected", "Bedroom TV: Not connected", "Kitchen TV: No play permission"), rows.map(::tvTargetLabel))
+        assertTrue(rows.all { it.paired })
+        // Selecting no-permission row fails immediately; no backend send.
+        controller.choose("peer-c")
+        assertEquals(HandoffFailure.NOT_READY, (controller.state.value.status as TvHandoffStatus.CantPlay).failure)
         assertTrue(backend.sent.isEmpty())
     }
 

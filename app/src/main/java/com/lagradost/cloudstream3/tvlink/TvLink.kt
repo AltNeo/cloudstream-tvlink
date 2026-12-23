@@ -93,6 +93,8 @@ internal object TvLink {
     /** Observable immutable phone connection state for the task 3 UI. */
     val phoneState: StateFlow<TvLinkPhoneState> = phoneStateFlow
 
+    internal fun isTvRole(): Boolean = runtimeRole == TvLinkUiRole.TV
+
     /** Phone state/actions, ready once an eligible phone activity has attached. */
     suspend fun awaitPhoneActions(): TvLinkPhoneActions = phoneActionsDeferred.await()
 
