@@ -743,7 +743,7 @@ class HandoffValidationTest {
                 WireCodec.encode(
                     WireCodec.handoffStatusEnvelope(
                         rejected.copy(reasonDetail = name),
-                        93 + index,
+                        93L + index,
                     ),
                 ),
             ) as WireMessage.Known
