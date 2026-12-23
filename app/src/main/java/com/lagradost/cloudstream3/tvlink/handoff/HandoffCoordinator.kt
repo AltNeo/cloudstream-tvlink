@@ -5,6 +5,7 @@ import com.lagradost.cloudstream3.lanlink.wire.HandoffReason
 import com.lagradost.cloudstream3.lanlink.wire.HandoffState
 import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
+import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingOffer
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingQuote
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingRef
 import com.lagradost.cloudstream3.lanlink.wire.WireCodec
@@ -23,9 +24,60 @@ interface HandoffSessionPort {
     fun currentSession(): ProfileBindingSessionContext?
 }
 
-/** Outbound authenticated transport port. Consent messages + handoff share one session owner. */
-interface HandoffTransportPort : ProfileBindingTransport {
-    fun sendHandoff(handoff: Handoff): Boolean
+/** Captured originating operation/session snapshot passed with every outbound frame. */
+data class HandoffTransportBinding(
+    val operationToken: Long,
+    val operationId: String,
+    val session: ProfileBindingSessionContext,
+) {
+    override fun toString(): String =
+        "HandoffTransportBinding(operationToken=$operationToken, " +
+            "hasOperationId=${operationId.isNotBlank()}, sessionGeneration=${session.sessionGeneration})"
+}
+
+/**
+ * Session-bound outbound transport port. Implementations must send only when the live session
+ * still matches [binding]'s captured peer/device/token/generation under their own lock.
+ */
+interface HandoffTransportPort {
+    fun sendOffer(offer: ProfileBindingOffer, binding: HandoffTransportBinding): Boolean
+    fun sendQuote(quote: ProfileBindingQuote, binding: HandoffTransportBinding): Boolean
+    fun sendDecision(decision: ProfileBindingDecision, binding: HandoffTransportBinding): Boolean
+    fun sendStatus(status: HandoffStatus, binding: HandoffTransportBinding): Boolean
+    fun sendHandoff(handoff: Handoff, binding: HandoffTransportBinding): Boolean
+}
+
+/**
+ * Adapter passed to [TvLinkProfileConsent] so its unbound [ProfileBindingTransport] calls are
+ * emitted with the originating operation/session binding only. Fail-closed when no binding is
+ * installed on the calling thread; never reads the current session at send time.
+ */
+internal class HandoffTransportRouter(
+    private val transport: HandoffTransportPort,
+) : ProfileBindingTransport {
+    private val current = ThreadLocal<HandoffTransportBinding?>()
+
+    fun <T> withBinding(binding: HandoffTransportBinding, block: () -> T): T {
+        val previous = current.get()
+        current.set(binding)
+        return try {
+            block()
+        } finally {
+            if (previous == null) current.remove() else current.set(previous)
+        }
+    }
+
+    override fun sendOffer(offer: ProfileBindingOffer): Boolean =
+        current.get()?.let { transport.sendOffer(offer, it) } ?: false
+
+    override fun sendQuote(quote: ProfileBindingQuote): Boolean =
+        current.get()?.let { transport.sendQuote(quote, it) } ?: false
+
+    override fun sendDecision(decision: ProfileBindingDecision): Boolean =
+        current.get()?.let { transport.sendDecision(decision, it) } ?: false
+
+    override fun sendStatus(status: HandoffStatus): Boolean =
+        current.get()?.let { transport.sendStatus(status, it) } ?: false
 }
 
 /**
@@ -37,6 +89,7 @@ interface HandoffTransportPort : ProfileBindingTransport {
 internal class HandoffCoordinator(
     private val sessionPort: HandoffSessionPort,
     private val transport: HandoffTransportPort,
+    private val transportRouter: HandoffTransportRouter,
     private val consent: TvLinkProfileConsent,
     private val newConsentRequestId: () -> String = { ProfileBindingStore.newBindingId() },
     private val newHandoffId: () -> String = { ProfileBindingStore.newBindingId() },
@@ -65,9 +118,15 @@ internal class HandoffCoordinator(
     )
     val status: StateFlow<TvHandoffUpdate> = mutableStatus
 
+    private data class SupersededConsent(
+        val binding: HandoffTransportBinding,
+        val requestId: String,
+    )
+
     private var currentOperationId: String? = null
     private var currentOperationToken: Long = 0L
     private var pending: Pending? = null
+    private val supersededConsents = ArrayList<SupersededConsent>()
 
     /**
      * Claims a new UI operation synchronously before any async I/O. Returns the operation token
@@ -75,18 +134,38 @@ internal class HandoffCoordinator(
      * over a newer operation even when their I/O is slow or non-cooperative.
      */
     fun begin(operationId: String): Long {
-        var old: Pending? = null
+        val old: Pending?
         val token: Long
         synchronized(lock) {
             old = pending
+            if (old != null && old.sentAtMillis == null) {
+                old.consentRequestId?.let { requestId ->
+                    supersededConsents += SupersededConsent(bindingOf(old), requestId)
+                }
+            }
             pending = null
             old?.completion?.complete(Unit)
             currentOperationToken += 1L
             currentOperationId = operationId
             token = currentOperationToken
         }
-        old?.let { cancelConsentFor(it) }
         return token
+    }
+
+    /**
+     * Runs on the IO dispatcher after [begin]. Cancels only the exact superseded consent requests
+     * captured earlier; stale cancellation can never touch a newer consent request.
+     */
+    fun cancelSuperseded() {
+        val entries = synchronized(lock) {
+            if (supersededConsents.isEmpty()) return
+            ArrayList(supersededConsents).also { supersededConsents.clear() }
+        }
+        for (entry in entries) {
+            transportRouter.withBinding(entry.binding) {
+                consent.onPhoneCancel(entry.requestId, entry.binding.session)
+            }
+        }
     }
 
     /** Publishes a pre-send failure tagged with [operationId] if token and operation still match. */
@@ -170,12 +249,12 @@ internal class HandoffCoordinator(
             if (existingRef != null) {
                 val gate = consent.authorizeExistingHandoff(existingRef, activeSession)
                 if (gate.approved) {
-                    sendHandoff(operationId, active, existingRef, activeSession)
+                    sendHandoff(active, existingRef, activeSession)
                     completion.await()
                     return
                 }
                 if (gate.outcome == ProfileGateOutcome.profile_locked) {
-                    failPending(operationId, HandoffFailure.PHONE_PROFILE_LOCKED)
+                    failPending(active, HandoffFailure.PHONE_PROFILE_LOCKED)
                     return
                 }
             }
@@ -185,12 +264,15 @@ internal class HandoffCoordinator(
                 if (pending !== active || !isCurrentOperation(operationToken, operationId)) return
                 active.consentRequestId = consentRequestId
             }
-            val started = consent.startPhoneConsent(
-                requestId = consentRequestId,
-                phoneProfile = activeSession.localProfile ?: return,
-                session = activeSession,
-            ) { approvedRequestId ->
-                onConsentApproved(operationToken, operationId, approvedRequestId)
+            val phoneProfile = activeSession.localProfile ?: return
+            val started = withTransportBinding(active) {
+                consent.startPhoneConsent(
+                    requestId = consentRequestId,
+                    phoneProfile = phoneProfile,
+                    session = activeSession,
+                ) { approvedRequestId ->
+                    onConsentApproved(operationToken, operationId, approvedRequestId)
+                }
             }
             if (!started) {
                 val failure = if (activeSession.localProfile?.locked == true) {
@@ -200,12 +282,12 @@ internal class HandoffCoordinator(
                 } else {
                     HandoffFailure.NOT_READY
                 }
-                failPending(operationId, failure)
+                failPending(active, failure)
                 return
             }
             completion.await()
         } catch (cancel: CancellationException) {
-            cancelOperation(operationId)
+            cancelOperation(operationToken, operationId)
             throw cancel
         }
     }
@@ -218,7 +300,7 @@ internal class HandoffCoordinator(
             if (!matchesPendingSession(p, session)) return false
             active = p
         }
-        val accepted = consent.onQuote(quote, session)
+        val accepted = withTransportBinding(active) { consent.onQuote(quote, session) }
         if (!accepted) syncConsentFailure(active)
         return accepted
     }
@@ -231,7 +313,7 @@ internal class HandoffCoordinator(
             if (!matchesPendingSession(p, session)) return false
             active = p
         }
-        val accepted = consent.onPhoneAllow(requestId, session)
+        val accepted = withTransportBinding(active) { consent.onPhoneAllow(requestId, session) }
         if (!accepted) syncConsentFailure(active)
         return accepted
     }
@@ -244,9 +326,9 @@ internal class HandoffCoordinator(
             if (!matchesPendingSession(p, session)) return false
             active = p
         }
-        val accepted = consent.onPhoneCancel(requestId, session)
+        val accepted = withTransportBinding(active) { consent.onPhoneCancel(requestId, session) }
         if (!accepted) return false
-        finishPending(active.operationId) { TvHandoffStatus.Declined }
+        finishPending(active.operationToken, active.operationId) { TvHandoffStatus.Declined }
         return true
     }
 
@@ -258,13 +340,13 @@ internal class HandoffCoordinator(
             if (!matchesPendingSession(p, session)) return false
             active = p
         }
-        val accepted = consent.onTvDecision(decision, session)
+        val accepted = withTransportBinding(active) { consent.onTvDecision(decision, session) }
         if (!accepted) {
             syncConsentFailure(active)
             return false
         }
         if (!decision.approved) {
-            finishPending(active.operationId) { TvHandoffStatus.Declined }
+            finishPending(active.operationToken, active.operationId) { TvHandoffStatus.Declined }
         }
         return true
     }
@@ -294,7 +376,7 @@ internal class HandoffCoordinator(
             }
             pending = null
             p.completion.complete(Unit)
-            if (currentOperationId == p.operationId) {
+            if (isCurrentOperation(p.operationToken, p.operationId)) {
                 mutableStatus.value = TvHandoffUpdate(p.operationId, next)
             }
         }
@@ -302,7 +384,6 @@ internal class HandoffCoordinator(
     }
 
     fun onSessionChanged(session: ProfileBindingSessionContext?) {
-        var active: Pending? = null
         var identityChanged = false
         var outcome: TvHandoffStatus = TvHandoffStatus.Idle
         synchronized(lock) {
@@ -311,7 +392,6 @@ internal class HandoffCoordinator(
                 return
             }
             if (session != null && sameSession(p.initialSession, session)) return
-            active = p
             pending = null
             p.completion.complete(Unit)
             identityChanged = session == null || !sameSessionIdentity(p.initialSession, session)
@@ -326,7 +406,7 @@ internal class HandoffCoordinator(
                     TvHandoffStatus.CantPlay(p.tvName, HandoffFailure.PHONE_PROFILE_LOCKED)
                 else -> TvHandoffStatus.Idle
             }
-            if (currentOperationId == p.operationId) {
+            if (isCurrentOperation(p.operationToken, p.operationId)) {
                 mutableStatus.value = TvHandoffUpdate(p.operationId, outcome)
             }
         }
@@ -341,23 +421,25 @@ internal class HandoffCoordinator(
 
     /** Resumes consent timeout (60 s core) or play-start timeout (10 s from send), not both. */
     fun checkTimeouts(nowMillis: Long = clockMillis()): Boolean {
-        val active: Pending
-        synchronized(lock) {
-            active = pending ?: run {
-                consent.checkTimeout(nowMillis)
-                return false
-            }
+        val active = synchronized(lock) { pending }
+        if (active == null) {
+            consent.checkTimeout(nowMillis)
+            return false
         }
         val sentAt = active.sentAtMillis
         if (sentAt == null) {
-            if (active.consentRequestId != null && consent.checkTimeout(nowMillis)) {
-                failPending(active.operationId, HandoffFailure.CONSENT_TIMEOUT)
+            val consentRequestId = active.consentRequestId ?: return false
+            val timedOut = withTransportBinding(active) {
+                consent.checkTimeout(nowMillis)
+            }
+            if (timedOut) {
+                failPending(active, HandoffFailure.CONSENT_TIMEOUT)
                 return true
             }
             return false
         }
         if (nowMillis - sentAt >= playStartTimeoutMs) {
-            failPending(active.operationId, HandoffFailure.TIMEOUT)
+            failPending(active, HandoffFailure.TIMEOUT)
             return true
         }
         return false
@@ -375,27 +457,27 @@ internal class HandoffCoordinator(
         }
         val current = sessionPort.currentSession()
         if (current == null) {
-            failPending(operationId, HandoffFailure.DISCONNECTED, canPlayHere = true)
+            failPending(active, HandoffFailure.DISCONNECTED, canPlayHere = true)
             return
         }
         if (!sameSession(active.initialSession, current)) {
             val locked = current.localProfile?.locked == true
             if (locked) {
-                failPending(operationId, HandoffFailure.PHONE_PROFILE_LOCKED)
+                failPending(active, HandoffFailure.PHONE_PROFILE_LOCKED)
             } else if (!sameSessionIdentity(active.initialSession, current)) {
-                failPending(operationId, HandoffFailure.DISCONNECTED, canPlayHere = true)
+                failPending(active, HandoffFailure.DISCONNECTED, canPlayHere = true)
             } else {
-                finishPending(operationId) { TvHandoffStatus.Idle }
+                finishPending(active.operationToken, active.operationId) { TvHandoffStatus.Idle }
             }
             return
         }
         if (current.localProfile?.locked == true) {
-            failPending(operationId, HandoffFailure.PHONE_PROFILE_LOCKED)
+            failPending(active, HandoffFailure.PHONE_PROFILE_LOCKED)
             return
         }
         val ref = consent.outgoingHandoffRef(current)
         if (ref == null) {
-            failPending(operationId, HandoffFailure.NOT_READY)
+            failPending(active, HandoffFailure.NOT_READY)
             return
         }
         val gate = consent.authorizeExistingHandoff(ref, current)
@@ -405,14 +487,13 @@ internal class HandoffCoordinator(
             } else {
                 HandoffFailure.NOT_READY
             }
-            failPending(operationId, failure)
+            failPending(active, failure)
             return
         }
-        sendHandoff(operationId, active, ref, current)
+        sendHandoff(active, ref, current)
     }
 
     private fun sendHandoff(
-        operationId: String,
         active: Pending,
         ref: ProfileBindingRef,
         session: ProfileBindingSessionContext,
@@ -432,31 +513,30 @@ internal class HandoffCoordinator(
         )
         try {
             WireCodec.encode(WireCodec.handoffEnvelope(handoff, sequence = 0L))
-        } catch (_: WireFormatException) {
-            failPending(operationId, HandoffFailure.UNSUPPORTED)
-            return
-        } catch (_: IllegalArgumentException) {
-            failPending(operationId, HandoffFailure.UNSUPPORTED)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            failPending(active, HandoffFailure.UNSUPPORTED)
             return
         }
 
         synchronized(lock) {
-            if (pending !== active || !isCurrentOperation(active.operationToken, operationId)) return
+            if (pending !== active || !isCurrentOperation(active.operationToken, active.operationId)) return
             if (active.handoffId != null) return
             active.handoffId = handoffId
             active.sentSession = session
             active.sentAtMillis = clockMillis()
         }
         val sent = try {
-            transport.sendHandoff(handoff)
+            transport.sendHandoff(handoff, bindingOf(active))
         } catch (cancel: CancellationException) {
-            cancelOperation(operationId)
+            cancelOperation(active.operationToken, active.operationId)
             throw cancel
         } catch (_: Exception) {
             false
         }
         if (!sent) {
-            failPending(operationId, HandoffFailure.DISCONNECTED, canPlayHere = true)
+            failPending(active, HandoffFailure.DISCONNECTED, canPlayHere = true)
             return
         }
         synchronized(lock) {
@@ -465,12 +545,12 @@ internal class HandoffCoordinator(
     }
 
     private fun failPending(
-        operationId: String,
+        active: Pending,
         failure: HandoffFailure,
         detail: String? = null,
         canPlayHere: Boolean = false,
     ) {
-        finishPending(operationId) { p ->
+        finishPending(active.operationToken, active.operationId) { p ->
             TvHandoffStatus.CantPlay(
                 tvName = p.tvName,
                 failure = failure,
@@ -481,15 +561,16 @@ internal class HandoffCoordinator(
     }
 
     private fun finishPending(
+        operationToken: Long,
         operationId: String,
         build: (Pending) -> TvHandoffStatus,
     ): Boolean {
         synchronized(lock) {
             val p = pending ?: return false
-            if (p.operationId != operationId) return false
+            if (p.operationToken != operationToken || p.operationId != operationId) return false
             pending = null
             p.completion.complete(Unit)
-            if (isCurrentOperation(p.operationToken, operationId)) {
+            if (isCurrentOperation(operationToken, operationId)) {
                 mutableStatus.value = TvHandoffUpdate(operationId, build(p))
             }
             return true
@@ -500,21 +581,23 @@ internal class HandoffCoordinator(
         if (active.sentAtMillis != null) return
         val state = consent.state.value as? ProfileBindingConsentUiState.Status ?: return
         when (state.message) {
-            BindingConsentText.DECLINED -> finishPending(active.operationId) { TvHandoffStatus.Declined }
+            BindingConsentText.DECLINED ->
+                finishPending(active.operationToken, active.operationId) { TvHandoffStatus.Declined }
             BindingConsentText.PIN_LOCKED ->
-                failPending(active.operationId, HandoffFailure.PHONE_PROFILE_LOCKED)
+                failPending(active, HandoffFailure.PHONE_PROFILE_LOCKED)
             BindingConsentText.TIMED_OUT ->
-                failPending(active.operationId, HandoffFailure.CONSENT_TIMEOUT)
+                failPending(active, HandoffFailure.CONSENT_TIMEOUT)
             PROFILE_BINDING_SAVE_FAILED ->
-                failPending(active.operationId, HandoffFailure.NOT_READY)
+                failPending(active, HandoffFailure.NOT_READY)
         }
     }
 
-    private fun cancelOperation(operationId: String) {
+    internal fun cancelOperation(operationToken: Long, operationId: String) {
         var cancelled: Pending? = null
         synchronized(lock) {
             val p = pending ?: return
-            if (p.operationId != operationId) return
+            if (p.operationToken != operationToken || p.operationId != operationId) return
+            if (!isCurrentOperation(operationToken, operationId)) return
             pending = null
             p.completion.complete(Unit)
             cancelled = p
@@ -528,14 +611,20 @@ internal class HandoffCoordinator(
         val requestId = p.consentRequestId ?: return
         if (p.sentAtMillis != null) return
         val current = sessionPort.currentSession()
-        if (current != null && sameSession(p.initialSession, current)) {
-            if (!consent.onPhoneCancel(requestId, current)) {
-                consent.onLocalStateChanged(null)
-            }
+        val session = if (current != null && sameSession(p.initialSession, current)) {
+            current
         } else {
-            consent.onLocalStateChanged(null)
+            p.initialSession
         }
+        // Only cancel the exact old request; if newer consent is active it is left untouched.
+        withTransportBinding(p) { consent.onPhoneCancel(requestId, session) }
     }
+
+    private fun bindingOf(p: Pending): HandoffTransportBinding =
+        HandoffTransportBinding(p.operationToken, p.operationId, p.initialSession)
+
+    private fun <T> withTransportBinding(p: Pending, block: () -> T): T =
+        transportRouter.withBinding(bindingOf(p), block)
 
     private fun publish(operationToken: Long, operationId: String, status: TvHandoffStatus) {
         synchronized(lock) {

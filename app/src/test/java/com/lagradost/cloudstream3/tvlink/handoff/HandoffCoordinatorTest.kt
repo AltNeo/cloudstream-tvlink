@@ -9,6 +9,8 @@ import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingOffer
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingQuote
 import com.lagradost.cloudstream3.tvlink.ProfileBindingConsentUiState
+import com.lagradost.cloudstream3.tvlink.ProfileConsentRole
+import com.lagradost.cloudstream3.tvlink.TvLinkProfileConsent
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
@@ -20,12 +22,15 @@ import com.lagradost.cloudstream3.utils.newDrmExtractorLink
 import java.io.File
 import java.nio.file.Files
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
@@ -168,14 +173,38 @@ class HandoffCoordinatorTest {
         val decisions = ArrayList<ProfileBindingDecision>()
         val statuses = ArrayList<HandoffStatus>()
         val handoffs = ArrayList<Handoff>()
+        val offerBindings = CopyOnWriteArrayList<HandoffTransportBinding>()
+        val decisionBindings = CopyOnWriteArrayList<HandoffTransportBinding>()
+        val handoffBindings = CopyOnWriteArrayList<HandoffTransportBinding>()
+        val decisionThreads = CopyOnWriteArrayList<String>()
+        val firstOffer = CountDownLatch(1)
+        val secondOffer = CountDownLatch(1)
 
-        override fun sendOffer(offer: ProfileBindingOffer) = true.also { offers += offer }
-        override fun sendQuote(quote: ProfileBindingQuote) = true.also { quotes += quote }
-        override fun sendDecision(decision: ProfileBindingDecision) = true.also { decisions += decision }
-        override fun sendStatus(status: HandoffStatus) = true.also { statuses += status }
-        override fun sendHandoff(handoff: Handoff): Boolean {
+        override fun sendOffer(offer: ProfileBindingOffer, binding: HandoffTransportBinding): Boolean {
+            offers += offer
+            offerBindings += binding
+            if (offers.size == 1) firstOffer.countDown()
+            if (offers.size == 2) secondOffer.countDown()
+            return true
+        }
+
+        override fun sendQuote(quote: ProfileBindingQuote, binding: HandoffTransportBinding): Boolean =
+            true.also { quotes += quote }
+
+        override fun sendDecision(decision: ProfileBindingDecision, binding: HandoffTransportBinding): Boolean {
+            decisions += decision
+            decisionBindings += binding
+            decisionThreads += Thread.currentThread().name
+            return true
+        }
+
+        override fun sendStatus(status: HandoffStatus, binding: HandoffTransportBinding): Boolean =
+            true.also { statuses += status }
+
+        override fun sendHandoff(handoff: Handoff, binding: HandoffTransportBinding): Boolean {
             if (!handoffResult) return false
             handoffs += handoff
+            handoffBindings += binding
             return true
         }
     }
@@ -632,5 +661,113 @@ class HandoffCoordinatorTest {
         assertTrue(backend.onHandoffStatus(HandoffStatus(transport.handoffs.single().id, HandoffState.STARTED), sessionPort.session))
         assertEquals("op-new-fast", backend.status.value.operationId)
         assertTrue(backend.status.value.status is TvHandoffStatus.Playing)
+    }
+
+    @Test
+    fun coordinator_supersedes_pending_consent_on_io_not_caller() {
+        val store = newStore()
+        val transport = FakeTransport()
+        val sessionPort = FakeSessionPort(session())
+        val executor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "coordinator-io").apply { isDaemon = true }
+        }
+        val dispatcher = executor.asCoroutineDispatcher()
+        try {
+            val cache = FakeHeaderCache()
+            cache.write(parentId.toString(), header())
+            val backend = TvLinkPhoneHandoff(
+                sessionPort = sessionPort,
+                transport = transport,
+                headerCache = cache,
+                capabilities = ProviderCapabilityLookup { ProviderCapabilities() },
+                bindingStore = store,
+                clockMillis = { 1_000L },
+                newConsentRequestId = counting("request"),
+                newHandoffId = counting("handoff"),
+                ioDispatcher = dispatcher,
+            )
+            backend.updateTargets(listOf(TvTarget(tvId, "Living Room TV", ready = true, playGranted = true)))
+
+            val oldJob = scope.launch { backend.send(tvId, request("op-super-old")) }
+            assertTrue(transport.firstOffer.await(5, TimeUnit.SECONDS))
+            val newJob = scope.launch { backend.send(tvId, request("op-super-new")) }
+            assertTrue(transport.secondOffer.await(5, TimeUnit.SECONDS))
+
+            assertEquals(listOf("request-1", "request-2"), transport.offers.map { it.requestId })
+            assertEquals(listOf("request-1"), transport.decisions.map { it.requestId })
+            assertEquals(listOf(false), transport.decisions.map { it.approved })
+            assertEquals(listOf("coordinator-io"), transport.decisionThreads.toList())
+            assertFalse(transport.decisionThreads.contains(Thread.currentThread().name))
+            val consentState = backend.consentState.value
+            assertTrue(consentState is ProfileBindingConsentUiState.WaitingForQuote)
+            assertEquals(
+                "request-2",
+                (consentState as ProfileBindingConsentUiState.WaitingForQuote).requestId,
+            )
+            assertEquals("op-super-new", backend.status.value.operationId)
+            assertTrue(backend.status.value.status is TvHandoffStatus.Sending)
+            assertEquals("session-token-1", transport.offerBindings.first().session.sessionToken)
+            assertEquals(1L, transport.offerBindings.first().session.sessionGeneration)
+            runBlocking { oldJob.join() }
+            assertEquals("op-super-new", backend.status.value.operationId)
+            runBlocking { newJob.cancelAndJoin() }
+        } finally {
+            dispatcher.close()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun coordinator_same_id_old_cancel_and_reject_do_not_touch_newer_pending() {
+        val store = newStore()
+        val transport = FakeTransport()
+        val sessionPort = FakeSessionPort(session())
+        val router = HandoffTransportRouter(transport)
+        val consent = TvLinkProfileConsent(
+            role = ProfileConsentRole.PHONE,
+            store = store,
+            transport = router,
+            newBindingId = { bindingId },
+            clockMillis = { 1_000L },
+        )
+        val coordinator = HandoffCoordinator(
+            sessionPort = sessionPort,
+            transport = transport,
+            transportRouter = router,
+            consent = consent,
+            newConsentRequestId = { "same-request" },
+            newHandoffId = { "same-handoff" },
+            clockMillis = { 1_000L },
+        )
+        val mapped = WireMapper.map(
+            header = header(),
+            episode = episode(),
+            links = listOf(link()),
+            capabilities = ProviderCapabilityLookup { ProviderCapabilities() },
+            subtitles = emptyList(),
+        )
+        val oldToken = coordinator.begin("op-same")
+        val newToken = coordinator.begin("op-same")
+        assertTrue(newToken > oldToken)
+        val job = scope.launch {
+            coordinator.send(newToken, "op-same", tvId, "Living Room TV", mapped, mapped.episode.position)
+        }
+        assertEquals(1, transport.offers.size)
+        assertTrue(coordinator.status.value.status is TvHandoffStatus.Sending)
+
+        coordinator.cancelOperation(oldToken, "op-same")
+        assertTrue(coordinator.status.value.status is TvHandoffStatus.Sending)
+        assertTrue(transport.decisions.isEmpty())
+        assertTrue(job.isActive)
+
+        coordinator.reject(oldToken, "op-same", "Living Room TV", HandoffFailure.NOT_READY)
+        assertEquals("op-same", coordinator.status.value.operationId)
+        assertTrue(coordinator.status.value.status is TvHandoffStatus.Sending)
+
+        runBlocking { job.cancelAndJoin() }
+        assertEquals(1, transport.decisions.size)
+        assertFalse(transport.decisions.single().approved)
+        assertEquals("same-request", transport.decisions.single().requestId)
+        assertEquals("session-token-1", transport.decisionBindings.single().session.sessionToken)
     }
 }

@@ -7,7 +7,6 @@ import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingQuote
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingRef
 import com.lagradost.cloudstream3.lanlink.wire.WireCodec
-import com.lagradost.cloudstream3.lanlink.wire.WireFormatException
 import com.lagradost.cloudstream3.tvlink.BindingConsentPrompt
 import com.lagradost.cloudstream3.tvlink.ProfileBindingConsentUiState
 import com.lagradost.cloudstream3.tvlink.ProfileConsentRole
@@ -42,16 +41,18 @@ internal class TvLinkPhoneHandoff(
     newHandoffId: () -> String = { ProfileBindingStore.newBindingId() },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : TvLinkHandoffBackend {
+    private val transportRouter = HandoffTransportRouter(transport)
     private val profileConsent = TvLinkProfileConsent(
         role = ProfileConsentRole.PHONE,
         store = bindingStore,
-        transport = transport,
+        transport = transportRouter,
         newBindingId = { ProfileBindingStore.newBindingId() },
         clockMillis = clockMillis,
     )
     private val coordinator = HandoffCoordinator(
         sessionPort = sessionPort,
         transport = transport,
+        transportRouter = transportRouter,
         consent = profileConsent,
         newConsentRequestId = newConsentRequestId,
         newHandoffId = newHandoffId,
@@ -93,6 +94,8 @@ internal class TvLinkPhoneHandoff(
         // Claim/invalidate synchronously before any async header-cache or mapper I/O.
         val operationToken = coordinator.begin(operationId)
         withContext(ioDispatcher) {
+            // Deferred superseded-consent cancellation runs on IO, never on the caller thread.
+            coordinator.cancelSuperseded()
             currentCoroutineContext().ensureActive()
             if (!isSendable(peerId)) {
                 coordinator.reject(
@@ -217,9 +220,9 @@ internal class TvLinkPhoneHandoff(
         return try {
             WireCodec.encode(WireCodec.handoffEnvelope(placeholder, sequence = 0L))
             true
-        } catch (_: WireFormatException) {
-            false
-        } catch (_: IllegalArgumentException) {
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
             false
         }
     }
@@ -228,40 +231,28 @@ internal class TvLinkPhoneHandoff(
 
     fun onProfileBindingQuote(
         quote: ProfileBindingQuote,
-        session: ProfileBindingSessionContext? = sessionPort.currentSession(),
-    ): Boolean {
-        val current = session ?: return false
-        return coordinator.onQuote(quote, current)
-    }
+        session: ProfileBindingSessionContext,
+    ): Boolean = coordinator.onQuote(quote, session)
 
     fun onProfileBindingDecision(
         decision: ProfileBindingDecision,
-        session: ProfileBindingSessionContext? = sessionPort.currentSession(),
-    ): Boolean {
-        val current = session ?: return false
-        return coordinator.onTvDecision(decision, current)
-    }
+        session: ProfileBindingSessionContext,
+    ): Boolean = coordinator.onTvDecision(decision, session)
 
     fun onHandoffStatus(
         status: HandoffStatus,
-        session: ProfileBindingSessionContext? = sessionPort.currentSession(),
-    ): Boolean {
-        val current = session ?: return false
-        return coordinator.onHandoffStatus(status, current)
-    }
+        session: ProfileBindingSessionContext,
+    ): Boolean = coordinator.onHandoffStatus(status, session)
 
-    /** Generic adapter dispatch for already-decoded handoff/consent payloads. */
+    /** Generic adapter dispatch; [session] must be the captured origin snapshot of the frame. */
     fun deliverMessage(
         payload: Any,
-        session: ProfileBindingSessionContext? = sessionPort.currentSession(),
-    ): Boolean {
-        val current = session ?: return false
-        return when (payload) {
-            is ProfileBindingQuote -> coordinator.onQuote(payload, current)
-            is ProfileBindingDecision -> coordinator.onTvDecision(payload, current)
-            is HandoffStatus -> coordinator.onHandoffStatus(payload, current)
-            else -> false
-        }
+        session: ProfileBindingSessionContext,
+    ): Boolean = when (payload) {
+        is ProfileBindingQuote -> coordinator.onQuote(payload, session)
+        is ProfileBindingDecision -> coordinator.onTvDecision(payload, session)
+        is HandoffStatus -> coordinator.onHandoffStatus(payload, session)
+        else -> false
     }
 
     /** Local phone consent prompt actions (explicit user Allow/Cancel only). */
