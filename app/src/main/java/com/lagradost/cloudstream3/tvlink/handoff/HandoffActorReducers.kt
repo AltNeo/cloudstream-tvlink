@@ -1207,7 +1207,7 @@ private class TvRun(initial: TvActorState) {
             if (ctx.session.authenticated) declineDecision(event.offer.requestId, event.origin, 0L, event.at)
             return
         }
-        if (!HandoffValidation.isValidText(event.offer.requestId, ProfileBindingBounds.MAX_REQUEST_ID_BYTES) ||
+        if (!ProfileBindingBounds.isValidText(event.offer.requestId, ProfileBindingBounds.MAX_REQUEST_ID_BYTES) ||
             !ProfileBindingBounds.isValidText(event.offer.phoneProfileName, ProfileBindingBounds.MAX_PROFILE_NAME_BYTES)) {
             declineDecision(event.offer.requestId, event.origin, 0L, event.at)
             return
