@@ -47,6 +47,12 @@ internal object TvLink {
     private val receiverAuthorization = receiverLiveAuthorization()
     private var accountLifecycleRegistered = false
     private val processMainAuthorization = ProcessMainAuthorization()
+    private val startSupervisor = ReceiverStartSupervisor(
+        hostReady = { receiverHostResumed() },
+        isAttached = { TvLinkReceiverBridge.receiverAttached() },
+        tryStart = { TvLinkReceiverBridge.tryStartService() },
+        timer = StartTimer { delayMillis, action -> scheduleStart(delayMillis, action) },
+    )
     private val accountResume = ReceiverAccountResume(
         accountAuthorized = { runtimeRole == TvLinkUiRole.TV && accountAuthorized() },
         hasStartedEligible = { startedEligibleActivities().isNotEmpty() },
@@ -124,6 +130,7 @@ internal object TvLink {
         if (mounted) return
         mounted = true
         if (runtimeRole == TvLinkUiRole.TV) {
+            TvLinkReceiverBridge.onConfigured = { startSupervisor.ensure() }
             TvLinkReceiverBridge.configure(appContext, state, noise, receiverAuthorization)
             mainScope.launch {
                 DataStoreHelper.selectedAccountNumberFlow.drop(1).collect {
@@ -170,6 +177,8 @@ internal object TvLink {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> onActivityStarted(activity)
+                Lifecycle.Event.ON_RESUME ->
+                    if (receiverHost(activity) != ReceiverHost.OTHER) startSupervisor.ensure()
                 Lifecycle.Event.ON_STOP -> {
                     foregroundOwner.stopped(activity)
                     receiverGate.stopped(activity)
@@ -198,6 +207,7 @@ internal object TvLink {
             } else {
                 receiverAuthorization.fence()
                 processMainAuthorization.cleared()
+                startSupervisor.cancel("unauthorized-main")
             }
         } else if (host == ReceiverHost.SETTINGS && runtimeRole == TvLinkUiRole.TV &&
             processMainAuthorization.shouldReauthorizeSettings(
@@ -211,6 +221,8 @@ internal object TvLink {
         foregroundOwner.started(activity)
         if (host != ReceiverHost.OTHER) accountResume.eligibleStarted()
         receiverGate.started(activity, host, receiverAuthorized(host))
+        // The gate latches after one request; make sure a service actually attaches.
+        if (host != ReceiverHost.OTHER) startSupervisor.ensure()
     }
 
     private fun receiverHost(activity: ComponentActivity): ReceiverHost = when (activity) {
@@ -268,6 +280,7 @@ internal object TvLink {
     }
 
     private fun fenceReceiverAuthorization() {
+        startSupervisor.cancel("fence")
         processMainAuthorization.cleared()
         receiverAuthorization.fence()
         TvLinkReceiverBridge.fenceDispatchAuthorization()
@@ -316,9 +329,27 @@ internal object TvLink {
         if (runtimeRole != TvLinkUiRole.TV) return
         val context = receiverContext ?: return
         TvLinkReceiverBridge.requestStart(context)
+        startSupervisor.request()
     }
 
+    private fun scheduleStart(delayMillis: Long, action: () -> Unit): () -> Unit {
+        val task = Runnable { action() }
+        mainHandler.postDelayed(task, delayMillis)
+        return { mainHandler.removeCallbacks(task) }
+    }
+
+    /** Foreground service starts are only reliable once a host is RESUMED, not merely STARTED. */
+    private fun receiverHostResumed(): Boolean =
+        runtimeRole == TvLinkUiRole.TV &&
+            receiverAuthorization.current() != null &&
+            accountAuthorized() &&
+            activities.keys.any {
+                receiverHost(it) != ReceiverHost.OTHER &&
+                    it.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            }
+
     private fun stopReceiverService() {
+        startSupervisor.cancel("stop")
         accountResume.receiverStopped()
         receiverAuthorization.fence()
         TvLinkReceiverBridge.requestStop(receiverContext)
