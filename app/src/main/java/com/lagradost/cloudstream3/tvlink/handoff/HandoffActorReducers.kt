@@ -1763,16 +1763,22 @@ private class TvRun(initial: TvActorState) {
                 return this
             }
             is TvForget -> {
-                revoke(event.origin, event.actorOpId, event.peerId, event.at)
                 val active = activeOp()
                 if (active != null && active.origin.peerId == event.peerId) {
-                    val handoffId = when (val ph = st.phase) {
-                        is TvValidating -> ph.handoff.id
-                        is TvLaunching -> ph.op.handoff.id
-                        is TvEnding -> ph.op.handoff.id
-                        else -> null
+                    when (val ph = st.phase) {
+                        is TvLaunching -> startEnding(TvEndReason.DISCONNECTED, event.at, revokePeer = event.peerId)
+                        is TvEnding -> {
+                            // Ending owns the token fence; preserve its pending Navigate/InvalidateToken registration.
+                            revoke(event.origin, event.actorOpId, event.peerId, event.at)
+                        }
+                        else -> {
+                            revoke(event.origin, event.actorOpId, event.peerId, event.at)
+                            val handoffId = (ph as? TvValidating)?.handoff?.id
+                            st = st.copy(phase = TvEnded(handoffId, active.origin, active.actorOpId, TvEndReason.DISCONNECTED), inFlight = emptyMap())
+                        }
                     }
-                    st = st.copy(phase = TvEnded(handoffId, active.origin, active.actorOpId, TvEndReason.DISCONNECTED), inFlight = emptyMap())
+                } else {
+                    revoke(event.origin, event.actorOpId, event.peerId, event.at)
                 }
                 if (st.ctx?.origin()?.peerId == event.peerId) st = st.copy(ctx = null)
                 return this
