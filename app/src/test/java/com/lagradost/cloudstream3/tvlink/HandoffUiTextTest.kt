@@ -57,7 +57,7 @@ class HandoffUiTextTest {
         assertEquals("Playing on Living Room TV", HandoffText.playing("Living Room TV"))
         assertEquals("Can't play on Living Room TV", HandoffText.headline("Living Room TV"))
         assertEquals("Send to TV", HandoffText.PICKER_TITLE)
-        assertEquals("Open CloudStream on TV", HandoffText.reason(HandoffFailure.NOT_READY))
+        assertEquals("TV isn't ready", HandoffText.reason(HandoffFailure.NOT_READY))
         assertEquals("PIN-locked profiles aren't supported", HandoffText.reason(HandoffFailure.PROFILE_LOCKED))
         assertEquals("PIN-locked profiles aren't supported", HandoffText.reason(HandoffFailure.PHONE_PROFILE_LOCKED))
         assertEquals("Switch TV profile to Family", HandoffText.reason(HandoffFailure.PROFILE_MISMATCH, "Family"))

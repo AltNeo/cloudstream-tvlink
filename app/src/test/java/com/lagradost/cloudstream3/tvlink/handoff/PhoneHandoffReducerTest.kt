@@ -100,7 +100,7 @@ class PhoneHandoffReducerTest {
     private fun buildFixtures(): List<Fixture> {
         val c = ctx(); val o = op(c)
         val quote = quote()
-        val ref = ProfileBindingRef(phoneId, 2, 4, bindingId)
+        val ref = ProfileBindingRef(2, 4, bindingId)
         return listOf(
             fixture("Idle", PhoneIdle, TvHandoffStatus.Idle, actorOpId = 0L),
             fixture("CheckBinding", PhoneCheckBinding(o, "phone-1"), TvHandoffStatus.Sending("Living Room TV"),
@@ -137,6 +137,7 @@ class PhoneHandoffReducerTest {
         is PhoneCheckBinding -> "CheckBinding"
         is PhoneConsenting -> "Consenting:${p.subphase.name}"
         is PhoneSending -> "Sending:${p.stage.name}"
+        is PhoneConnecting -> "Connecting"
         is PhonePlaying -> "Playing"
         is PhoneCantPlay -> "CantPlay:${p.failure.name}:hold=${p.heldRequest != null}:can=${p.canPlayHere}"
         is PhoneCancelled -> "Cancelled"
@@ -159,6 +160,7 @@ class PhoneHandoffReducerTest {
         is PhoneSendHandoff -> "Handoff"
         is PhonePlayLocal -> "PlayLocal"
         is PhoneRevokeBinding -> "Revoke"
+        is PhoneConnectAttempt -> "ConnectAttempt"
     }
 
     private val allEventNames = listOf(
@@ -511,7 +513,7 @@ class PhoneHandoffReducerTest {
         val c = ctx(); val rq = request("op-R"); val origin = c.origin(); val op7 = op(c, 7L, rq)
         val foreignOrigin = origin.copy(sessionInstanceId = 2L)
         val before = pstate(c, PhoneSending(op7, PhoneSendStage.SENDING_HANDOFF, "handoff-1",
-            ProfileBindingRef(phoneId, 2, 4, bindingId)), TvHandoffStatus.Sending("Living Room TV"),
+            ProfileBindingRef(2, 4, bindingId)), TvHandoffStatus.Sending("Living Room TV"),
             mapOf("e-pending" to pending(PhoneInFlight.SendHandoff("handoff-1"), 11_000L)), seq = 50L, nextOp = 10L)
         val events = listOf(
             "foreign origin quote" to PhoneWireQuote(foreignOrigin, 7L, quote(), 20_000L),
@@ -668,7 +670,7 @@ class PhoneHandoffReducerTest {
     fun rule10_phone_disconnect_every_active_phase_holds_original_request_and_clears_inflight() {
         val c = ctx(); val rq = request("op-R"); val origin = c.origin(); val op7 = op(c, 7L, rq)
         val q = quote().copy(requestId = "req-R")
-        val ref = ProfileBindingRef(phoneId, 2, 4, bindingId)
+        val ref = ProfileBindingRef(2, 4, bindingId)
         val decisions = ProfileBindingDecision("req-R", true, bindingId)
         val states = listOf(
             pstate(c, PhoneCheckBinding(op7, "e"), TvHandoffStatus.Sending("Living Room TV"),
@@ -710,7 +712,7 @@ class PhoneHandoffReducerTest {
     @Test
     fun rule17_phone_status_received_then_started_before_handoff_done_and_late_events() {
         val c = ctx(); val rq = request("op-R"); val origin = c.origin(); val op7 = op(c, 7L, rq)
-        val ref = ProfileBindingRef(phoneId, 2, 4, bindingId)
+        val ref = ProfileBindingRef(2, 4, bindingId)
         val start = pstate(c, PhoneSending(op7, PhoneSendStage.SENDING_HANDOFF, "handoff-1", ref),
             TvHandoffStatus.Sending("Living Room TV"),
             mapOf("e-send" to pending(PhoneInFlight.SendHandoff("handoff-1"), 11_000L)), seq = 50L, nextOp = 10L)
@@ -742,7 +744,7 @@ class PhoneHandoffReducerTest {
         val rq = request("op-R"); val originA = ctx().origin()
         val cA = ctx(); val opA = op(cA, 7L, rq)
         val activeA = pstate(cA, PhoneSending(opA, PhoneSendStage.SENDING_HANDOFF, "handoff-1",
-            ProfileBindingRef(phoneId, 2, 4, bindingId)), TvHandoffStatus.Sending("Living Room TV"),
+            ProfileBindingRef(2, 4, bindingId)), TvHandoffStatus.Sending("Living Room TV"),
             mapOf("e" to pending(PhoneInFlight.SendHandoff("handoff-1"))), seq = 50L, nextOp = 10L)
         val forgotten = PhoneHandoffReducer.reduce(activeA, PhoneForget(originA, 7L, tvId, 20_000L))
         assertTrue(forgotten.state.phase is PhoneCancelled)
@@ -768,7 +770,7 @@ class PhoneHandoffReducerTest {
         // Other peer active state is untouched except the explicit Revoke(peerA) log/effect.
         val cB = ctx(peer = "peer-B"); val opB = op(cB, 7L, rq)
         val activeB = pstate(cB, PhoneSending(opB, PhoneSendStage.SENDING_HANDOFF, "handoff-1",
-            ProfileBindingRef(phoneId, 2, 4, bindingId)), TvHandoffStatus.Sending("Living Room TV"),
+            ProfileBindingRef(2, 4, bindingId)), TvHandoffStatus.Sending("Living Room TV"),
             mapOf("e" to pending(PhoneInFlight.SendHandoff("handoff-1"))), seq = 50L, nextOp = 10L)
         val foreign = PhoneHandoffReducer.reduce(activeB, PhoneForget(originA, 7L, tvId, 20_000L))
         assertEquals(activeB.copy(effectSeq = activeB.effectSeq + 1L), foreign.state)
@@ -809,7 +811,7 @@ class PhoneHandoffReducerTest {
     fun seeded_random_phone_sequence_invariants_only() {
         val rng = java.util.Random(0x5EEDF00DL)
         val c = ctx(); val rq = request("op-R"); val origin = c.origin(); val op7 = op(c, 7L, rq)
-        val ref = ProfileBindingRef(phoneId, 2, 4, bindingId)
+        val ref = ProfileBindingRef(2, 4, bindingId)
         var state = pstate(c, PhoneConsenting(op7, PhoneConsentSubphase.PROMPT, "req-R",
             quote().copy(requestId = "req-R"), consentDeadlineMs = 61_000L),
             TvHandoffStatus.Sending("Living Room TV"), emptyMap(), seq = 50L, nextOp = 10L)
@@ -822,6 +824,7 @@ class PhoneHandoffReducerTest {
                 is PhoneCheckBinding -> p.op.actorOpId
                 is PhoneConsenting -> p.op.actorOpId
                 is PhoneSending -> p.op.actorOpId
+                is PhoneConnecting -> p.op.actorOpId
                 is PhonePlaying -> p.op.actorOpId
                 is PhoneCantPlay -> p.op.actorOpId
                 is PhoneCancelled -> p.op.actorOpId
@@ -859,6 +862,7 @@ class PhoneHandoffReducerTest {
             is PhoneCheckBinding -> p.op.actorOpId
             is PhoneConsenting -> p.op.actorOpId
             is PhoneSending -> p.op.actorOpId
+            is PhoneConnecting -> p.op.actorOpId
             else -> 0L
         }
         if (closeOp != 0L) {

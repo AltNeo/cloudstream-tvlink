@@ -5,20 +5,16 @@ import com.lagradost.cloudstream3.tvlink.handoff.HeaderCacheWriter
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingSessionContext
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingStore
 import com.lagradost.cloudstream3.tvlink.handoff.ProviderCapabilityLookup
+import com.lagradost.cloudstream3.tvlink.handoff.TvHostKind
 import com.lagradost.cloudstream3.tvlink.handoff.TvLauncher
 import com.lagradost.cloudstream3.tvlink.handoff.TvLinkPhoneHandoff
 import com.lagradost.cloudstream3.tvlink.handoff.TvTarget
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 
-/**
- * Shared production wiring for the phone handoff backend. Both the Android app bootstrap and
- * production-wired loopback tests use this exact factory so transport/session wrappers are never
- * bypassed. Inbound events are delivered as typed [TvLinkPhoneInbound] values end-to-end.
- */
 internal class ProductionPhoneHandoffWiring(
     val adapter: PhoneLiveHandoffAdapter,
     val backend: TvLinkPhoneHandoff,
@@ -44,76 +40,43 @@ internal fun createProductionPhoneHandoff(
         bindingStore = bindingStore,
         clockMillis = clockMillis,
         ioDispatcher = ioDispatcher,
+        effectScope = scope,
+        reconnectSaved = { peerId -> runtime.reconnectSaved(peerId) },
     )
+    // All session/lifecycle/profile/target transitions are actor events; no timers outside actor.
     scope.launch {
         runtime.incoming.collect { event ->
             val context = contextForTarget(event.target)
             if (context == null) {
-                TvLinkFailureLog.log("phone-inbound-context", IllegalStateException())
-                try {
-                    backend.onSessionDisconnected()
-                    backend.updateTargets(emptyList())
-                } catch (cleanupError: Throwable) {
-                    TvLinkFailureLog.log("phone-inbound-context-clear", cleanupError)
-                }
+                backend.onSessionDisconnected()
             } else {
-                try {
-                    backend.deliverMessage(event.message, context)
-                } catch (error: Throwable) {
-                    TvLinkFailureLog.log("phone-consent-inbound", error)
-                    try {
-                        backend.onSessionDisconnected()
-                        backend.updateTargets(emptyList())
-                    } catch (cleanupError: Throwable) {
-                        TvLinkFailureLog.log("phone-consent-inbound-clear", cleanupError)
-                    }
-                }
+                backend.deliverMessage(event.message, context)
             }
         }
     }
     scope.launch {
         while (true) {
-            delay(250L)
-            try {
-                backend.checkTimeouts()
-            } catch (error: Throwable) {
-                TvLinkFailureLog.log("phone-consent-timeout", error)
-                try {
-                    backend.onSessionDisconnected()
-                    backend.updateTargets(emptyList())
-                } catch (cleanupError: Throwable) {
-                    TvLinkFailureLog.log("phone-consent-timeout-clear", cleanupError)
-                }
-            }
+            kotlinx.coroutines.delay(100L)
+            backend.checkTimeouts()
         }
     }
     scope.launch {
-        runtime.targets.collect { targets ->
-            try {
-                val mapped = targets.map { target ->
-                    val peer = state.peer(target.peerId)
-                    TvTarget(
-                        peerId = target.peerId,
-                        name = peer?.name?.takeIf { it.isNotBlank() } ?: "TV",
-                        ready = true,
-                        playGranted = peer?.grants?.contains("play") == true,
-                    )
-                }
-                backend.updateTargets(mapped)
-                if (targets.isEmpty()) {
-                    backend.onSessionDisconnected()
-                } else {
-                    backend.onSessionChanged(adapter.currentSession())
-                }
-            } catch (error: Throwable) {
-                TvLinkFailureLog.log("phone-consent-targets", error)
-                try {
-                    backend.updateTargets(emptyList())
-                    backend.onSessionDisconnected()
-                } catch (cleanupError: Throwable) {
-                    TvLinkFailureLog.log("phone-consent-targets-clear", cleanupError)
-                }
+        runtime.targets.collect { live ->
+            val liveByPeer = live.associateBy { it.peerId }
+            val targets = state.peers().map { peer ->
+                val current = liveByPeer[peer.deviceId]
+                TvTarget(
+                    peerId = peer.deviceId,
+                    name = peer.name.takeIf { it.isNotBlank() } ?: "TV",
+                    ready = current != null,
+                    playGranted = peer.grants.contains("play"),
+                    paired = true,
+                )
             }
+            backend.updateTargets(targets)
+            val currentLive = live.firstOrNull()
+            val context = currentLive?.let { contextForTarget(it) }
+            if (context == null) backend.onSessionDisconnected() else backend.onSessionChanged(context)
         }
     }
     return ProductionPhoneHandoffWiring(adapter, backend)
@@ -136,9 +99,11 @@ internal fun createProductionReceiverSessionPort(
     launcher: TvLauncher,
     contextProvider: (ReceiverSessionTransport) -> ProfileBindingSessionContext?,
     onConsentState: (ReceiverSessionTransport, ProfileBindingConsentUiState) -> Unit = { _, _ -> },
+    hostKindProvider: (ReceiverSessionTransport) -> TvHostKind? = { null },
 ): TvLinkReceiverSessionPort = TvLinkReceiverSessionPort(
     store = bindingStore,
     launcher = launcher,
     contextProvider = contextProvider,
     onConsentState = onConsentState,
+    hostKindProvider = hostKindProvider,
 )

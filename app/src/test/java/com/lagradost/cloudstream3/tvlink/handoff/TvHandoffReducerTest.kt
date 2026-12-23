@@ -37,7 +37,7 @@ class TvHandoffReducerTest {
         )
     private fun ctx(kind: TvHostKind = TvHostKind.MAIN, instance: Long = 1L,
                     s: ProfileBindingSessionContext = session()) = TvHostContext(s, kind, instance)
-    private fun handoff(id: String = "handoff-1", ref: ProfileBindingRef = ProfileBindingRef(phoneId, 2, 4, bindingId)) = Handoff(
+    private fun handoff(id: String = "handoff-1", ref: ProfileBindingRef = ProfileBindingRef(2, 4, bindingId)) = Handoff(
         id = id, leaseGen = 0, profile = ref,
         header = WireHeader("PlaceholderProvider", "https://media.example/watch", WireMediaType.Movie, "Placeholder Show", null, 42),
         episode = WireEpisode("Placeholder Show", null, null, 1, null, null, "data", "PlaceholderProvider", 1001, 0, 0L, 0L, null, WireMediaType.Movie, 2001, WireWatchState.None),
@@ -177,7 +177,7 @@ class TvHandoffReducerTest {
             "DecisionWrongBinding" to TvWireDecision(origin, 1L, ProfileBindingDecision(requestId, true, "2".repeat(32)), at),
             "DecisionBadOrigin" to TvWireDecision(badOrigin, 1L, ProfileBindingDecision(requestId, true, bindingId), at),
             "HandoffNew" to TvWireHandoff(origin, activeId, handoff(), at),
-            "HandoffSecond" to TvWireHandoff(origin, activeId, handoff("handoff-2", ProfileBindingRef(phoneId, 2, 4, bindingIdOther)), at),
+            "HandoffSecond" to TvWireHandoff(origin, activeId, handoff("handoff-2", ProfileBindingRef(2, 4, bindingIdOther)), at),
             "HandoffBadOrigin" to TvWireHandoff(badOrigin, activeId, handoff(), at),
             "PromptVisible" to TvPromptVisible(TvHandle(origin, if (activePhase(f.state.phase)) 1L else oldId), true, at),
             "Ok" to TvOk(TvHandle(origin, 1L), at),
@@ -522,7 +522,7 @@ class TvHandoffReducerTest {
         val before = tstate(c, TvConsenting(op7, TvConsentSubphase.AWAITING_DECISIONS, bindingId = bindingId,
             promptRendered = true, promptResumed = true, consentDeadlineMs = 61_000L),
             mapOf("e" to pending(TvInFlight.Persist, 20_000L)), seq = 50L, nextOp = 10L)
-        val h2 = handoff("handoff-2", ProfileBindingRef(phoneId, 2, 4, bindingId))
+        val h2 = handoff("handoff-2", ProfileBindingRef(2, 4, bindingId))
         val r = TvHandoffReducer.reduce(before, TvWireHandoff(origin, 7L, h2, 20_000L))
         assertEquals(before.copy(effectSeq = 51L), r.state)
         assertEquals(listOf(TvSendStatus("tv-51", origin, 7L,
@@ -856,7 +856,7 @@ class TvHandoffReducerTest {
         assertEquals(cached.state.copy(effectSeq = cached.state.effectSeq + 1L), duplicate.state)
         assertTrue(duplicate.effects.single() is TvSafeLog)
         assertTrue(duplicate.effects.none { it is TvCacheWrite || it is TvNavigate || it is TvPersistBinding })
-        val other = handoff("handoff-2", ProfileBindingRef(phoneId, 2, 4, "3".repeat(32)))
+        val other = handoff("handoff-2", ProfileBindingRef(2, 4, "3".repeat(32)))
         val busy = TvHandoffReducer.reduce(cached.state, TvWireHandoff(origin, 7L, other, 20_003L))
         assertEquals(cached.state.copy(effectSeq = cached.state.effectSeq + 1L), busy.state)
         assertEquals(listOf(TvSendStatus("tv-55", origin, 7L,
@@ -1057,6 +1057,43 @@ class TvHandoffReducerTest {
         }
         assertTrue("drained terminal", state.phase is TvIdle || state.phase is TvLaunched || state.phase is TvFailed || state.phase is TvEnded || state.phase is TvUnknown)
         assertTrue("drained inFlight empty", state.inFlight.isEmpty())
+    }
+
+    @Test
+    fun rule03b_tv_launching_own_settings_transition_pause_keeps_op_only_main_or_bad_gate_ends() {
+        val c = ctx(); val settings = ctx(TvHostKind.SETTINGS); val origin = settings.origin()
+        val b = binding(); val h0 = handoff(); val op = launchOp(7L, h0, settings)
+        val pending = mapOf("e-nav" to pending(TvInFlight.Navigate("nav-7"), 11_000L))
+        val launching = tstate(settings, TvLaunching(op, b, "nav-7", 100_000L,
+            cacheDone = true, mainReady = false, navigateEmitted = true, ownTransitionPending = true),
+            pending, seq = 50L, nextOp = 10L)
+        // Settings pause/finish while our own transition is pending: expected, retain op/deadline/pending.
+        val pausedCtx = settings.copy(session = settings.session.copy(eligibleLocalHost = false))
+        val paused = TvHandoffReducer.reduce(launching, TvContextChanged(pausedCtx, origin, 20_000L, 7L))
+        assertEquals(launching.phase, paused.state.phase)
+        assertEquals(pending, paused.state.inFlight)
+        assertEquals(100_000L, (paused.state.phase as TvLaunching).launchDeadlineMs)
+        assertTrue(paused.effects.none { it is TvInvalidateToken || it is TvClearNavToken })
+        // Main becomes eligible: clear own-transition pending, deadline unchanged, ready to continue.
+        val mainCtx = ctx(TvHostKind.MAIN)
+        val moved = TvHandoffReducer.reduce(paused.state, TvContextChanged(mainCtx, origin, 20_001L, 7L))
+        val movedPhase = moved.state.phase as TvLaunching
+        assertEquals(false, movedPhase.ownTransitionPending)
+        assertEquals(100_000L, movedPhase.launchDeadlineMs)
+        assertEquals(pending, moved.state.inFlight)
+        // Selector/background while own transition pending is not allowed (host MAIN ineligible).
+        val selectorCtx = ctx(TvHostKind.MAIN).copy(session = ctx(TvHostKind.MAIN).session.copy(eligibleLocalHost = false))
+        val fenced = TvHandoffReducer.reduce(launching, TvContextChanged(selectorCtx, origin, 20_002L, 7L))
+        assertTrue(fenced.state.phase is TvEnding)
+        assertTrue(fenced.effects.any { it is TvInvalidateToken })
+        // Revoked authorization and profile change end the op even while settings host is expected.
+        val revoked = TvHandoffReducer.reduce(launching,
+            TvContextChanged(pausedCtx.copy(session = pausedCtx.session.copy(localAuthorized = false)), origin, 20_003L, 7L))
+        assertTrue(revoked.state.phase is TvEnding)
+        val profileChanged = TvHandoffReducer.reduce(launching,
+            TvContextChanged(pausedCtx.copy(session = pausedCtx.session.copy(localProfile = ProfileSnapshot(9, "Other"))), origin, 20_004L, 7L))
+        assertTrue(profileChanged.state.phase is TvEnding)
+        assertTrue(profileChanged.effects.any { it is TvRevokeBinding })
     }
 
 }

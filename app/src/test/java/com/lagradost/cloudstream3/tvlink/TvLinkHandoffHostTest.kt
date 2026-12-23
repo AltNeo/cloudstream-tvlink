@@ -202,7 +202,7 @@ class TvLinkHandoffHostTest {
         assertFalse(shouldClearOnSessionEnd(HandoffUiState())) // nothing to clear
         assertTrue(shouldClearOnSessionEnd(ui(TvHandoffStatus.Playing("TV"))))
         assertTrue(shouldClearOnSessionEnd(ui(TvHandoffStatus.Declined)))
-        assertTrue(shouldClearOnSessionEnd(ui(TvHandoffStatus.CantPlay("TV", HandoffFailure.BUSY))))
+        assertFalse(shouldClearOnSessionEnd(ui(TvHandoffStatus.CantPlay("TV", HandoffFailure.BUSY))))
         assertTrue(shouldClearOnSessionEnd(ui(TvHandoffStatus.Idle, TvPicker(emptyList()))))
         // The backend resolves these into the explicit "play here?" offer.
         assertFalse(shouldClearOnSessionEnd(ui(TvHandoffStatus.Sending("TV"))))

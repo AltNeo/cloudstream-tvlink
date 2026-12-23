@@ -86,6 +86,9 @@ internal data class PhoneSending(
     val profileRef: ProfileBindingRef? = null,
     val launchDeadlineMs: Long? = null,
 ) : PhonePhase
+internal data class PhoneConnecting(
+    val op: PhoneReducerOperation, val connectDeadlineMs: Long,
+) : PhonePhase
 internal data class PhonePlaying(val op: PhoneReducerOperation) : PhonePhase
 internal data class PhoneCantPlay(
     val op: PhoneReducerOperation,
@@ -156,6 +159,11 @@ internal data class PhoneRevokeBinding(
     override val effectId: String, override val origin: ActorOrigin, override val actorOpId: Long,
     val peerId: String, override val at: Long, override val boundUntil: Long,
 ) : PhoneEffect
+internal data class PhoneConnectAttempt(
+    override val effectId: String, override val origin: ActorOrigin, override val actorOpId: Long,
+    val operationId: String, val peerId: String, val tvName: String, val deadlineMs: Long,
+    override val at: Long, override val boundUntil: Long,
+) : PhoneEffect
 
 internal sealed interface PhoneDone {
     data class Lookup(val binding: ProfileBinding?) : PhoneDone
@@ -175,6 +183,8 @@ internal sealed interface PhoneEvent {
 internal data class PhoneSend(
     val request: SendToTvRequest, val tvName: String, val peerId: String,
     val drops: List<DroppedSource> = emptyList(),
+    val targetReady: Boolean = true,
+    val targetPaired: Boolean = true,
     override val origin: ActorOrigin, override val actorOpId: Long = 0L, override val at: Long,
 ) : PhoneEvent
 internal data class PhoneAllow(val handle: PhoneHandle, override val at: Long) : PhoneEvent {
@@ -213,6 +223,9 @@ internal data class PhoneEffectFailed(
     val errorClass: String, override val at: Long,
 ) : PhoneEvent
 internal data class PhoneConsentDeadline(
+    override val origin: ActorOrigin, override val actorOpId: Long, override val at: Long,
+) : PhoneEvent
+internal data class PhoneConnectDeadline(
     override val origin: ActorOrigin, override val actorOpId: Long, override val at: Long,
 ) : PhoneEvent
 internal data class PhoneLaunchDeadline(
@@ -266,6 +279,7 @@ private class PhoneRun(initial: PhoneActorState) {
         is PhoneCheckBinding -> p.op
         is PhoneConsenting -> p.op
         is PhoneSending -> p.op
+        is PhoneConnecting -> p.op
         is PhonePlaying -> p.op
         is PhoneCantPlay -> p.op
         is PhoneCancelled -> p.op
@@ -366,6 +380,23 @@ private class PhoneRun(initial: PhoneActorState) {
         if (req.links.isEmpty()) {
             reject(if (event.drops.isNotEmpty()) HandoffFailure.REQUIRES_PHONE else HandoffFailure.NO_LINKS); return
         }
+        if (!event.targetReady) {
+            if (!event.targetPaired) { reject(HandoffFailure.DISCONNECTED, can = true); return }
+            val id = nextOp()
+            val profile = ctx?.session?.localProfile?.takeIf { !it.locked } ?: ProfileSnapshot(0, "Phone")
+            val op = PhoneReducerOperation(id, req.operationId, event.peerId, event.tvName, req,
+                ActorOrigin(0L, event.peerId), profile, event.drops)
+            val deadline = event.at + PROFILE_PLAY_START_TIMEOUT_MS
+            val eid = id()
+            effects += PhoneConnectAttempt(eid, op.origin, op.actorOpId, op.uiOperationId, op.peerId, op.tvName,
+                deadline, event.at, deadline)
+            st = st.copy(
+                phase = PhoneConnecting(op, deadline),
+                status = TvHandoffStatus.Sending(event.tvName, event.drops),
+                inFlight = emptyMap(),
+            )
+            return
+        }
         if (ctx == null || !ctx.session.pinned || !ctx.session.authenticated) { reject(HandoffFailure.DISCONNECTED, can = true); return }
         if (profile?.locked == true) { reject(HandoffFailure.PHONE_PROFILE_LOCKED); return }
         if (profile == null || !ProfileBindingBounds.isValidProfile(profile)) { reject(HandoffFailure.PROFILE_MISMATCH); return }
@@ -394,6 +425,34 @@ private class PhoneRun(initial: PhoneActorState) {
         val profileChanged = old != null && new != null && old.session.localProfile != new.session.localProfile
         if (op != null) {
             val phase = st.phase
+            if (phase is PhoneConnecting) {
+                if (new == null) return
+                val s = new.session
+                if (!s.pinned || !s.authenticated) return
+                if (s.authenticatedPeerId != op.peerId) return
+                val p = s.localProfile
+                if (p == null || p.locked) {
+                    finishFailure(op, HandoffFailure.PHONE_PROFILE_LOCKED, null, hold = false, at = event.at)
+                    return
+                }
+                if (!s.playGranted || !s.eligibleLocalHost || !s.localAuthorized) {
+                    finishFailure(op, HandoffFailure.NOT_READY, null, hold = false, at = event.at)
+                    return
+                }
+                val np = ProfileSnapshot(p.accountKeyIndex, p.profileName, locked = false)
+                val op2 = op.copy(origin = new.origin(), phoneProfile = np)
+                val eid = id()
+                add(
+                    PhoneLookupBinding(eid, op2.origin, op2.actorOpId, op2.peerId, event.at, event.at + ACTOR_EFFECT_BOUND_MS),
+                    PendingEffect<PhoneInFlight>(PhoneInFlight.Lookup, event.at + ACTOR_EFFECT_BOUND_MS),
+                )
+                st = st.copy(
+                    phase = PhoneCheckBinding(op2, eid),
+                    status = TvHandoffStatus.Sending(op2.tvName, op2.drops),
+                    inFlight = mapOf(eid to PendingEffect(PhoneInFlight.Lookup, event.at + ACTOR_EFFECT_BOUND_MS)),
+                )
+                return
+            }
             if (phase is PhonePlaying) {
                 if (profileChanged && new != null) revokeForCtx(new, old, event.at)
                 if (profileChanged || new == null || new.origin() != op.origin || !isLiveEligible(new.session) || new.session.localProfile != op.phoneProfile) {
@@ -410,20 +469,6 @@ private class PhoneRun(initial: PhoneActorState) {
             }
             if (phase is PhoneCantPlay) {
                 if (profileChanged && new != null) revokeForCtx(new, old, event.at)
-                if (new == null || new.origin() != op.origin || !new.session.pinned || !new.session.authenticated) {
-                    st = st.copy(phase = phase.copy(failure = HandoffFailure.DISCONNECTED, detail = null, canPlayHere = true),
-                        status = TvHandoffStatus.CantPlay(op.tvName, HandoffFailure.DISCONNECTED, null, true))
-                } else {
-                    val s = new.session
-                    if (profileChanged || !isLiveEligible(s) || s.localProfile != op.phoneProfile) {
-                        val p = s.localProfile
-                        val f = if (p?.locked == true) HandoffFailure.PHONE_PROFILE_LOCKED
-                        else if (s.localProfile != op.phoneProfile) HandoffFailure.PROFILE_MISMATCH
-                        else HandoffFailure.NOT_READY
-                        st = st.copy(phase = phase.copy(failure = f, detail = null, canPlayHere = false, heldRequest = null),
-                            status = TvHandoffStatus.CantPlay(op.tvName, f))
-                    }
-                }
                 return
             }
             val f = if (new == null || new.origin() != op.origin) HandoffFailure.DISCONNECTED
@@ -467,7 +512,7 @@ private class PhoneRun(initial: PhoneActorState) {
                     b.tvAccountKeyIndex >= 0
                 if (valid) {
                     val bv = b!!
-                    val ref = ProfileBindingRef(ctx.session.localDeviceId, bv.phoneAccountKeyIndex, bv.tvAccountKeyIndex, bv.bindingId)
+                    val ref = ProfileBindingRef(bv.phoneAccountKeyIndex, bv.tvAccountKeyIndex, bv.bindingId)
                     startSend(op, ref, event.at)
                 } else {
                     val eid = id()
@@ -535,7 +580,7 @@ private class PhoneRun(initial: PhoneActorState) {
                     if (!isLiveEligible(ctx.session) || p != op.phoneProfile) {
                         finishFailure(op, HandoffFailure.PROFILE_MISMATCH, null, at = event.at); return this
                     }
-                    val ref = ProfileBindingRef(ctx.session.localDeviceId, p.accountKeyIndex, q.tvAccountKeyIndex, q.bindingId)
+                    val ref = ProfileBindingRef(p.accountKeyIndex, q.tvAccountKeyIndex, q.bindingId)
                     startSend(op, ref, event.at)
                 } else {
                     decline(phase.requestId, op.origin, op.actorOpId, event.at)
@@ -570,6 +615,16 @@ private class PhoneRun(initial: PhoneActorState) {
     private fun handleDeadline(event: PhoneEvent): PhoneRun {
         val op = opForPhase() ?: return drop("phone-stale-timer", event.at)
         when (event) {
+            is PhoneConnectDeadline -> {
+                val p = st.phase as? PhoneConnecting ?: return drop("phone-stale-timer", event.at)
+                if (event.origin != op.origin || event.actorOpId != op.actorOpId) return drop("phone-foreign-timer", event.at)
+                if (event.at < p.connectDeadlineMs) return drop("phone-early-timer", event.at)
+                st = st.copy(
+                    phase = PhoneCantPlay(op, HandoffFailure.CONNECT_FAILED, op.tvName, true, op.request),
+                    status = TvHandoffStatus.CantPlay(op.tvName, HandoffFailure.CONNECT_FAILED, op.tvName, true),
+                    inFlight = emptyMap(),
+                )
+            }
             is PhoneConsentDeadline -> {
                 val p = st.phase as? PhoneConsenting ?: return drop("phone-stale-timer", event.at)
                 if (event.origin != op.origin || event.actorOpId != op.actorOpId) return drop("phone-foreign-timer", event.at)
@@ -626,8 +681,7 @@ private class PhoneRun(initial: PhoneActorState) {
                     val phase = st.phase
                     when (phase) {
                         is PhonePlaying, is PhoneCancelled -> st = st.copy(phase = PhoneIdle, status = TvHandoffStatus.Idle, inFlight = emptyMap())
-                        is PhoneCantPlay -> st = st.copy(phase = phase.copy(failure = HandoffFailure.DISCONNECTED, detail = null, canPlayHere = true),
-                            status = TvHandoffStatus.CantPlay(op.tvName, HandoffFailure.DISCONNECTED, null, true))
+                        is PhoneCantPlay -> Unit
                         else -> finishFailure(op, HandoffFailure.DISCONNECTED, null, hold = true, at = event.at)
                     }
                 }
@@ -639,7 +693,7 @@ private class PhoneRun(initial: PhoneActorState) {
                     PhoneIdle, is PhonePlaying, is PhoneCantPlay, is PhoneCancelled -> {
                         acceptNewSend(event); return this
                     }
-                    is PhoneCheckBinding, is PhoneConsenting, is PhoneSending -> {
+                    is PhoneCheckBinding, is PhoneConsenting, is PhoneSending, is PhoneConnecting -> {
                         val op = activeOp()!!
                         if (event.origin != op.origin) return drop("phone-foreign-send", event.at)
                         return conflict(op, event.at)
@@ -718,7 +772,7 @@ private class PhoneRun(initial: PhoneActorState) {
             }
             is PhoneEffectDone -> return handleDone(event)
             is PhoneEffectFailed -> return handleFailed(event)
-            is PhoneConsentDeadline, is PhoneLaunchDeadline, is PhoneEffectDeadline -> return handleDeadline(event)
+            is PhoneConsentDeadline, is PhoneLaunchDeadline, is PhoneEffectDeadline, is PhoneConnectDeadline -> return handleDeadline(event)
             is PhoneAllow -> {
                 val p = st.phase as? PhoneConsenting ?: return drop("phone-allow-state", event.at)
                 val op = p.op
@@ -750,7 +804,8 @@ private class PhoneRun(initial: PhoneActorState) {
                 val held = p.heldRequest ?: return drop("phone-no-hold", event.at)
                 val ctx = st.ctx
                 val lp = ctx?.session?.localProfile
-                if (ctx != null && ctx.origin() == p.op.origin && lp == p.op.phoneProfile && lp != null && !lp.locked && ctx.session.localAuthorized) {
+                val localOk = ctx == null || (lp != null && !lp.locked && ctx.session.localAuthorized)
+                if (localOk) {
                     val eid = id()
                     effects += PhonePlayLocal(eid, p.op.origin, p.op.actorOpId, held, event.at, event.at + ACTOR_EFFECT_BOUND_MS)
                     st = st.copy(phase = PhoneIdle, status = TvHandoffStatus.Idle, inFlight = emptyMap())
@@ -842,6 +897,7 @@ internal data class TvLaunching(
     val cacheDone: Boolean = false,
     val mainReady: Boolean = true,
     val navigateEmitted: Boolean = false,
+    val ownTransitionPending: Boolean = false,
 ) : TvPhase
 internal enum class TvEndReason { TIMEOUT, DISCONNECTED, PAUSE, PROFILE_LOCKED, PROFILE_MISMATCH, NOT_READY, FAILURE, DECLINED, CONSENT_TIMEOUT }
 internal enum class TokenInvalidationOutcome { WON, NAVIGATING }
@@ -1181,6 +1237,7 @@ private class TvRun(initial: TvActorState) {
                 op = TvReducerLaunchOperation(actorOpId, handoff, origin),
                 binding = binding, navRef = navRef, launchDeadlineMs = at + PROFILE_PLAY_START_TIMEOUT_MS,
                 cacheDone = false, mainReady = mainReady, navigateEmitted = false,
+                ownTransitionPending = settings,
             ),
         )
     }
@@ -1365,7 +1422,33 @@ private class TvRun(initial: TvActorState) {
                     newProfile?.accountKeyIndex == phase.binding.tvAccountKeyIndex &&
                     newProfile.profileName == phase.binding.tvProfileName
                 val same = old == newCtx
-                if (controlled) {
+                if (phase.ownTransitionPending && !same) {
+                    val nc = newCtx
+                    val hostAllowed = nc != null && (
+                        nc.hostKind == TvHostKind.SETTINGS ||
+                            (nc.hostKind == TvHostKind.MAIN && nc.session.eligibleLocalHost)
+                        )
+                    val liveSame = nc != null && nc.origin() == phase.op.origin &&
+                        nc.session.pinned && nc.session.authenticated && nc.session.playGranted &&
+                        nc.session.localAuthorized && hostAllowed &&
+                        newProfile?.accountKeyIndex == phase.binding.tvAccountKeyIndex &&
+                        newProfile.profileName == phase.binding.tvProfileName
+                    if (!liveSame) {
+                        val reason = when {
+                            nc == null || nc.origin() != phase.op.origin ||
+                                !nc.session.pinned || !nc.session.authenticated -> TvEndReason.DISCONNECTED
+                            newProfile == null || newProfile.locked -> TvEndReason.PROFILE_LOCKED
+                            newProfile.accountKeyIndex != phase.binding.tvAccountKeyIndex ||
+                                newProfile.profileName != phase.binding.tvProfileName -> TvEndReason.PROFILE_MISMATCH
+                            else -> TvEndReason.NOT_READY
+                        }
+                        startEnding(reason, at)
+                    } else {
+                        val becameMain = nc.hostKind == TvHostKind.MAIN && nc.session.eligibleLocalHost
+                        st = st.copy(phase = phase.copy(ownTransitionPending = !becameMain))
+                        if (becameMain) maybeNavigate(at)
+                    }
+                } else if (controlled) {
                     maybeNavigate(at)
                 } else if (!same) {
                     val fail = if (newCtx == null) HandoffFailure.DISCONNECTED else {

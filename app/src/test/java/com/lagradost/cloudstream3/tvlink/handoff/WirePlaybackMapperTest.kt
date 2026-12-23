@@ -26,7 +26,7 @@ class WirePlaybackMapperTest {
     private fun sample(): Handoff = Handoff(
         id = "handoff-1",
         leaseGen = 0,
-        profile = ProfileBindingRef("phone-1", 2, 4, "0123456789abcdef0123456789abcdef"),
+        profile = ProfileBindingRef(2, 4, "0123456789abcdef0123456789abcdef"),
         header = WireHeader(
             apiName = "PlaceholderProvider",
             url = "https://media.example/watch",

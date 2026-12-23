@@ -41,8 +41,7 @@ class ProfileGateTest {
         tvIndex: Int = 4,
         bindingId: String = bindingId1,
     ) = ProfileBindingRef(
-        peerId = peerId,
-        phoneAccountKeyIndex = phoneIndex,
+                phoneAccountKeyIndex = phoneIndex,
         tvAccountKeyIndex = tvIndex,
         bindingId = bindingId,
     )
@@ -180,17 +179,8 @@ class ProfileGateTest {
             activeProfile(),
             "peer-opaque-a",
         )
-        assertEquals(ProfileGateOutcome.profile_mismatch, noStoredBinding.outcome)
+        assertEquals(ProfileGateOutcome.not_ready, noStoredBinding.outcome)
         assertNull(noStoredBinding.reasonDetail)
-
-        val blankRefPeer = ProfileGate.evaluate(
-            ref(peerId = ""),
-            binding,
-            activeProfile(),
-            "peer-opaque-a",
-        )
-        assertEquals(ProfileGateOutcome.profile_mismatch, blankRefPeer.outcome)
-        assertNull(blankRefPeer.reasonDetail)
 
         val blankTrustedPeer = ProfileGate.evaluate(
             ref(),
@@ -203,7 +193,7 @@ class ProfileGateTest {
 
         val tooLongPeer = "p".repeat(257)
         val tooLongTrustedPeer = ProfileGate.evaluate(
-            ref(peerId = tooLongPeer),
+            ref(),
             storedBinding(peerId = tooLongPeer),
             activeProfile(),
             tooLongPeer,
@@ -214,7 +204,7 @@ class ProfileGateTest {
         // Existing trusted peer ids may contain spaces/Unicode; compare authenticated session id.
         val existingPeerId = "Living Room TV \u4f60"
         val compatiblePeer = ProfileGate.evaluate(
-            ref(peerId = existingPeerId),
+            ref(),
             storedBinding(peerId = existingPeerId),
             activeProfile(),
             existingPeerId,
@@ -239,17 +229,8 @@ class ProfileGateTest {
     fun profile_gate_rejects_peer_confusion_without_detail_fixture() {
         val bindingForA = storedBinding(peerId = "peer-opaque-a", tvName = "Private Profile A")
 
-        val wireRefOtherPeer = ProfileGate.evaluate(
-            ref = ref(peerId = "peer-opaque-b"),
-            storedBinding = bindingForA,
-            activeProfile = activeProfile(name = "Private Profile A"),
-            authenticatedPeerId = "peer-opaque-a",
-        )
-        assertEquals(ProfileGateOutcome.profile_mismatch, wireRefOtherPeer.outcome)
-        assertNull(wireRefOtherPeer.reasonDetail)
-
         val trustedContextOtherPeer = ProfileGate.evaluate(
-            ref = ref(peerId = "peer-opaque-a"),
+            ref = ref(),
             storedBinding = bindingForA,
             activeProfile = activeProfile(name = "Private Profile A"),
             authenticatedPeerId = "peer-opaque-b",
@@ -258,7 +239,7 @@ class ProfileGateTest {
         assertNull(trustedContextOtherPeer.reasonDetail)
 
         val storedFromOtherPeer = ProfileGate.evaluate(
-            ref = ref(peerId = "peer-opaque-a"),
+            ref = ref(),
             storedBinding = storedBinding(peerId = "peer-opaque-b", tvName = "Private Profile B"),
             activeProfile = activeProfile(name = "Private Profile B"),
             authenticatedPeerId = "peer-opaque-a",

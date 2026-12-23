@@ -9,6 +9,7 @@ import com.lagradost.cloudstream3.tvlink.TvLaunchHostPort
 import com.lagradost.cloudstream3.tvlink.TvLaunchHostSnapshot
 import com.lagradost.cloudstream3.tvlink.TvLaunchSession
 import com.lagradost.cloudstream3.tvlink.TvLinkFailureLog
+import com.lagradost.cloudstream3.tvlink.TvLinkLog
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -130,36 +131,52 @@ class TvLauncher(
     },
 ) {
     private val launchInFlight = AtomicBoolean(false)
+    internal val actorHostPort: TvLaunchHostPort get() = hostPort
+    internal val actorHeaderCache: HeaderCacheWriter get() = headerCacheWriter
+    internal val actorMainDispatcher: CoroutineDispatcher get() = mainDispatcher
 
     suspend fun launch(request: TvLaunchRequest): TvLaunchResult {
         if (!launchInFlight.compareAndSet(false, true)) {
+            logGate("launch", "busy")
             return rejected(request, HandoffReason.busy)
         }
         var generator: RemoteLinkGenerator? = null
         val started = AtomicBoolean(false)
         try {
             if (request.links.isEmpty()) {
+                logGate("launch", "unsupported")
                 return rejected(request, HandoffReason.unsupported)
             }
             val initial = withContext(mainDispatcher) {
                 hostPort.captureSnapshot(request.authenticatedPeerId)
-            } ?: return rejected(request, HandoffReason.not_ready)
+            }
+            if (initial == null) {
+                logGate("launch", "initial_snapshot_null")
+                return rejected(request, HandoffReason.not_ready)
+            }
             val initialCheck = validateHost(initial, request)
             if (initialCheck is CheckFailure) {
+                logGate("launch", "initial_validation")
                 return rejected(request, initialCheck.reason, initialCheck.detail)
             }
 
             val target = if (initial.kind == TvLaunchHostKind.SETTINGS) {
                 val transitioned = withContext(mainDispatcher) {
                     hostPort.transitionSettingsToMain(initial, request.authenticatedPeerId)
-                } ?: return rejected(request, HandoffReason.not_ready)
+                }
+                if (transitioned == null) {
+                    logGate("launch", "transition_null")
+                    return rejected(request, HandoffReason.not_ready)
+                }
                 if (transitioned.kind != TvLaunchHostKind.MAIN ||
                     transitioned.instance === initial.instance
                 ) {
+                    logGate("launch", "transitioned_invalid")
                     return rejected(request, HandoffReason.not_ready)
                 }
                 val transitionCheck = validateHost(transitioned, request)
                 if (transitionCheck is CheckFailure) {
+                    logGate("launch", "transition_validation")
                     return rejected(request, transitionCheck.reason, transitionCheck.detail)
                 }
                 transitioned
@@ -167,6 +184,7 @@ class TvLauncher(
                 initial
             }
             if (target.kind != TvLaunchHostKind.MAIN) {
+                logGate("launch", "target_not_main")
                 return rejected(request, HandoffReason.not_ready)
             }
 
@@ -176,28 +194,38 @@ class TvLauncher(
             val cacheResult = headerCacheWriter.write(request.header)
             currentCoroutineContext().ensureActive()
             if (!cacheResult.ready) {
+                logGate("launch", "cache_not_ready")
                 return rejected(request, HandoffReason.not_ready)
             }
 
             val rechecked = withContext(mainDispatcher) {
                 hostPort.captureSnapshot(request.authenticatedPeerId)
-            } ?: return rejected(request, HandoffReason.not_ready)
+            }
+            if (rechecked == null) {
+                logGate("launch", "recheck_snapshot_null")
+                return rejected(request, HandoffReason.not_ready)
+            }
             if (rechecked.kind != TvLaunchHostKind.MAIN ||
                 rechecked.instance !== target.instance ||
                 rechecked.authorization == null ||
                 rechecked.authorization !== target.authorization
             ) {
+                logGate("launch", "recheck_host_or_auth")
                 return rejected(request, HandoffReason.not_ready)
             }
             val recheck = validateHost(rechecked, request)
             if (recheck is CheckFailure) {
+                logGate("launch", "recheck_validation")
                 return rejected(request, recheck.reason, recheck.detail)
             }
 
             var navigated = false
             withContext(NonCancellable + mainDispatcher) {
                 // Short synchronous critical section: an ended op can never navigate.
-                if (!request.operation.beginNavigation()) return@withContext
+                if (!request.operation.beginNavigation()) {
+                    logGate("launch", "navigation_op_ended")
+                    return@withContext
+                }
                 try {
                     navigated = hostPort.navigateToPlayer(
                         rechecked,
@@ -212,14 +240,18 @@ class TvLauncher(
             }
             if (!navigated) {
                 started.set(false)
+                logGate("launch", "navigate_false")
                 return rejected(request, HandoffReason.not_ready)
             }
             started.set(true)
+            logGate("launch", "ok")
             return TvLaunchResult.Started(request.handoffId, request.episode.id)
         } catch (cancel: CancellationException) {
+            logGate("launch", "cancelled")
             throw cancel
         } catch (error: Exception) {
             TvLinkFailureLog.log("tv-launch", error)
+            logGate("launch", "error")
             return rejected(request, HandoffReason.not_ready)
         } finally {
             if (!started.get()) {
@@ -236,22 +268,32 @@ class TvLauncher(
         if (snapshot.kind != TvLaunchHostKind.MAIN &&
             snapshot.kind != TvLaunchHostKind.SETTINGS
         ) {
+            logGate("validate", "kind")
             return CheckFailure(HandoffReason.not_ready)
         }
         if (!request.session.isLive()) {
+            logGate("validate", "session")
             return CheckFailure(HandoffReason.not_ready)
         }
         if (snapshot.profile?.locked == true) {
+            logGate("validate", "profile_locked")
             return CheckFailure(HandoffReason.profile_locked)
         }
         if (snapshot.authorization == null) {
+            logGate("validate", "auth")
             return CheckFailure(HandoffReason.not_ready)
         }
         val caller = snapshot.caller
-        if (caller == null ||
-            !caller.hasPlayGrant ||
-            caller.peerId != request.authenticatedPeerId
-        ) {
+        if (caller == null) {
+            logGate("validate", "caller_missing")
+            return CheckFailure(HandoffReason.not_ready)
+        }
+        if (!caller.hasPlayGrant) {
+            logGate("validate", "caller_grant")
+            return CheckFailure(HandoffReason.not_ready)
+        }
+        if (caller.peerId != request.authenticatedPeerId) {
+            logGate("validate", "caller_peer")
             return CheckFailure(HandoffReason.not_ready)
         }
         val stored = try {
@@ -260,6 +302,7 @@ class TvLauncher(
             throw cancel
         } catch (error: Exception) {
             TvLinkFailureLog.log("binding-lookup", error)
+            logGate("validate", "binding_error")
             null
         }
         val gate = ProfileGate.evaluate(
@@ -269,12 +312,24 @@ class TvLauncher(
             authenticatedPeerId = request.authenticatedPeerId,
         )
         if (!gate.approved) {
+            val code = when (gate.outcome) {
+                ProfileGateOutcome.profile_locked -> "profile_locked"
+                ProfileGateOutcome.profile_mismatch -> "profile_mismatch"
+                ProfileGateOutcome.not_ready -> "not_ready"
+                ProfileGateOutcome.APPROVED -> "profile_mismatch"
+            }
+            logGate("validate", code)
             return CheckFailure(
                 gate.wireReason ?: HandoffReason.profile_mismatch,
                 gate.reasonDetail,
             )
         }
+        logGate("validate", "ok")
         return CheckOk
+    }
+
+    private fun logGate(step: String, reason: String) {
+        TvLinkLog.log("tvlaunch step=$step reason=$reason")
     }
 
     private fun rejected(

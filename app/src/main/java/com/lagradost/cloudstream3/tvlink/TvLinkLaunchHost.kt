@@ -97,29 +97,44 @@ internal class TvLinkLaunchHost(
         settingsSnapshot: TvLaunchHostSnapshot,
         authenticatedPeerId: String,
     ): TvLaunchHostSnapshot? = withContext(mainDispatcher) {
-        if (settingsSnapshot.kind != TvLaunchHostKind.SETTINGS) return@withContext null
+        if (settingsSnapshot.kind != TvLaunchHostKind.SETTINGS) {
+            TvLinkLog.log("tvhost step=transition reason=kind")
+            return@withContext null
+        }
         val settings = settingsSnapshot.instance as? TvLinkSettingsActivity
-            ?: return@withContext null
+        if (settings == null) {
+            TvLinkLog.log("tvhost step=transition reason=activity")
+            return@withContext null
+        }
         if (!settings.isFinishing) {
             try {
                 settings.finish()
             } catch (_: Exception) {
+                TvLinkLog.log("tvhost step=transition reason=finish_error")
                 return@withContext null
             }
         }
         val deadline = System.nanoTime() + awaitTimeoutMillis * 1_000_000L
+        var lastReason = "no_host"
         while (true) {
             val next = captureOnMain(authenticatedPeerId)
-            if (next != null &&
-                next.kind == TvLaunchHostKind.MAIN &&
-                next.instance !== settings &&
-                next.authorization != null
-            ) {
-                return@withContext next
+            when {
+                next == null -> lastReason = "no_host"
+                next.kind != TvLaunchHostKind.MAIN -> lastReason = "not_main"
+                next.instance === settings -> lastReason = "same_settings"
+                next.authorization == null -> lastReason = "auth_null"
+                else -> {
+                    TvLinkLog.log("tvhost step=transition reason=ok")
+                    return@withContext next
+                }
             }
-            if (System.nanoTime() >= deadline) return@withContext null
+            if (System.nanoTime() >= deadline) {
+                TvLinkLog.log("tvhost step=transition reason=$lastReason")
+                return@withContext null
+            }
             delay(pollDelayMillis)
         }
+        @Suppress("UNREACHABLE_CODE")
         null
     }
 
@@ -129,23 +144,28 @@ internal class TvLinkLaunchHost(
         session: TvLaunchSession,
         onAccepted: () -> Unit,
     ): Boolean {
-        if (mainSnapshot.kind != TvLaunchHostKind.MAIN) return false
+        fun reject(reason: String): Boolean {
+            TvLinkLog.log("tvhost step=navigate reason=$reason")
+            return false
+        }
+        if (mainSnapshot.kind != TvLaunchHostKind.MAIN) return reject("kind")
         return session.withLive {
-            val current = TvLink.currentLaunchHost() ?: return@withLive false
-            if (current.host != ReceiverHost.MAIN) return@withLive false
-            if (current.activity !== mainSnapshot.instance) return@withLive false
+            val current = TvLink.currentLaunchHost() ?: return@withLive reject("no_host")
+            if (current.host != ReceiverHost.MAIN) return@withLive reject("host")
+            if (current.activity !== mainSnapshot.instance) return@withLive reject("activity")
             if (current.authorization == null ||
                 current.authorization !== mainSnapshot.authorization
             ) {
-                return@withLive false
+                return@withLive reject("auth")
             }
-            val caller = mainSnapshot.caller ?: return@withLive false
+            val caller = mainSnapshot.caller ?: return@withLive reject("caller")
             if (!caller.hasPlayGrant || !TvLink.isPinnedPlayCaller(caller.peerId)) {
-                return@withLive false
+                return@withLive reject("grant")
             }
-            val activity = mainSnapshot.instance as? FragmentActivity ?: return@withLive false
+            val activity = mainSnapshot.instance as? FragmentActivity
+                ?: return@withLive reject("activity_type")
             val navHost = activity.supportFragmentManager.findFragmentById(R.id.nav_host_fragment)
-                as? NavHostFragment ?: return@withLive false
+                as? NavHostFragment ?: return@withLive reject("navhost")
             var args: android.os.Bundle? = null
             var accepted = false
             try {
@@ -160,12 +180,14 @@ internal class TvLinkLaunchHost(
                 if (accepted) onAccepted()
             } catch (error: Exception) {
                 TvLinkFailureLog.log("tv-navigate", error)
+                TvLinkLog.log("tvhost step=navigate reason=error")
             } finally {
                 // Release exactly this registration if navigation was refused or threw.
                 if (!accepted) GeneratorPlayer.discardUnconsumed(args)
             }
-            accepted
-        } ?: false
+            if (accepted) TvLinkLog.log("tvhost step=navigate reason=ok")
+            return@withLive accepted
+        } ?: reject("session")
     }
 
     private fun captureOnMain(authenticatedPeerId: String): TvLaunchHostSnapshot? {

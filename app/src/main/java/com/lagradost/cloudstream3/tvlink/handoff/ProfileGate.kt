@@ -106,6 +106,7 @@ enum class ProfileGateOutcome {
     APPROVED,
     profile_locked,
     profile_mismatch,
+    not_ready,
 }
 
 data class ProfileGateResult(
@@ -121,6 +122,7 @@ data class ProfileGateResult(
             ProfileGateOutcome.APPROVED -> null
             ProfileGateOutcome.profile_locked -> HandoffReason.profile_locked
             ProfileGateOutcome.profile_mismatch -> HandoffReason.profile_mismatch
+            ProfileGateOutcome.not_ready -> HandoffReason.not_ready
         }
 
     override fun toString(): String =
@@ -146,16 +148,13 @@ object ProfileGate {
         if (activeProfile == null || activeProfile.locked) {
             return ProfileGateResult(ProfileGateOutcome.profile_locked)
         }
-        if (!ProfileBindingBounds.isValidText(authenticatedPeerId, ProfileBindingBounds.MAX_PEER_ID_BYTES) ||
-            !ProfileBindingBounds.isValidText(ref.peerId, ProfileBindingBounds.MAX_PEER_ID_BYTES)
-        ) {
+        if (!ProfileBindingBounds.isValidText(authenticatedPeerId, ProfileBindingBounds.MAX_PEER_ID_BYTES)) {
             return ProfileGateResult(ProfileGateOutcome.profile_mismatch)
         }
         if (storedBinding == null || !ProfileBindingBounds.isValidBinding(storedBinding)) {
-            return ProfileGateResult(ProfileGateOutcome.profile_mismatch)
+            return ProfileGateResult(ProfileGateOutcome.not_ready)
         }
-        val trustedPeerMatches =
-            storedBinding.peerId == authenticatedPeerId && ref.peerId == authenticatedPeerId
+        val trustedPeerMatches = storedBinding.peerId == authenticatedPeerId
         if (!trustedPeerMatches) {
             return ProfileGateResult(ProfileGateOutcome.profile_mismatch)
         }

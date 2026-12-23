@@ -4,6 +4,7 @@ import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.lanlink.discovery.ManualEndpoint
 import com.lagradost.cloudstream3.lanlink.noise.NoiseHandshake
 import com.lagradost.cloudstream3.lanlink.noise.NoiseRole
+import com.lagradost.cloudstream3.lanlink.pairing.DefaultPairingUriCodec
 import com.lagradost.cloudstream3.lanlink.pairing.PairingWindow
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingQuote
@@ -33,7 +34,9 @@ import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.ui.result.VideoWatchState
 import java.io.File
+import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.NetworkInterface
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -65,6 +68,23 @@ class ProductionHandoffLoopbackTest {
 
     private fun hex(bytes: ByteArray): String =
         bytes.joinToString("") { "%02x".format(it) }
+
+    private fun siteLocalAddress(): InetAddress {
+        val candidates = ArrayList<InetAddress>()
+        val interfaces = NetworkInterface.getNetworkInterfaces()
+        while (interfaces?.hasMoreElements() == true) {
+            val network = interfaces.nextElement()
+            if (!network.isUp || network.isLoopback) continue
+            val addresses = network.inetAddresses
+            while (addresses.hasMoreElements()) {
+                val address = addresses.nextElement()
+                if (!address.isLoopbackAddress && address.isSiteLocalAddress) candidates += address
+            }
+        }
+        return candidates.firstOrNull { it is Inet4Address }
+            ?: candidates.firstOrNull()
+            ?: error("TV Link loopback fixture requires a site-local LAN address")
+    }
 
     private class FakeCache : HeaderCachePort {
         val entries = LinkedHashMap<String, DownloadObjects.DownloadHeaderCached>()
@@ -154,10 +174,7 @@ class ProductionHandoffLoopbackTest {
         val tvObserved = observeTvLinkState(tvStateStore)
         val phoneDeviceId = hex(phoneStateStore.localKeyId())
         val tvDeviceId = hex(tvStateStore.localKeyId())
-        tvObserved.trustPeer(TvLinkPeer(phoneDeviceId, "Pixel 9", phoneStateStore.localPublicKey()))
-        phoneObserved.trustPeer(TvLinkPeer(tvDeviceId, "Living Room TV", tvStateStore.localPublicKey()))
-
-        val noise = object : TvLinkReceiverNoise {
+        val tvNoise = object : TvLinkReceiverNoise {
             override fun createHandshake(
                 protocolName: String,
                 role: NoiseRole,
@@ -165,6 +182,16 @@ class ProductionHandoffLoopbackTest {
                 preSharedKeys: List<ByteArray>,
             ): NoiseHandshake = requireNotNull(
                 tvStateStore.createReceiverHandshake(protocolName, role, prologue, preSharedKeys),
+            )
+        }
+        val phoneNoise = object : TvLinkReceiverNoise {
+            override fun createHandshake(
+                protocolName: String,
+                role: NoiseRole,
+                prologue: ByteArray,
+                preSharedKeys: List<ByteArray>,
+            ): NoiseHandshake = requireNotNull(
+                phoneStateStore.createReceiverHandshake(protocolName, role, prologue, preSharedKeys),
             )
         }
         val tvBindingStore = ProfileBindingStore(File(folder.root, "tv-bindings"))
@@ -208,14 +235,14 @@ class ProductionHandoffLoopbackTest {
         val bindExecutor = Executors.newFixedThreadPool(2)
         val tvRuntime = TvLinkReceiverRuntime(
             state = tvObserved,
-            noise = noise,
+            noise = tvNoise,
             pairingWindow = PairingWindow(),
             authorization = tvAuthorization,
             stopReceiver = {},
             publishError = { listenerPort.completeExceptionally(it) },
             connectionListenerForTest = { handle ->
                 bindTvLinkReceiver(
-                    { InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)) },
+                    { siteLocalAddress() },
                     0,
                     scheduler = clock,
                     executor = bindExecutor,
@@ -227,7 +254,7 @@ class ProductionHandoffLoopbackTest {
         )
         val phoneRuntime = productionTvLinkPhoneRuntime(
             state = phoneObserved,
-            noise = noise,
+            noise = phoneNoise,
             ioDispatcher = Dispatchers.IO,
             discoveryHints = discoveryEndpointHints(),
             phoneStateSink = MutableStateFlow(TvLinkPhoneState()),
@@ -271,9 +298,21 @@ class ProductionHandoffLoopbackTest {
 
         try {
             tvRuntime.start()
-            val port = listenerPort.get(5, TimeUnit.SECONDS)
-            val endpoint = ManualEndpoint("127.0.0.1", port)
-            assertTrue(phoneRuntime.reconnect(tvDeviceId, endpoint))
+            listenerPort.get(5, TimeUnit.SECONDS)
+            tvRuntime.setPairingScreenVisible(true)
+            val qrUri = requireNotNull(tvRuntime.issuePairingUri())
+            val invite = requireNotNull(DefaultPairingUriCodec.parse(qrUri, System.currentTimeMillis()))
+            val endpoint = ManualEndpoint(invite.host, invite.port)
+            val pairedTvId = try {
+                withContext(Dispatchers.IO) { phoneRuntime.pair(invite) }
+            } finally {
+                invite.close()
+            }
+            assertEquals(tvDeviceId, pairedTvId)
+            val pairedPhoneId = tvStateStore.peers().single().deviceId
+            assertTrue("TV pairing must preserve current-build peer-* store id", pairedPhoneId.startsWith("peer-"))
+            val alreadyPairedTvStore = TvLinkStateStore(tvDir)
+            assertEquals(pairedPhoneId, alreadyPairedTvStore.peers().single().deviceId)
 
             var sendable = false
             val setupDeadline = System.nanoTime() + 5_000_000_000L
@@ -321,23 +360,20 @@ class ProductionHandoffLoopbackTest {
             val sendJob = scope.launch { wiring.backend.send(tvDeviceId, request) }
 
             val tvPrompt = awaitTvPrompt(receiverPort)
-            assertEquals(phoneDeviceId, tvPrompt.authenticatedPeerId)
+            assertEquals(pairedPhoneId, tvPrompt.authenticatedPeerId)
             val phonePrompt = awaitPhonePrompt(wiring.backend)
             val requestId = phonePrompt.requestId
             val phoneOperation = requireNotNull(wiring.backend.promptOwner(requestId))
 
-            // Second active send (different id and same id) is rejected busy, preserving first.
+            // Second active send (different id and same id) emits explicit notice, preserving first op.
             val second = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-e2e-2")
             withContext(Dispatchers.IO) { wiring.backend.send(tvDeviceId, second) }
-            awaitStatus(wiring.backend, "op-e2e-2") {
-                it is TvHandoffStatus.CantPlay && it.failure == HandoffFailure.BUSY
-            }
-            assertEquals("TV is busy", HandoffText.reason(HandoffFailure.BUSY))
+            val noticeDeadline = System.nanoTime() + 2_000_000_000L
+            while (wiring.backend.notice.value != HandoffText.ALREADY_SENDING && System.nanoTime() < noticeDeadline) delay(20)
+            assertEquals(HandoffText.ALREADY_SENDING, wiring.backend.notice.value)
             val sameId = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-e2e-1")
             withContext(Dispatchers.IO) { wiring.backend.send(tvDeviceId, sameId) }
-            awaitStatus(wiring.backend, "op-e2e-1") {
-                it is TvHandoffStatus.CantPlay && it.failure == HandoffFailure.BUSY
-            }
+            delay(50)
             assertEquals("op-e2e-1", wiring.backend.status.value.operationId)
             assertEquals(requestId, wiring.backend.bindingConsentPrompt()?.requestId)
             assertTrue(phoneOperation === wiring.backend.promptOwner(requestId))
@@ -359,24 +395,44 @@ class ProductionHandoffLoopbackTest {
                 delay(20)
             }
             assertTrue(phoneRuntime.targets.value.isEmpty())
-            assertTrue(phoneRuntime.reconnect(tvDeviceId, endpoint))
-            val backDeadline = System.nanoTime() + 5_000_000_000L
-            while (System.nanoTime() < backDeadline) {
-                if (phoneRuntime.targets.value.isNotEmpty() && wiring.backend.isSendable(tvDeviceId)) break
-                delay(20)
-            }
-            assertTrue(wiring.backend.isSendable(tvDeviceId))
-
-            // Existing approved binding sends Handoff directly after reconnect.
+            // Disconnected paired target: send begins Connecting and auto-reconnects with backoff within 10s.
             val direct = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-e2e-direct")
             val directJob = scope.launch { wiring.backend.send(tvDeviceId, direct) }
+            var sawNewOpSending = false
+            val sendResetDeadline = System.nanoTime() + 5_000_000_000L
+            while (System.nanoTime() < sendResetDeadline) {
+                val u = wiring.backend.status.value
+                if (u.operationId == "op-e2e-direct") {
+                    if (u.status is TvHandoffStatus.Sending) sawNewOpSending = true
+                    if (u.status is TvHandoffStatus.Playing) break
+                }
+                delay(10)
+            }
+            assertTrue("new send must immediately publish new operation status, never retain old Playing", sawNewOpSending)
             awaitStatus(wiring.backend, "op-e2e-direct") { it is TvHandoffStatus.Playing }
-            assertTrue("TV must launch direct Handoff", tvHost.navigations.get() >= 2)
+            assertTrue("TV must launch direct Handoff after automatic reconnect", tvHost.navigations.get() >= 2)
             directJob.join()
+
+            // Fresh explicit consent with phone-first approval order still launches once.
+            assertTrue(phoneBindingStore.forgetPeer(tvDeviceId))
+            assertTrue(tvBindingStore.forgetPeer(pairedPhoneId))
+            val phoneFirstReq = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-e2e-phone-first")
+            val phoneFirstJob = scope.launch { wiring.backend.send(tvDeviceId, phoneFirstReq) }
+            val pfPhonePrompt = awaitPhonePrompt(wiring.backend)
+            val pfTvPrompt = awaitTvPrompt(receiverPort)
+            val pfHandle = requireNotNull(wiring.backend.promptOwner(pfPhonePrompt.requestId))
+            assertTrue(withContext(Dispatchers.IO) { pfHandle.allow() })
+            delay(150)
+            assertTrue("phone approval alone must not launch", tvHost.navigations.get() < 3)
+            assertTrue(receiverPort.promptRendered(pfTvPrompt.handle, resumed = true))
+            assertTrue(receiverPort.tvOk(pfTvPrompt.handle))
+            awaitStatus(wiring.backend, "op-e2e-phone-first") { it is TvHandoffStatus.Playing }
+            assertTrue("TV must launch phone-first approved handoff", tvHost.navigations.get() >= 3)
+            phoneFirstJob.join()
 
             // Decline each side on explicit new consent.
             assertTrue(phoneBindingStore.forgetPeer(tvDeviceId))
-            assertTrue(tvBindingStore.forgetPeer(phoneDeviceId))
+            assertTrue(tvBindingStore.forgetPeer(pairedPhoneId))
             val declinePhoneReq = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-decline-phone")
             val declinePhoneJob = scope.launch { wiring.backend.send(tvDeviceId, declinePhoneReq) }
             val declinePhonePrompt = awaitPhonePrompt(wiring.backend)

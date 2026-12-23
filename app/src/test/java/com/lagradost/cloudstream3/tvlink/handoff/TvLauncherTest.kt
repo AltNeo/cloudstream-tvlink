@@ -193,8 +193,7 @@ class TvLauncherTest {
     )
 
     private fun profileRef(): ProfileBindingRef = ProfileBindingRef(
-        peerId = peerId,
-        phoneAccountKeyIndex = 2,
+                phoneAccountKeyIndex = 2,
         tvAccountKeyIndex = 4,
         bindingId = bindingId,
     )

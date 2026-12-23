@@ -26,8 +26,10 @@ internal data class TvTarget(
     val ready: Boolean,
     /** The peer holds a `play` grant. */
     val playGranted: Boolean,
+    /** Paired peer exists even when currently disconnected (Connecting phase allowed). */
+    val paired: Boolean = ready,
 ) {
-    val sendable: Boolean get() = ready && playGranted
+    val sendable: Boolean get() = paired && playGranted
     override fun toString(): String = "TvTarget(ready=$ready, playGranted=$playGranted)"
 }
 
@@ -45,6 +47,7 @@ internal class SendToTvRequest(
 internal enum class HandoffFailure {
     NOT_READY, PROFILE_LOCKED, PROFILE_MISMATCH, UNSUPPORTED, BUSY,
     REQUIRES_PHONE, DISCONNECTED, TIMEOUT, CONSENT_TIMEOUT, PHONE_PROFILE_LOCKED, NO_LINKS,
+    CONNECT_FAILED,
 }
 
 /** Source name and how many of its resources only play on the phone. No URLs or secrets. */
@@ -108,7 +111,9 @@ internal object HandoffText {
     const val ALREADY_SENDING = "Already sending to TV"
 
     fun reason(failure: HandoffFailure, detail: String? = null): String = when (failure) {
-        HandoffFailure.NOT_READY -> "Open CloudStream on TV"
+        HandoffFailure.NOT_READY -> "TV isn't ready"
+        HandoffFailure.CONNECT_FAILED ->
+            "Can't reach ${detail?.takeIf { it.isNotBlank() } ?: "TV"}. Open CloudStream on the TV and try again"
         HandoffFailure.PROFILE_LOCKED, HandoffFailure.PHONE_PROFILE_LOCKED -> BindingConsentText.PIN_LOCKED
         HandoffFailure.PROFILE_MISMATCH -> {
             val profile = detail?.let { BindingConsentText.clean(it, "") }.orEmpty()

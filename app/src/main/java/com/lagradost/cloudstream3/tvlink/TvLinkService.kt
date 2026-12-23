@@ -26,6 +26,7 @@ internal object TvLinkReceiverBridge {
     private var runtime: TvLinkReceiverRuntime? = null
     private var serviceOwner: Any? = null
     private var runtimeOwner: Any? = null
+    @Volatile private var bindingStore: com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingStore? = null
     private var desired = false
     private var pairingScreenVisible = false
     private val pairingWindow = PairingWindow()
@@ -95,7 +96,12 @@ internal object TvLinkReceiverBridge {
         runtime?.fenceDispatchAuthorization()
     }
 
+    fun installBindingStore(store: com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingStore?) {
+        bindingStore = store
+    }
+
     fun onPeerForgotten(peerId: String) {
+        try { bindingStore?.forgetPeer(peerId) } catch (_: Throwable) {}
         runtime?.onPeerForgotten(peerId)
     }
 

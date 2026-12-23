@@ -379,13 +379,12 @@ class ProfileBindingStoreTest {
         val reopened = ProfileBindingStore(dir)
         assertNull(reopened.bindingFor("peer-opaque-a"))
         val oldRef = com.lagradost.cloudstream3.lanlink.wire.ProfileBindingRef(
-            peerId = "peer-opaque-a",
-            phoneAccountKeyIndex = 2,
+                phoneAccountKeyIndex = 2,
             tvAccountKeyIndex = 4,
             bindingId = bindingId1,
         )
         assertEquals(
-            ProfileGateOutcome.profile_mismatch,
+            ProfileGateOutcome.not_ready,
             ProfileGate.evaluate(oldRef, null, profile(4, "Living Room Profile"), "peer-opaque-a").outcome,
         )
         // Fresh TV-issued random id at next explicit both-approved consent.

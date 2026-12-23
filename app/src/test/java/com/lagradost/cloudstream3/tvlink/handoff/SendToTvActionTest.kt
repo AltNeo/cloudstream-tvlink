@@ -60,11 +60,11 @@ class SendToTvActionTest {
         assertTrue(action.isPlayer)
         assertFalse(action.oneSource)
         assertFalse(action.shouldShow(null, null)) // no targets
-        backend.targets.value = listOf(tvA.copy(ready = false))
+        backend.targets.value = listOf(tvA.copy(ready = false, paired = false))
         assertFalse(action.shouldShow(null, null)) // no live session
         backend.targets.value = listOf(tvA.copy(playGranted = false))
         assertFalse(action.shouldShow(null, null)) // no play grant
-        backend.targets.value = listOf(tvA.copy(ready = false), tvB)
+        backend.targets.value = listOf(tvA.copy(ready = false, paired = false), tvB)
         assertTrue(action.shouldShow(null, null))
         assertTrue(action.shouldShowSafe(null, null))
     }
@@ -92,7 +92,7 @@ class SendToTvActionTest {
 
         // One ready plus one unavailable: still direct.
         backend.sent.clear()
-        backend.targets.value = listOf(tvA, tvB.copy(ready = false))
+        backend.targets.value = listOf(tvA, tvB.copy(ready = false, paired = false))
         click()
         assertEquals(listOf("peer-a"), backend.sent)
     }
@@ -119,7 +119,7 @@ class SendToTvActionTest {
     fun all_targets_gone_at_click_time_is_disconnected_with_fallback() {
         backend.targets.value = listOf(tvA)
         controller.hasSendableTarget()
-        backend.targets.value = listOf(tvA.copy(ready = false))
+        backend.targets.value = listOf(tvA.copy(ready = false, paired = false))
         click()
         assertTrue((controller.state.value.status as TvHandoffStatus.CantPlay).canPlayHere)
         assertTrue(backend.sent.isEmpty())
@@ -278,7 +278,7 @@ class SendToTvActionTest {
         backend.targets.value = listOf(tvA, tvB)
         click()
         assertNotNull(controller.state.value.picker)
-        backend.targets.value = listOf(tvA.copy(ready = false), tvB.copy(ready = false))
+        backend.targets.value = listOf(tvA.copy(ready = false, paired = false), tvB.copy(ready = false, paired = false))
         controller.choose("peer-a")
         val status = controller.state.value.status as TvHandoffStatus.CantPlay
         assertEquals(HandoffFailure.DISCONNECTED, status.failure)

@@ -351,7 +351,7 @@ class HandoffWireTest {
             parentId = 7,
             videoWatchState = WireWatchState.Watched,
         )
-        val profile = ProfileBindingRef("peer-opaque", 1, 2, "0123456789abcdef0123456789abcdef")
+        val profile = ProfileBindingRef(1, 2, "0123456789abcdef0123456789abcdef")
         val handoff = Handoff(
             id = "handoff-opaque",
             leaseGen = 0,
@@ -441,7 +441,6 @@ class HandoffWireTest {
         id = "handoff-1",
         leaseGen = 0,
         profile = ProfileBindingRef(
-            peerId = "peer-1",
             phoneAccountKeyIndex = 1,
             tvAccountKeyIndex = 2,
             bindingId = "0123456789abcdef0123456789abcdef",
