@@ -300,7 +300,7 @@ internal class SendToTvController(
         val offered = (mutable.value.status as? TvHandoffStatus.CantPlay)?.canPlayHere == true
         val request = held
         if (!offered || request == null) return
-        invalidate()
+        invalidate(cancelBackend = false)
         mutable.value = HandoffUiState()
         playHere(request)
     }
@@ -311,9 +311,11 @@ internal class SendToTvController(
         mutable.value = HandoffUiState()
     }
 
-    private fun invalidate() {
-        currentOp?.let(backend::cancel)
-        sendJob?.cancel()
+    private fun invalidate(cancelBackend: Boolean = true) {
+        if (cancelBackend) {
+            currentOp?.let(backend::cancel)
+            sendJob?.cancel()
+        }
         sendJob = null
         currentOp = null
         terminal = false
