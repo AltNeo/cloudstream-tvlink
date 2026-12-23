@@ -18,7 +18,13 @@ Use the qualified Kotlin Noise engine and pinned private Bouncy Castle lightweig
 
 ## QR entry
 
-The minimum flow displays the QR on TV and uses the shared URI parser for phone entry and emulator injection. The phone exposes pasted URI entry for devices without a camera scanner. A camera scanner is optional and deferred; watch dependency size and avoid exported intent filters.
+The TV displays an opaque QR on a measured 1:1 box with a 4-module quiet zone, in a safe two-column layout with shaped focus ring and insets. This supersedes the earlier deferred-scanner decision.
+
+- Primary phone scanner: Google code scanner, `com.google.android.gms:play-services-code-scanner:16.1.0`, run through Play services. It needs no camera permission and adds no exported intent filter. Its AAR manifest declares minSdk 21, and the app stays minSdk 23.
+- Fallback: pasted URI entry, collapsed by default and expanded only by a manual action. It uses the same shared parser and validation as scanned input.
+- Acceptable pairing evidence: the shared parser accepts both scanner and fallback input. Pairing values are decoded from TV screenshots. Emulator injection is not accepted as pairing evidence.
+- Actual phone camera scan, scanner open and cancel, download module flow and API 23 scanner device are NOT TESTED. The emulator covers only the plain unavailable path.
+- Size and minSdk evidence per build are recorded in T01.
 
 ## Foreground receiver
 

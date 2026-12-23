@@ -1,6 +1,15 @@
 # T02 · Phase 1 phone-to-TV handoff
 
-Status: **SPEC GATE PASS (core/non-UI) approved by Sol** on `tvlink/t02-spec` (from `e42fac07e`). Production branch `tvlink/t02-handoff` exists from `e42fac07e`; portability worker is active at `375e47aa`. No build or device evidence yet. UI (P1.8) waits for `tvlink/t01-pairing-ux` merge; non-UI wire coding/unit tests may start now, with builds queued/serialized. No push.
+Status: **SPEC GATE PASS (core/non-UI)**. Phase 1 is in progress and not complete. Nothing here claims a full P1 merge or device acceptance.
+
+## Current P1 slice status (accurate as of this update)
+
+- **Merged into `tvlink/t02-handoff`:** P1.1 wire DTOs/codec (`aa2ef68c4`; focused 8/8, full lanlink 61/61 PASS; Sonnet wire layer PASS). P1.3a portability (`c1a383943`; 4/4 PASS; Flash PASS). Pairing UX (`7ec52657a`, via `tvlink/t01-pairing-ux`).
+- **Blocked, not merged:** P1.2 validation (`tvlink/t02-validation`, tip `563d70c32`). Parked after 2 attempts. Blocker: `Referer`/`Origin` header matching is case-sensitive and does not reject userinfo in link, audio or subtitle URLs. Repro shape (placeholders only): header map with `referer` and `origin` keys carrying `https://user@media.example/...`, which is accepted. A simple candidate policy check exists but is not implemented. Director escalation requested.
+- **Tests passing, branch not merged:** P1.5a player port hook (`tvlink/t02-player-port`, `a36816c9f`; `PlayerRemotePortTest` 1/1 PASS). P1.8a consent UI (`tvlink/t02-consent-ui`, `f02782927`; `HandoffUiTextTest` 3/3 PASS, androidTest compile PASS). UI review pending.
+- **Failing, routed to author, not merged:** P1.4 profile binding (`tvlink/t02-profile-gate`, `d41535328`). `ProfileBindingStoreTest` 2 fail-closed failures (lines 542 and 571). `ProfileGateTest` 4/4 PASS. Correction in progress.
+- **Not started:** P1.3b wire mapper, P1.3c phone headers, P1.5b remote generator, P1.6 header cache and TvLauncher, P1.7a/b handoff wiring and consent transport, P1.8b phone overlay.
+- **Not implemented:** full URL/header policy, receiver wiring. Credential headers fail closed as stated above.
 
 Scope source: `design/lanlink/ARCHITECTURE.md` §2, §5, §6, §12, §13 (P1). In scope: Direct links, URL subtitles, headers, portability check, first-send profile consent + profile gate, `TvLauncher`, header-cache write, clear phone states for sending / playing on TV / can't play and why. Out of scope: remote control (P2), ResolveRequest/siblings/next-prev (P3), sync records/frontiers (P4), relay, extensions, DRM/playlist/torrent caps, pairing protocol/UX changes.
 

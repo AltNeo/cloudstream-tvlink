@@ -1,8 +1,19 @@
 # T01 · Phase 0 phone-to-TV pairing
 
-Status: gate PASS at `64d32f676` for the approved usable Phase 0 slice, with the deferred checks listed below. This does not claim all original Architecture exit checks are complete. The HOME-path blocker is resolved. Merged locally into `tvlink/t01-receiver-dispatch-auth` at `dc91d0341` (not pushed).
+Status: pairing UX merge gate PASS at `172d94137` (scan-first UX). The earlier Phase 0 slice gate PASS at `64d32f676` stands. This does not claim all original Architecture exit checks are complete. Merged locally into `tvlink/t01-receiver-dispatch-auth` (see merge record in git history). Not pushed.
 
-## Current evidence (feature `64d32f676`)
+## Current evidence (pairing UX, feature `172d94137`)
+
+- Unit tests: 253 pass (app 197 fresh; lanlink 56 unchanged).
+- Phone build: normal APK (local artifact, not tracked), SHA256 `5ad766e82d5cd78e9cc70601f1659d7eb65599aa03d445d3b5dfc03a03e518bb`, 92,939,399 bytes. Phone delta vs `64d32f676` baseline (92,689,699 bytes): +249,700 bytes (about 244 KiB).
+- Manifest: merged `minSdkVersion="23"`. Scanner AAR declares minSdk 21. No `android.permission.CAMERA`.
+- Visual: 12 images passed independent review. Fallback is expanded only by a manual action; fresh default is collapsed. Root deleted the exact QR review images after decode and review.
+- Real TV: QR decoded with zxing from the screenshot. Visible fallback pair, forget and re-pair PASS. TV remote only. HOME 3/3 at 2.654–3.175 s. BACK PASS. Identity and trust preserved.
+- Phone: emulator only for the plain unavailable path (PASS).
+- NOT TESTED: actual phone camera scan, scanner open and cancel, download module flow, and API 23 scanner device.
+- Parked, unchanged: instrumentation, API 23 component heap, real LAN address change, PIN-profile device check.
+
+## Superseded evidence (`64d32f676`, historical)
 
 - Build and tests: 246 unit tests pass (app 190 fresh; lanlink 56 unchanged). Normal and ARM-only (`armeabi-v7a`) `assemble` pass.
 - Real TV, all required checks PASS:
@@ -19,7 +30,7 @@ Status: gate PASS at `64d32f676` for the approved usable Phase 0 slice, with the
 - Parked by Director: instrumentation and control harness (`TvLinkPairingScreenTest`, `SettingsEntryTest`), API 23 component heap, real LAN address change, PIN-profile device check.
 - Deferred: TV per-phone revoke.
 - Supervisor coverage gaps (Flash): actual Main/Settings lifecycle tests; separate stop, fence, configure-race and runtime-failure tests.
-- Follow-ups kept: duplicate trust entry for the same static key with a new device ID; camera and deeplink not integrated (optional selectable TV URI fallback exists).
+- Follow-ups kept: duplicate trust entry for the same static key with a new device ID. Scanner device checks above remain NOT TESTED. No exported deeplink, retained by decision.
 
 ## Superseded evidence (`7b98e2b6e`, historical)
 

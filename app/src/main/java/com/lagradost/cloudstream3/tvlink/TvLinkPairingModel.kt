@@ -9,7 +9,7 @@ internal fun tvLinkStatusText(state: TvLinkUiState): String = when {
         state.pairedPhoneName != null -> "Paired with ${state.pairedPhoneName}"
         state.status == TvLinkUiStatus.CONNECTING -> "Creating QR code..."
         state.qrExpired -> "QR code expired. Show a new one to pair."
-        else -> "Not showing a QR code"
+        else -> "Select Show QR code to start"
     }
     state.pending == TvLinkUiPending.PAIR -> "Pairing..."
     state.pending == TvLinkUiPending.RECONNECT -> "Reconnecting..."
@@ -32,24 +32,36 @@ internal fun tvLinkPeerStatusText(state: TvLinkUiState, peer: TvLinkUiPeer): Str
 internal data class TvLinkControlSpec(val id: String, val enabled: Boolean)
 
 /** Controls in DPAD focus order (top to bottom) with their enabled flags. */
-internal fun tvLinkControls(state: TvLinkUiState): List<TvLinkControlSpec> {
+internal fun tvLinkControls(
+    state: TvLinkUiState,
+    pasteOpen: Boolean = false,
+    linkText: String = "",
+): List<TvLinkControlSpec> {
     val usable = !state.runtimeFailed
-    if (state.role == TvLinkUiRole.TV) {
-        val specs = mutableListOf(TvLinkControlSpec("pair-phone", usable))
-        if (state.qr != null) specs += TvLinkControlSpec("show-link", usable)
-        return specs
-    }
+    if (state.role == TvLinkUiRole.TV) return listOf(TvLinkControlSpec("pair-phone", usable))
     val idle = usable && state.pending == TvLinkUiPending.NONE
-    val specs = mutableListOf<TvLinkControlSpec>()
+    val specs = mutableListOf(TvLinkControlSpec("scan-qr", idle))
     for (peer in state.peers) {
         specs += TvLinkControlSpec("reconnect:${peer.id}", idle)
         specs += TvLinkControlSpec("forget:${peer.id}", usable && state.pending != TvLinkUiPending.FORGET)
     }
-    specs += TvLinkControlSpec("pair-uri", idle)
-    specs += TvLinkControlSpec("pair-tv", idle)
+    specs += TvLinkControlSpec("paste-toggle", usable)
+    if (pasteOpen) {
+        specs += TvLinkControlSpec("pair-uri", idle)
+        specs += TvLinkControlSpec("pair-link", idle && linkText.isNotBlank())
+    }
     if (state.pairedPeerId != null) {
         specs += TvLinkControlSpec("address", idle)
         specs += TvLinkControlSpec("connect-address", idle)
     }
     return specs
+}
+
+/** TV shows at most this many paired phones so the list can never push the QR off screen. */
+internal const val TV_PAIRED_LIST_MAX = 2
+
+internal fun tvLinkPairedSummary(peers: List<TvLinkUiPeer>): List<String> {
+    val shown = peers.take(TV_PAIRED_LIST_MAX).map { it.name.ifBlank { "Phone" } }
+    val more = peers.size - shown.size
+    return if (more > 0) shown + "+$more more" else shown
 }
