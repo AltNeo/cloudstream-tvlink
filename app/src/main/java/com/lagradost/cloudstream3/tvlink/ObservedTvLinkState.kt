@@ -32,4 +32,11 @@ internal interface ObservedTvLinkState : TvLinkStateContract {
 
     fun addPeerForgottenListener(listener: (String) -> Unit): AutoCloseable =
         AutoCloseable { }
+
+    /** Fired once a pairing exchange has authenticated, persisted trust and sent its acknowledgement. */
+    fun addPairingSuccessListener(listener: (peerId: String, name: String) -> Unit): AutoCloseable =
+        AutoCloseable { }
+
+    /** Called by the receiver owner after a pairing exchange completes and its session is accepted. */
+    fun notifyPairingSucceeded(peerId: String, name: String) {}
 }

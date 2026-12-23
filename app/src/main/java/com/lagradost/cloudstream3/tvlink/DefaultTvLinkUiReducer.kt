@@ -17,6 +17,7 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
             is TvLinkUiEvent.ForgetPeer -> forgetPeer(state, event)
             is TvLinkUiEvent.ForgetFinished -> forgetFinished(state, event)
             is TvLinkUiEvent.PeersLoaded -> peersLoaded(state, event)
+            is TvLinkUiEvent.PairingSucceeded -> pairingSucceeded(state, event)
             is TvLinkUiEvent.PhoneStateChanged -> phoneStateChanged(state, event)
             is TvLinkUiEvent.QrExpired -> qrExpired(state, event)
             TvLinkUiEvent.Hidden -> hidden(state)
@@ -35,6 +36,7 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
             error = null,
             qrExpired = false,
             showInviteText = false,
+            pairedPhoneName = null,
         )
         return TvLinkUiUpdate(next, TvLinkUiEffect.RequestQr(generation))
     }
@@ -250,9 +252,39 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
     }
 
     private fun peersLoaded(state: TvLinkUiState, event: TvLinkUiEvent.PeersLoaded): TvLinkUiUpdate {
-        if (state.role != TvLinkUiRole.PHONE) return TvLinkUiUpdate(state)
+        if (state.role == TvLinkUiRole.TV) {
+            return TvLinkUiUpdate(state.copy(peers = event.peers))
+        }
         val selected = selectPeer(state.pairedPeerId, event.peers, state.livePeerId)
         return TvLinkUiUpdate(state.copy(peers = event.peers, pairedPeerId = selected))
+    }
+
+    /** Actual authenticated pairing completion, including re-pairing an already-trusted phone. */
+    private fun pairingSucceeded(
+        state: TvLinkUiState,
+        event: TvLinkUiEvent.PairingSucceeded,
+    ): TvLinkUiUpdate {
+        if (state.role != TvLinkUiRole.TV || state.runtimeFailed) return TvLinkUiUpdate(state)
+        val name = event.name.ifBlank { "phone" }
+        val existing = state.peers.firstOrNull { it.id == event.peerId }
+        val peer = TvLinkUiPeer(event.peerId, name, existing?.endpoint)
+        val peers = if (existing != null) {
+            state.peers.map { if (it.id == peer.id) peer else it }
+        } else {
+            state.peers + peer
+        }
+        return TvLinkUiUpdate(
+            state.copy(
+                status = TvLinkUiStatus.READY,
+                qr = null,
+                qrExpired = false,
+                showInviteText = false,
+                error = null,
+                peers = peers,
+                pairedPhoneName = name,
+            ),
+            TvLinkUiEffect.InvalidateOffer,
+        )
     }
 
     private fun selectPeer(current: String?, peers: List<TvLinkUiPeer>, live: String?): String? =
@@ -316,6 +348,7 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
                 qrExpired = false,
                 error = null,
                 showInviteText = false,
+                pairedPhoneName = null,
             ),
             TvLinkUiEffect.InvalidateOffer,
         )

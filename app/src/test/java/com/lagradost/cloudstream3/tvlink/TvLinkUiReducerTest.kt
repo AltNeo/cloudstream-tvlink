@@ -193,3 +193,83 @@ class TvLinkUiReducerPhase3Test {
         assertTrue(tvLinkControls(failed).none { it.enabled })
     }
 }
+
+class TvLinkUiReducerTvSuccessTest {
+    private val phone = TvLinkUiPeer("p-1", "Pixel 9")
+
+    private fun shown(peers: List<TvLinkUiPeer> = emptyList()): TvLinkUiState {
+        var s = TvLinkUiState(TvLinkUiRole.TV)
+        s = DefaultTvLinkUiReducer.reduce(s, TvLinkUiEvent.PeersLoaded(peers)).state
+        s = DefaultTvLinkUiReducer.reduce(s, TvLinkUiEvent.IssueQr).state
+        return DefaultTvLinkUiReducer.reduce(s, TvLinkUiEvent.QrIssued(1, TvLinkQrPayload("offer"))).state
+    }
+
+    @Test
+    fun pairing_success_shows_existing_peer_re_pair_without_count_change() {
+        val update = DefaultTvLinkUiReducer.reduce(
+            shown(listOf(phone)),
+            TvLinkUiEvent.PairingSucceeded("p-1", "Pixel 9"),
+        )
+        val s = update.state
+        assertNull(s.qr)
+        assertEquals(TvLinkUiStatus.READY, s.status)
+        assertEquals("Paired with Pixel 9", tvLinkStatusText(s))
+        assertEquals(listOf(phone), s.peers)
+        assertTrue(update.effect === TvLinkUiEffect.InvalidateOffer)
+    }
+
+    @Test
+    fun pairing_success_for_new_peer_adds_it_to_the_visible_list() {
+        val update = DefaultTvLinkUiReducer.reduce(
+            shown(),
+            TvLinkUiEvent.PairingSucceeded("p-2", "Tab"),
+        )
+        val s = update.state
+        assertEquals("Paired with Tab", tvLinkStatusText(s))
+        assertEquals(listOf("p-2" to "Tab"), s.peers.map { it.id to it.name })
+        assertTrue(update.effect === TvLinkUiEffect.InvalidateOffer)
+    }
+
+    @Test
+    fun peers_loaded_alone_never_fakes_pairing_success() {
+        val first = DefaultTvLinkUiReducer.reduce(TvLinkUiState(TvLinkUiRole.TV), TvLinkUiEvent.PeersLoaded(listOf(phone)))
+        assertNull(first.state.pairedPhoneName)
+        assertNull(first.effect)
+        val noOffer = DefaultTvLinkUiReducer.reduce(
+            first.state,
+            TvLinkUiEvent.PeersLoaded(listOf(phone, TvLinkUiPeer("p-2", "Tab"))),
+        )
+        assertNull(noOffer.state.pairedPhoneName)
+        assertNull(noOffer.effect)
+        val offered = shown(emptyList())
+        val loaded = DefaultTvLinkUiReducer.reduce(offered, TvLinkUiEvent.PeersLoaded(listOf(phone)))
+        assertNull(loaded.state.pairedPhoneName)
+        assertNull(loaded.effect)
+        assertEquals("offer", loaded.state.qr?.value)
+    }
+
+    @Test
+    fun pair_another_resets_success_and_primary_control_stays_enabled() {
+        val done = DefaultTvLinkUiReducer.reduce(
+            shown(listOf(phone)),
+            TvLinkUiEvent.PairingSucceeded("p-1", "Pixel 9"),
+        ).state
+        assertTrue(tvLinkControls(done).single().enabled)
+        val again = DefaultTvLinkUiReducer.reduce(done, TvLinkUiEvent.IssueQr).state
+        assertNull(again.pairedPhoneName)
+        assertEquals(2, again.qrGeneration)
+    }
+
+    @Test
+    fun pairing_success_is_ignored_for_phone_role_or_failed_runtime() {
+        val phoneState = TvLinkUiState(TvLinkUiRole.PHONE)
+        assertEquals(
+            phoneState,
+            DefaultTvLinkUiReducer.reduce(phoneState, TvLinkUiEvent.PairingSucceeded("p-1", "Pixel 9")).state,
+        )
+        val failed = DefaultTvLinkUiReducer.reduce(shown(), TvLinkUiEvent.RuntimeFailed).state
+        val late = DefaultTvLinkUiReducer.reduce(failed, TvLinkUiEvent.PairingSucceeded("p-1", "Pixel 9")).state
+        assertNull(late.pairedPhoneName)
+        assertEquals(TvLinkUiStatus.ERROR, late.status)
+    }
+}

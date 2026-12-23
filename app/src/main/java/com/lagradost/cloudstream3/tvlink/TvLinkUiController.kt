@@ -19,6 +19,9 @@ internal interface TvLinkUiBackend : TvLinkPairingActions {
     /** Suspends, emitting each time persisted peers may have changed. Throws if the runtime failed. */
     suspend fun collectPeerChanges(onChange: () -> Unit)
 
+    /** Suspends, emitting each authenticated TV pairing success. Throws if the runtime failed. */
+    suspend fun collectPairingSuccess(onSuccess: (peerId: String, name: String) -> Unit)
+
     /** Suspends, emitting live phone state. */
     suspend fun collectPhoneState(onState: (TvLinkPhoneStatus, String?) -> Unit)
 
@@ -45,6 +48,7 @@ internal class TvLinkUiController(
     val state: StateFlow<TvLinkUiState> = mutableState
 
     private var peerCollectorJob: Job? = null
+    private var pairingJob: Job? = null
     private var phoneStateJob: Job? = null
     private var qrJob: Job? = null
     private var expiryJob: Job? = null
@@ -54,7 +58,6 @@ internal class TvLinkUiController(
 
     /** Starts observing persisted peers and live phone state. Call once on the main thread. */
     fun start() {
-        if (mutableState.value.role != TvLinkUiRole.PHONE) return
         peerCollectorJob = scope.launch {
             try {
                 refreshPeers()
@@ -64,6 +67,20 @@ internal class TvLinkUiController(
             } catch (_: Throwable) {
                 dispatch(TvLinkUiEvent.RuntimeFailed)
             }
+        }
+        if (mutableState.value.role != TvLinkUiRole.PHONE) {
+            pairingJob = scope.launch {
+                try {
+                    backend.collectPairingSuccess { peerId, name ->
+                        dispatch(TvLinkUiEvent.PairingSucceeded(peerId, name))
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Throwable) {
+                    dispatch(TvLinkUiEvent.RuntimeFailed)
+                }
+            }
+            return
         }
         phoneStateJob = scope.launch {
             try {
@@ -87,6 +104,7 @@ internal class TvLinkUiController(
     /** Cancels all work and invalidates the offer. */
     fun close() {
         peerCollectorJob?.cancel()
+        pairingJob?.cancel()
         phoneStateJob?.cancel()
         qrJob?.cancel()
         expiryJob?.cancel()

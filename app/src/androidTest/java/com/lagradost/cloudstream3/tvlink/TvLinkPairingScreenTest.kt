@@ -56,6 +56,26 @@ class TvLinkPairingScreenTest {
     }
 
     @Test
+    fun tv_screen_shows_paired_phone_list_and_keeps_primary_control_focusable() {
+        val state = TvLinkUiState(
+            TvLinkUiRole.TV,
+            status = TvLinkUiStatus.READY,
+            pairedPhoneName = "Pixel 9",
+            peers = listOf(TvLinkUiPeer("p-1", "Pixel 9")),
+        )
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent { TvLinkPairingScreen(state) {} }
+            }
+            waitForNode("Paired with Pixel 9")
+            val root = requireRoot()
+            assertTrue(root.findAccessibilityNodeInfosByText("Paired phones").isNotEmpty())
+            assertTrue(root.findAccessibilityNodeInfosByText("Pixel 9").isNotEmpty())
+            assertNotNull(waitForNode("Pair another phone") { it.isFocusable })
+        }
+    }
+
+    @Test
     fun phone_screen_exposes_saved_tv_pair_and_address_controls() {
         val state = TvLinkUiState(
             TvLinkUiRole.PHONE,

@@ -20,6 +20,7 @@ private class DefaultObservedTvLinkState(
     private val listenerLock = Any()
     private val trustLock = Any()
     private val listeners = ArrayList<(String) -> Unit>()
+    private val pairingListeners = ArrayList<(String, String) -> Unit>()
     private val count = MutableStateFlow(delegate.peers().size)
 
     override val pairedPeerCount: StateFlow<Int> = count
@@ -87,6 +88,18 @@ private class DefaultObservedTvLinkState(
         return AutoCloseable {
             synchronized(listenerLock) { listeners.remove(listener) }
         }
+    }
+
+    override fun addPairingSuccessListener(listener: (peerId: String, name: String) -> Unit): AutoCloseable {
+        synchronized(listenerLock) { pairingListeners += listener }
+        return AutoCloseable {
+            synchronized(listenerLock) { pairingListeners.remove(listener) }
+        }
+    }
+
+    override fun notifyPairingSucceeded(peerId: String, name: String) {
+        val snapshot = synchronized(listenerLock) { pairingListeners.toList() }
+        snapshot.forEach { listener -> runCatching { listener(peerId, name) } }
     }
 
     override val requiresRepair: Boolean

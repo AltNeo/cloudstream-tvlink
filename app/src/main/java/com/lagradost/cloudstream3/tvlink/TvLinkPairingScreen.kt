@@ -83,7 +83,8 @@ private fun TvPairingContent(state: TvLinkUiState, dispatch: (TvLinkUiEvent) -> 
     val focusRequester = remember { FocusRequester() }
     val controls = tvLinkControls(state).associate { it.id to it.enabled }
     val enabled = controls["pair-phone"] == true
-    LaunchedEffect(Unit) {
+    // Re-focus the primary button when the QR is replaced by the success state.
+    LaunchedEffect(state.pairedPhoneName) {
         runCatching { focusRequester.requestFocus() }
     }
     Column(
@@ -96,11 +97,21 @@ private fun TvPairingContent(state: TvLinkUiState, dispatch: (TvLinkUiEvent) -> 
         Text(text = "TV Link", style = MaterialTheme.typography.headlineMedium)
         StatusText(state)
         FocusButton(
-            text = if (state.qr == null) "Pair a phone" else "Show new QR",
+            text = when {
+                state.qr != null -> "Show new QR"
+                state.pairedPhoneName != null -> "Pair another phone"
+                else -> "Pair a phone"
+            },
             onClick = { dispatch(TvLinkUiEvent.IssueQr) },
             modifier = Modifier.focusRequester(focusRequester),
             enabled = enabled,
         )
+        if (state.peers.isNotEmpty()) {
+            Text("Paired phones", style = MaterialTheme.typography.titleMedium)
+            state.peers.forEach { peer ->
+                Text(peer.name.ifBlank { "Phone" }, style = MaterialTheme.typography.bodyLarge)
+            }
+        }
         val qr = state.qr
         if (qr != null) {
             Text(
