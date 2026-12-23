@@ -151,14 +151,12 @@ data class WireEpisode(
 
 @Serializable
 data class ProfileBindingRef(
-    val peerId: String,
     val phoneAccountKeyIndex: Int,
     val tvAccountKeyIndex: Int,
     val bindingId: String,
 ) {
     override fun toString(): String =
-        "ProfileBindingRef(peerPresent=${peerId.isNotBlank()}, " +
-            "phoneAccountKeyIndex=$phoneAccountKeyIndex, " +
+        "ProfileBindingRef(phoneAccountKeyIndex=$phoneAccountKeyIndex, " +
             "tvAccountKeyIndex=$tvAccountKeyIndex, hasBindingId=${bindingId.isNotBlank()})"
 }
 

@@ -198,12 +198,6 @@ object HandoffValidation {
     }
 
     private fun validateProfile(value: ProfileBindingRef) {
-        validateText(
-            "ProfileBindingRef.peerId",
-            value.peerId,
-            allowBlank = false,
-            maxBytes = HandoffLimits.MAX_PEER_ID_UTF8_BYTES,
-        )
         requireNonNegative(value.phoneAccountKeyIndex, "ProfileBindingRef.phoneAccountKeyIndex")
         requireNonNegative(value.tvAccountKeyIndex, "ProfileBindingRef.tvAccountKeyIndex")
         validateBindingId("ProfileBindingRef.bindingId", value.bindingId)

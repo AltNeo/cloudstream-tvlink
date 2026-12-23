@@ -200,7 +200,7 @@ internal fun shouldClearOnSessionEnd(state: com.lagradost.cloudstream3.tvlink.ha
     return when {
         state.picker != null -> true
         status is TvHandoffStatus.Sending -> false
-        status is TvHandoffStatus.CantPlay && status.canPlayHere -> false
+        status is TvHandoffStatus.CantPlay -> false
         else -> state.visible
     }
 }

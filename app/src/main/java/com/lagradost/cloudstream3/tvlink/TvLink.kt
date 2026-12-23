@@ -236,6 +236,7 @@ internal object TvLink {
             if (runtimeRole == TvLinkUiRole.TV) {
                 receiverSessionPort = try {
                     val bindingStore = ProfileBindingStore(File(appContext.noBackupFilesDir, "tvlink"))
+                    TvLinkReceiverBridge.installBindingStore(bindingStore)
                     val launcher = createProductionTvLauncher(
                         bindingStore = bindingStore,
                         hostPort = TvLinkLaunchHost(),
@@ -246,6 +247,13 @@ internal object TvLink {
                         contextProvider = { session -> tvConsentContext(state, session) },
                         onConsentState = { session, uiState ->
                             TvLinkReceiverBridge.onConsentState(session, uiState)
+                        },
+                        hostKindProvider = {
+                            when (currentLaunchHost()?.host) {
+                                ReceiverHost.SETTINGS -> com.lagradost.cloudstream3.tvlink.handoff.TvHostKind.SETTINGS
+                                ReceiverHost.MAIN -> com.lagradost.cloudstream3.tvlink.handoff.TvHostKind.MAIN
+                                else -> null
+                            }
                         },
                     ).also { port ->
                         ioScope.launch {
@@ -288,9 +296,9 @@ internal object TvLink {
             phoneStateSink = phoneStateFlow,
         )
         phoneRuntime = phone
-        TvLinkPhoneBridge.install(phone)
-        phoneActionsDeferred.complete(phone)
         val bindingStore = phoneBindingStore
+        TvLinkPhoneBridge.install(phone, bindingStore)
+        phoneActionsDeferred.complete(phone)
         if (bindingStore == null) {
             handoffBackendDeferred.completeExceptionally(
                 IllegalStateException("TV Link handoff store unavailable"),

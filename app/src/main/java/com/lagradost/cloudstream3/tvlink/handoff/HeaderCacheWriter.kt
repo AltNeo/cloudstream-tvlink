@@ -66,10 +66,15 @@ class HeaderCacheWriter(
      * Writes the handoff header on [ioDispatcher] and reports ready only after readback matches
      * the exact cached id and fields. Does not gate the active profile; the caller gates first.
      */
-    suspend fun write(header: WireHeader): HeaderCacheWriteResult = withContext(ioDispatcher) {
+    suspend fun write(
+        header: WireHeader,
+        beforeWrite: () -> Unit = {},
+        effectDispatcher: CoroutineDispatcher = ioDispatcher,
+    ): HeaderCacheWriteResult = withContext(effectDispatcher) {
         val id = header.id.toString()
         val cached = toDownloadHeaderCached(header, nowMillis())
         try {
+            beforeWrite()
             cachePort.write(id, cached)
         } catch (e: Exception) {
             if (e is CancellationException) throw e

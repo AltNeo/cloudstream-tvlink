@@ -65,7 +65,9 @@ class ProfileBindingStore(
         tvProfile: ProfileSnapshot,
         phoneDecision: ProfileBindingDecision,
         tvDecision: ProfileBindingDecision,
+        stillCurrent: () -> Boolean = { true },
     ): Boolean = synchronized(lock) {
+        if (!stillCurrent()) return false
         if (!ProfileBindingBounds.isValidText(authenticatedPeerId, ProfileBindingBounds.MAX_PEER_ID_BYTES) ||
             !ProfileBindingBounds.isValidOpaqueId(requestId, ProfileBindingBounds.MAX_REQUEST_ID_BYTES) ||
             !HandoffValidation.isValidBindingId(bindingId) ||

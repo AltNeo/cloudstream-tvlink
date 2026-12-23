@@ -495,17 +495,6 @@ class HandoffValidationTest {
                 )
             }
         }
-        val peer256 = "é".repeat(128)
-        val peer257 = peer256 + "a"
-        assertEquals(256, HandoffValidation.utf8Size(peer256))
-        assertAccepted(sample.copy(profile = sample.profile.copy(peerId = peer256)))
-        assertRejected(sample.copy(profile = sample.profile.copy(peerId = peer257)))
-        assertAccepted(sample.copy(profile = sample.profile.copy(peerId = "peer 客厅-1")))
-        assertRejected(sample.copy(profile = sample.profile.copy(peerId = "peer\u0000id")))
-        val peerText = sample.copy(profile = sample.profile.copy(peerId = "peer 客厅-1"))
-        assertFalse(peerText.profile.toString().contains("客厅"))
-        assertFalse(peerText.profile.toString().contains("peer "))
-
         // Binding ids are exactly 32 lowercase hex chars; account indices non-negative.
         val validBindingId = "0123456789abcdef0123456789abcdef"
         assertAccepted(sample.copy(profile = sample.profile.copy(bindingId = validBindingId)))
@@ -1060,7 +1049,6 @@ class HandoffValidationTest {
         id = "handoff-1",
         leaseGen = 0,
         profile = ProfileBindingRef(
-            peerId = "peer-1",
             phoneAccountKeyIndex = 1,
             tvAccountKeyIndex = 2,
             bindingId = "0123456789abcdef0123456789abcdef",

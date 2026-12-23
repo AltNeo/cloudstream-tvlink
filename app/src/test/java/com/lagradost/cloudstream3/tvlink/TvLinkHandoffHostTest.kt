@@ -202,7 +202,9 @@ class TvLinkHandoffHostTest {
         assertFalse(shouldClearOnSessionEnd(HandoffUiState())) // nothing to clear
         assertTrue(shouldClearOnSessionEnd(ui(TvHandoffStatus.Playing("TV"))))
         assertTrue(shouldClearOnSessionEnd(ui(TvHandoffStatus.Declined)))
-        assertTrue(shouldClearOnSessionEnd(ui(TvHandoffStatus.CantPlay("TV", HandoffFailure.BUSY))))
+        assertFalse(shouldClearOnSessionEnd(ui(TvHandoffStatus.CantPlay("TV", HandoffFailure.BUSY))))
+        assertFalse(shouldClearOnSessionEnd(ui(TvHandoffStatus.CantPlay("TV", HandoffFailure.NOT_READY))))
+        assertFalse(shouldClearOnSessionEnd(ui(TvHandoffStatus.CantPlay("TV", HandoffFailure.TIMEOUT))))
         assertTrue(shouldClearOnSessionEnd(ui(TvHandoffStatus.Idle, TvPicker(emptyList()))))
         // The backend resolves these into the explicit "play here?" offer.
         assertFalse(shouldClearOnSessionEnd(ui(TvHandoffStatus.Sending("TV"))))
@@ -211,6 +213,38 @@ class TvLinkHandoffHostTest {
                 ui(TvHandoffStatus.CantPlay("TV", HandoffFailure.DISCONNECTED, canPlayHere = true)),
             ),
         )
+    }
+
+    @Test
+    fun terminal_cant_play_card_stays_until_dismiss_retry_or_next_send() {
+        val backend = FakeBackend()
+        backend.targets.value = listOf(TvTarget("peer-a", "Living Room TV", ready = true, playGranted = true))
+        val controller = SendToTvController(backend, scope) {}
+        val first = SendToTvRequest(episode = fixtureEpisode(), links = listOf(fixtureLink()), subtitles = emptyList(), operationId = "op-terminal-1")
+        controller.begin(first)
+        val op1 = backend.lastOp!!
+        backend.status.value = TvHandoffUpdate(op1, TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.NOT_READY))
+        assertTrue(controller.state.value.visible)
+        assertFalse(shouldClearOnSessionEnd(controller.state.value))
+        assertEquals(HandoffFailure.NOT_READY, (controller.state.value.status as TvHandoffStatus.CantPlay).failure)
+
+        // Explicit Dismiss clears the retained terminal card.
+        controller.clear()
+        assertFalse(controller.state.value.visible)
+
+        // Next send resets terminal state and never retains the previous operation's card.
+        val second = SendToTvRequest(episode = fixtureEpisode(), links = listOf(fixtureLink()), subtitles = emptyList(), operationId = "op-terminal-2")
+        controller.begin(second)
+        val op2 = backend.lastOp!!
+        assertNotEquals(op1, op2)
+        backend.status.value = TvHandoffUpdate(op2, TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.TIMEOUT))
+        assertTrue(controller.state.value.visible)
+        assertFalse(shouldClearOnSessionEnd(controller.state.value))
+        assertEquals(HandoffFailure.TIMEOUT, (controller.state.value.status as TvHandoffStatus.CantPlay).failure)
+        controller.begin(first)
+        assertEquals("op-terminal-1", backend.lastOp)
+        assertTrue(controller.state.value.visible)
+        assertNotEquals(TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.TIMEOUT), controller.state.value.status)
     }
 
     @Test
