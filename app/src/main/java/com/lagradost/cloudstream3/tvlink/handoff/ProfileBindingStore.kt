@@ -74,6 +74,9 @@ class ProfileBindingStore(
         phoneDecision: ProfileBindingDecision,
         tvDecision: ProfileBindingDecision,
     ): Boolean = synchronized(lock) {
+        // Corrupt/poisoned state requires an explicit repair policy; never reset
+        // generation high-water marks by accepting a new binding automatically.
+        if (repairRequiredFlag) return false
         if (!ProfileBindingBounds.isValidText(authenticatedPeerId, ProfileBindingBounds.MAX_PEER_ID_BYTES) ||
             !ProfileBindingBounds.isValidOpaqueId(requestId, ProfileBindingBounds.MAX_REQUEST_ID_BYTES) ||
             bindingGen < 1 ||
@@ -97,9 +100,13 @@ class ProfileBindingStore(
             tombstones[authenticatedPeerId] ?: 0L,
         )
         if (priorHighWater > 0L && bindingGen <= priorHighWater) return false
-        if (!bindings.containsKey(authenticatedPeerId) &&
-            bindings.size >= ProfileBindingBounds.MAX_BINDINGS
+        val knownPeer =
+            existing != null || tombstones.containsKey(authenticatedPeerId)
+        if (!knownPeer &&
+            bindings.size + tombstones.size >= ProfileBindingBounds.MAX_TRACKED_PEERS
         ) {
+            // Capacity is the union of live bindings and high-water tombstones.
+            // Never evict trusted high-water marks to admit a new peer.
             return false
         }
 
@@ -117,10 +124,10 @@ class ProfileBindingStore(
         val updatedTombstones = LinkedHashMap(tombstones)
         updatedTombstones.remove(authenticatedPeerId)
         if (updatedTombstones.size > ProfileBindingBounds.MAX_TOMBSTONES) return false
+        if (updatedBindings.size + updatedTombstones.size > ProfileBindingBounds.MAX_TRACKED_PEERS) return false
         if (!persist(updatedBindings, updatedTombstones)) return false
         bindings = updatedBindings
         tombstones = updatedTombstones
-        repairRequiredFlag = false
         true
     }
 
@@ -169,36 +176,32 @@ class ProfileBindingStore(
         val existing = bindings[authenticatedPeerId]
             ?: return ProfileBindingInvalidationResult.UNCHANGED
         val highWater = existing.bindingGen
-        if (!tombstones.containsKey(authenticatedPeerId) &&
-            tombstones.size >= ProfileBindingBounds.MAX_TOMBSTONES
-        ) {
-            // Cannot retain another bounded high-water tombstone: fail closed globally
-            // (clear all live bindings, keep only this high-water mark) and never exceed
-            // the tombstone/file bounds.
-            bindings = LinkedHashMap()
-            tombstones = LinkedHashMap<String, Long>().also {
-                it[authenticatedPeerId] = highWater
-            }
-            if (!persist(bindings, tombstones)) {
-                poisonPersistedStateLocked()
-            }
-            repairRequiredFlag = true
-            return ProfileBindingInvalidationResult.FAILED_CLOSED
-        }
         val updatedBindings = LinkedHashMap(bindings)
         updatedBindings.remove(authenticatedPeerId)
         val updatedTombstones = LinkedHashMap(tombstones)
         val priorTombstone = updatedTombstones[authenticatedPeerId] ?: 0L
-        if (highWater == Long.MAX_VALUE || priorTombstone == Long.MAX_VALUE) {
-            // No positive successor generation can exceed this high-water mark.
-            updatedTombstones[authenticatedPeerId] = Long.MAX_VALUE
-        } else {
-            updatedTombstones[authenticatedPeerId] = maxOf(priorTombstone, highWater)
+        updatedTombstones[authenticatedPeerId] = maxOf(priorTombstone, highWater)
+        if (updatedBindings.size + updatedTombstones.size > ProfileBindingBounds.MAX_TRACKED_PEERS) {
+            // Union count must stay within bounds; existing peer invalidation replaces
+            // its binding with a tombstone so this is only defensive fail-closed.
+            bindings = updatedBindings
+            tombstones = updatedTombstones
+            poisonPersistedStateLocked()
+            repairRequiredFlag = true
+            return ProfileBindingInvalidationResult.FAILED_CLOSED
+        }
+        if (repairRequiredFlag) {
+            // Already fail-closed: update in-memory protection, never implicitly repair.
+            bindings = updatedBindings
+            tombstones = updatedTombstones
+            poisonPersistedStateLocked()
+            return ProfileBindingInvalidationResult.FAILED_CLOSED
         }
         if (!persist(updatedBindings, updatedTombstones)) {
             // Never leave the invalidated binding usable if its tombstone could not
-            // be durably written. Keep the fail-closed in-memory removal, poison the
-            // on-disk state so reload cannot resurrect it, and require repair.
+            // be durably written. Preserve other in-memory records, poison persisted
+            // state (including legacy backups) so reload cannot resurrect it, and
+            // require explicit repair.
             bindings = updatedBindings
             tombstones = updatedTombstones
             poisonPersistedStateLocked()
@@ -207,7 +210,6 @@ class ProfileBindingStore(
         }
         bindings = updatedBindings
         tombstones = updatedTombstones
-        repairRequiredFlag = false
         return ProfileBindingInvalidationResult.REMOVED
     }
 
@@ -218,8 +220,18 @@ class ProfileBindingStore(
     private fun poisonPersistedStateLocked() {
         val base = file.baseFile
         val backup = File(base.path + ".bak")
+        poisonFile(base)
+        poisonFile(backup)
+        try {
+            backup.delete()
+        } catch (_: SecurityException) {
+            // Primary file is already fail-closed; best effort for legacy backup.
+        }
+    }
+
+    private fun poisonFile(target: File) {
         val poisoned = try {
-            FileOutputStream(base, false).use { stream -> stream.write(0) }
+            FileOutputStream(target, false).use { stream -> stream.write(0) }
             true
         } catch (_: IOException) {
             false
@@ -228,15 +240,10 @@ class ProfileBindingStore(
         }
         if (!poisoned) {
             try {
-                base.delete()
+                target.delete()
             } catch (_: SecurityException) {
-                // In-memory removal + requiresRepair still fail closed for this process.
+                // All I/O failed; in-memory fail-closed + requiresRepair still apply.
             }
-        }
-        try {
-            backup.delete()
-        } catch (_: SecurityException) {
-            // Ignore: primary state is already fail-closed.
         }
     }
 
@@ -308,6 +315,7 @@ class ProfileBindingStore(
             val tombstoneCount = input.readInt()
             if (bindingCount < 0 || bindingCount > ProfileBindingBounds.MAX_BINDINGS) return null
             if (tombstoneCount < 0 || tombstoneCount > ProfileBindingBounds.MAX_TOMBSTONES) return null
+            if (bindingCount + tombstoneCount > ProfileBindingBounds.MAX_TRACKED_PEERS) return null
             val resultBindings = LinkedHashMap<String, ProfileBinding>()
             repeat(bindingCount) {
                 val peerId = readString(input, ProfileBindingBounds.MAX_PEER_ID_BYTES, opaque = false) ?: return null
@@ -365,6 +373,10 @@ class ProfileBindingStore(
     ): Boolean {
         if (bindingsToWrite.size > ProfileBindingBounds.MAX_BINDINGS) return false
         if (tombstonesToWrite.size > ProfileBindingBounds.MAX_TOMBSTONES) return false
+        if (bindingsToWrite.size + tombstonesToWrite.size > ProfileBindingBounds.MAX_TRACKED_PEERS) return false
+        // Legacy backup recovery is never allowed to resurrect an older binding.
+        val legacyBackup = File(file.baseFile.path + ".bak")
+        if (legacyBackup.exists() && !legacyBackup.delete()) return false
         val encoded = encode(bindingsToWrite, tombstonesToWrite) ?: return false
         return try {
             // AtomicFile owns the pending stream: finishWrite commits/takes over on

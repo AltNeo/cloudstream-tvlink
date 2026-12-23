@@ -210,11 +210,11 @@ class ProfileBindingStoreTest {
             ProfileBindingInvalidationResult.UNCHANGED,
             wrongDigestStore.invalidateBinding("peer-opaque-a"),
         )
-
-        // A later explicitly approved record repairs into a valid bounded file.
-        assertTrue(record(wrongDigestStore, requestId = "request-repair", bindingGen = 2L))
-        assertFalse(wrongDigestStore.requiresRepair)
-        assertEquals(2L, ProfileBindingStore(dir).bindingFor("peer-opaque-a")!!.bindingGen)
+        // Corrupt state requires explicit repair policy; recording is blocked and
+        // must not implicitly reset generation high-water marks.
+        assertFalse(record(wrongDigestStore, requestId = "request-repair", bindingGen = 2L))
+        assertTrue(wrongDigestStore.requiresRepair)
+        assertNull(wrongDigestStore.bindingFor("peer-opaque-a"))
 
         file.writeBytes(byteArrayOf(1, 2, 3, 4))
         val garbageStore = ProfileBindingStore(dir)
@@ -535,41 +535,77 @@ class ProfileBindingStoreTest {
         assertFalse(record(store, requestId = "request-old", bindingGen = 1L))
         assertNull(store.bindingFor("peer-opaque-a"))
 
+        assertFalse(record(store, requestId = "request-new-while-failed", bindingGen = 2L))
+        assertNull(store.bindingFor("peer-opaque-a"))
+
         val reopened = ProfileBindingStore(dir)
         assertTrue("reload of failed invalidation requires repair", reopened.requiresRepair)
         assertNull(reopened.bindingFor("peer-opaque-a"))
+        assertFalse(record(reopened, requestId = "request-old-after-reload", bindingGen = 1L))
+        assertFalse(record(reopened, requestId = "request-new-after-reload", bindingGen = 2L))
+        assertTrue(reopened.requiresRepair)
+        assertNull(reopened.bindingFor("peer-opaque-a"))
 
-        assertTrue(pending.delete())
-        assertTrue(record(reopened, requestId = "request-2", bindingGen = 2L))
-        assertFalse(reopened.requiresRepair)
-        assertEquals(2L, ProfileBindingStore(dir).bindingFor("peer-opaque-a")!!.bindingGen)
+        if (pending.exists()) pending.delete()
     }
 
     @Test
     fun profile_binding_tombstone_bounds_and_counter_overflow_fail_closed() {
         val dir = directory()
         val store = ProfileBindingStore(dir)
-        repeat(ProfileBindingBounds.MAX_TOMBSTONES) { index ->
-            val peerId = "tombstone-peer-$index"
-            val requestId = "tombstone-request-$index"
-            assertTrue(record(store, peerId = peerId, requestId = requestId, bindingGen = 1L))
-            assertEquals(
-                ProfileBindingInvalidationResult.REMOVED,
-                store.invalidateBinding(peerId),
-            )
-            assertNull(store.bindingFor(peerId))
+        val peerIds = (0 until ProfileBindingBounds.MAX_TRACKED_PEERS).map { "capacity-peer-$it" }
+        peerIds.forEachIndexed { index, peerId ->
+            assertTrue(record(
+                store,
+                peerId = peerId,
+                requestId = "capacity-request-$index",
+                bindingGen = 1L,
+            ))
+            assertEquals(1L, store.bindingFor(peerId)!!.bindingGen)
         }
-        assertTrue(record(store, peerId = "tombstone-target", requestId = "target-request", bindingGen = 1L))
+
+        // 65th unique peer is rejected before persist; all 64 known records survive.
+        assertFalse(record(
+            store,
+            peerId = "capacity-peer-overflow",
+            requestId = "capacity-request-overflow",
+            bindingGen = 1L,
+        ))
+        assertNull(store.bindingFor("capacity-peer-overflow"))
+        peerIds.forEach { peerId -> assertNotNull(store.bindingFor(peerId)) }
+
+        // Invalidating an existing peer replaces binding with tombstone: union stays 64.
         assertEquals(
-            ProfileBindingInvalidationResult.FAILED_CLOSED,
-            store.invalidateBinding("tombstone-target"),
+            ProfileBindingInvalidationResult.REMOVED,
+            store.invalidateBinding(peerIds.first()),
         )
-        assertNull(store.bindingFor("tombstone-target"))
-        assertTrue(store.requiresRepair)
+        assertNull(store.bindingFor(peerIds.first()))
+        assertNotNull(store.bindingFor(peerIds.last()))
+        assertFalse(record(
+            store,
+            peerId = "capacity-peer-overflow",
+            requestId = "capacity-request-overflow-2",
+            bindingGen = 2L,
+        ))
+        assertNull(store.bindingFor("capacity-peer-overflow"))
+
         val reopened = ProfileBindingStore(dir)
-        assertNull(reopened.bindingFor("tombstone-target"))
-        assertFalse(record(reopened, requestId = "target-old", bindingGen = 1L))
-        assertTrue(record(reopened, requestId = "target-new", bindingGen = 2L))
+        assertFalse(reopened.requiresRepair)
+        assertNull(reopened.bindingFor(peerIds.first()))
+        assertFalse(record(
+            reopened,
+            peerId = peerIds.first(),
+            requestId = "capacity-request-0",
+            bindingGen = 1L,
+        ))
+        assertTrue(record(
+            reopened,
+            peerId = peerIds.first(),
+            requestId = "capacity-request-0-new",
+            bindingGen = 2L,
+        ))
+        assertEquals(2L, reopened.bindingFor(peerIds.first())!!.bindingGen)
+        assertNotNull(reopened.bindingFor(peerIds.last()))
 
         val maxDir = directory()
         val maxStore = ProfileBindingStore(maxDir)
@@ -605,4 +641,33 @@ class ProfileBindingStoreTest {
         ))
         assertNull(maxReopened.bindingFor("peer-max-gen"))
     }
+
+    @Test
+    fun profile_binding_backup_cannot_revive_invalidated_binding() {
+        val dir = directory()
+        val store = ProfileBindingStore(dir)
+        assertTrue(record(store, requestId = "request-1", bindingGen = 1L))
+        val file = File(dir, ProfileBindingStore.FILE_NAME)
+        val backup = File(dir, ProfileBindingStore.FILE_NAME + ".bak")
+        backup.writeBytes(file.readBytes())
+
+        val pending = File(dir, ProfileBindingStore.FILE_NAME + ".new")
+        assertTrue(pending.mkdir())
+        assertEquals(
+            ProfileBindingInvalidationResult.FAILED_CLOSED,
+            store.invalidateIfLocalProfileChanged(
+                "peer-opaque-a",
+                ProfileBindingSide.TV,
+                profile(4, "Changed TV Profile"),
+            ),
+        )
+        assertNull(store.bindingFor("peer-opaque-a"))
+        assertTrue(store.requiresRepair)
+        assertFalse(backup.exists())
+        val reopened = ProfileBindingStore(dir)
+        assertTrue(reopened.requiresRepair)
+        assertNull(reopened.bindingFor("peer-opaque-a"))
+        if (pending.exists()) pending.delete()
+    }
+
 }
