@@ -118,8 +118,13 @@ class ProfileBindingStore(
     /** Idempotent deletion for a user Forget operation; absent approval is already removed. */
     fun forgetPeerDurably(authenticatedPeerId: String): Boolean = synchronized(lock) {
         if (!ProfileBindingBounds.isValidText(authenticatedPeerId, ProfileBindingBounds.MAX_PEER_ID_BYTES)) false
-        else if (!bindings.containsKey(authenticatedPeerId)) true
-        else deleteLocked(authenticatedPeerId)
+        else if (bindings.containsKey(authenticatedPeerId)) deleteLocked(authenticatedPeerId)
+        else {
+            // Confirm absence durably, including a retry after an earlier fail-closed write.
+            val encoded = encode(bindings)
+            if (encoded != null && writeEncoded(encoded)) true
+            else { failClosedLocked(); false }
+        }
     }
 
     /**
