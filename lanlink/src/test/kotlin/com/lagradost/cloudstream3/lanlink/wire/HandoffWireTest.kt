@@ -270,10 +270,11 @@ class HandoffWireTest {
         }
 
         // Body budget <= 60_000 UTF-8 bytes and envelope plaintext <= 65_519 bytes.
-        val hugeUrl = "https://media.example/" + "a".repeat(60_000)
-        val hugeHandoff = sampleHandoff().copy(
-            header = sampleHandoff().header.copy(url = hugeUrl),
+        val sample = sampleHandoff()
+        val largeLink = (sample.links[0] as WireLink.Direct).copy(
+            url = "https://media.example/" + "a".repeat(7_000),
         )
+        val hugeHandoff = sample.copy(links = List(9) { largeLink }, preferredLink = 0)
         val bodyError = assertThrowsWireFormat { WireCodec.handoffEnvelope(hugeHandoff, 35) }
         assertTrue(bodyError.message!!.contains("60000"))
         val hugeEnvelope = WireEnvelope(
