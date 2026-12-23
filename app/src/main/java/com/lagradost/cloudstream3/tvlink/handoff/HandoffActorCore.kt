@@ -9,6 +9,7 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -94,12 +95,14 @@ internal class HandoffActorCore(private val label: String) : AutoCloseable {
     fun <T> effect(origin: ActorOrigin, operation: Long, cleanup: Boolean = false,
                    boundMs: Long = 10_000L, guard: () -> Boolean = { true }, block: suspend (Lease) -> T,
                    completed: (T) -> Unit, failed: (Throwable) -> Unit) {
-        scope.launch {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 val result = withTimeout(boundMs.coerceIn(1L, 10_000L)) {
-                    val lease = authorize(origin, operation, cleanup, guard) ?: error("StaleEffect")
-                    lease.requireValid()
-                    kotlinx.coroutines.withContext(dispatcher) { block(lease) }
+                    kotlinx.coroutines.withContext(dispatcher) {
+                        val lease = authorize(origin, operation, cleanup, guard) ?: error("StaleEffect")
+                        lease.requireValid()
+                        block(lease)
+                    }
                 }
                 post {
                     if (guard() && permit(origin, operation, cleanup) != null) completed(result)
@@ -115,7 +118,7 @@ internal class HandoffActorCore(private val label: String) : AutoCloseable {
     }
 
     fun <T> prepare(block: suspend () -> T, completed: (T) -> Unit, failed: (Throwable) -> Unit) {
-        scope.launch {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 val result = withTimeout(10_000L) { kotlinx.coroutines.withContext(dispatcher) { block() } }
                 post { completed(result) }
