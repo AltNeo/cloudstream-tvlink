@@ -4,11 +4,14 @@ import com.lagradost.cloudstream3.lanlink.discovery.ManualEndpoint
 
 enum class TvLinkUiRole { TV, PHONE }
 enum class TvLinkUiStatus { IDLE, CONNECTING, READY, ERROR }
-enum class TvLinkUiPending { NONE, PAIR, RECONNECT }
+enum class TvLinkUiPending { NONE, PAIR, RECONNECT, FORGET }
 
 class TvLinkQrPayload(val value: String) {
     override fun toString(): String = "TvLinkQrPayload(<redacted>)"
 }
+
+/** Saved TV (phone role). The endpoint is only a reconnect hint. */
+data class TvLinkUiPeer(val id: String, val name: String, val endpoint: String? = null)
 
 data class TvLinkUiState(
     val role: TvLinkUiRole,
@@ -18,6 +21,19 @@ data class TvLinkUiState(
     val qr: TvLinkQrPayload? = null,
     val qrGeneration: Int = 0,
     val error: String? = null,
+    /** Persisted TVs, loaded from trust storage; survives relaunch. */
+    val peers: List<TvLinkUiPeer> = emptyList(),
+    /** Truthful live connection to [livePeerId], from the phone runtime. */
+    val liveStatus: TvLinkPhoneStatus = TvLinkPhoneStatus.UNAVAILABLE,
+    val livePeerId: String? = null,
+    /** Runtime failed to initialize; actions are disabled. */
+    val runtimeFailed: Boolean = false,
+    /** True once a TV offer expired or was invalidated; cleared by the next issue. */
+    val qrExpired: Boolean = false,
+    /** TV only: user explicitly revealed the pairing link text for manual transfer. */
+    val showInviteText: Boolean = false,
+    /** TV role: name of the phone that just completed pairing with the current offer. */
+    val pairedPhoneName: String? = null,
 )
 
 sealed interface TvLinkUiEvent {
@@ -30,6 +46,20 @@ sealed interface TvLinkUiEvent {
     class RestorePeer(val peerId: String) : TvLinkUiEvent
     class ConnectManual(val address: String) : TvLinkUiEvent
     class ReconnectFinished(val ready: Boolean) : TvLinkUiEvent
+    class ReconnectSaved(val peerId: String) : TvLinkUiEvent
+    class ForgetPeer(val peerId: String) : TvLinkUiEvent
+    class ForgetFinished(val peerId: String, val ok: Boolean) : TvLinkUiEvent
+    class PeersLoaded(val peers: List<TvLinkUiPeer>) : TvLinkUiEvent
+    /** TV role: an authenticated pairing exchange completed for [peerId]. */
+    class PairingSucceeded(val peerId: String, val name: String) : TvLinkUiEvent
+    class PhoneStateChanged(val status: TvLinkPhoneStatus, val peerId: String?) : TvLinkUiEvent
+    /** The five-minute offer for [generation] ended. */
+    class QrExpired(val generation: Int) : TvLinkUiEvent
+    /** Screen left the foreground: the TV offer is invalidated. */
+    data object Hidden : TvLinkUiEvent
+    /** TV only: toggle the optional selectable pairing link text. */
+    data object ToggleInviteText : TvLinkUiEvent
+    data object RuntimeFailed : TvLinkUiEvent
 }
 
 sealed interface TvLinkUiEffect {
@@ -37,6 +67,10 @@ sealed interface TvLinkUiEffect {
     /** Transient input. Release references after dispatch because String values cannot be wiped. */
     class PairUri(val uri: String) : TvLinkUiEffect
     class Reconnect(val peerId: String, val endpoint: ManualEndpoint) : TvLinkUiEffect
+    class ReconnectSaved(val peerId: String) : TvLinkUiEffect
+    class ForgetPeer(val peerId: String) : TvLinkUiEffect
+    /** Cancel QR work and invalidate the outstanding TV offer. */
+    data object InvalidateOffer : TvLinkUiEffect
 }
 
 data class TvLinkUiUpdate(val state: TvLinkUiState, val effect: TvLinkUiEffect? = null)

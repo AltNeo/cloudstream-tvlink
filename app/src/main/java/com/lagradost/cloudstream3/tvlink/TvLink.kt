@@ -23,6 +23,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
@@ -30,6 +31,9 @@ import kotlinx.coroutines.launch
 internal object TvLink {
     private val stateLock = Any()
     private val stateDeferred = CompletableDeferred<ObservedTvLinkState>()
+    private val phoneActionsDeferred = CompletableDeferred<TvLinkPhoneActions>()
+    private val phoneStateFlow = MutableStateFlow(TvLinkPhoneState())
+    private var phoneRuntime: TvLinkPhoneRuntime? = null
     private var initialized = false
     private var runtimeRole: TvLinkUiRole? = null
     private var mounted = false
@@ -42,6 +46,18 @@ internal object TvLink {
     private var receiverContext: Context? = null
     private val receiverAuthorization = receiverLiveAuthorization()
     private var accountLifecycleRegistered = false
+    private val processMainAuthorization = ProcessMainAuthorization()
+    private val startSupervisor = ReceiverStartSupervisor(
+        hostReady = { receiverHostResumed() },
+        isAttached = { TvLinkReceiverBridge.receiverAttached() },
+        tryStart = { TvLinkReceiverBridge.tryStartService() },
+        timer = StartTimer { delayMillis, action -> scheduleStart(delayMillis, action) },
+    )
+    private val accountResume = ReceiverAccountResume(
+        accountAuthorized = { runtimeRole == TvLinkUiRole.TV && accountAuthorized() },
+        hasStartedEligible = { startedEligibleActivities().isNotEmpty() },
+        resume = { resumeAfterAccountSelection() },
+    )
     private val receiverGate = receiverForeground(
         isMainThread = { Looper.myLooper() == Looper.getMainLooper() },
         startReceiver = { startReceiverService() },
@@ -51,6 +67,12 @@ internal object TvLink {
 
     /** Untrusted discovery candidates for the authenticated reconnect owner. */
     val discoveryEndpoints: StateFlow<List<ManualEndpoint>> = discoveryHints.endpoints
+
+    /** Observable immutable phone connection state for the task 3 UI. */
+    val phoneState: StateFlow<TvLinkPhoneState> = phoneStateFlow
+
+    /** Phone state/actions, ready once an eligible phone activity has attached. */
+    suspend fun awaitPhoneActions(): TvLinkPhoneActions = phoneActionsDeferred.await()
 
     /** Attaches an eligible app activity once on the main thread. */
     fun attach(activity: ComponentActivity) {
@@ -83,6 +105,7 @@ internal object TvLink {
                 openTvLinkRuntime(appContext)
             } catch (error: Throwable) {
                 stateDeferred.completeExceptionally(error)
+                phoneActionsDeferred.completeExceptionally(error)
                 mainHandler.post { TvLinkReceiverBridge.configureFailed(appContext) }
                 return@launch
             }
@@ -90,6 +113,7 @@ internal object TvLink {
                 observeTvLinkState(opened.state)
             } catch (error: Throwable) {
                 stateDeferred.completeExceptionally(error)
+                phoneActionsDeferred.completeExceptionally(error)
                 mainHandler.post { TvLinkReceiverBridge.configureFailed(appContext) }
                 return@launch
             }
@@ -106,20 +130,31 @@ internal object TvLink {
         if (mounted) return
         mounted = true
         if (runtimeRole == TvLinkUiRole.TV) {
+            TvLinkReceiverBridge.onConfigured = { startSupervisor.ensure() }
             TvLinkReceiverBridge.configure(appContext, state, noise, receiverAuthorization)
             mainScope.launch {
                 DataStoreHelper.selectedAccountNumberFlow.drop(1).collect {
                     fenceReceiverAuthorization()
+                    accountResume.accountSelected()
                 }
             }
             return
         }
         if (runtimeRole != TvLinkUiRole.PHONE) return
+        val phone = productionTvLinkPhoneRuntime(
+            state = state,
+            noise = noise,
+            discoveryHints = discoveryHints,
+            phoneStateSink = phoneStateFlow,
+        )
+        phoneRuntime = phone
+        TvLinkPhoneBridge.install(phone)
+        phoneActionsDeferred.complete(phone)
         fun updateActive(pairedCount: Int) {
-            discoveryHints.setActive(
-                foregroundOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
-                    pairedCount > 0,
-            )
+            val started = foregroundOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            discoveryHints.setActive(started && pairedCount > 0)
+            phone.setPairedPeerCount(pairedCount)
+            phone.setForeground(started)
         }
         foregroundOwner.lifecycle.addObserver(LifecycleEventObserver { _, _ ->
             updateActive(state.pairedPeerCount.value)
@@ -142,6 +177,8 @@ internal object TvLink {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> onActivityStarted(activity)
+                Lifecycle.Event.ON_RESUME ->
+                    if (receiverHost(activity) != ReceiverHost.OTHER) startSupervisor.ensure()
                 Lifecycle.Event.ON_STOP -> {
                     foregroundOwner.stopped(activity)
                     receiverGate.stopped(activity)
@@ -166,12 +203,26 @@ internal object TvLink {
         if (host == ReceiverHost.MAIN) {
             if (accountAuthorized()) {
                 receiverAuthorization.authorizeMain()
+                processMainAuthorization.granted()
             } else {
                 receiverAuthorization.fence()
+                processMainAuthorization.cleared()
+                startSupervisor.cancel("unauthorized-main")
             }
+        } else if (host == ReceiverHost.SETTINGS && runtimeRole == TvLinkUiRole.TV &&
+            processMainAuthorization.shouldReauthorizeSettings(
+                accountAuthorized(),
+                receiverAuthorization.current(),
+            )
+        ) {
+            // Same process returning from a plain background stop: issue a new token.
+            receiverAuthorization.authorizeMain()
         }
         foregroundOwner.started(activity)
+        if (host != ReceiverHost.OTHER) accountResume.eligibleStarted()
         receiverGate.started(activity, host, receiverAuthorized(host))
+        // The gate latches after one request; make sure a service actually attaches.
+        if (host != ReceiverHost.OTHER) startSupervisor.ensure()
     }
 
     private fun receiverHost(activity: ComponentActivity): ReceiverHost = when (activity) {
@@ -193,7 +244,44 @@ internal object TvLink {
         false
     }
 
+    private fun startedEligibleActivities(): List<ComponentActivity> =
+        activities.keys.filter {
+            receiverHost(it) != ReceiverHost.OTHER &&
+                it.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        }
+
+    /** Account selection handed off in this process: authorize and start for started hosts. */
+    private fun resumeAfterAccountSelection() {
+        if (receiverAuthorization.current() == null) receiverAuthorization.authorizeMain()
+        processMainAuthorization.granted()
+        startedEligibleActivities().forEach { activity ->
+            val host = receiverHost(activity)
+            receiverGate.started(activity, host, receiverAuthorized(host))
+        }
+    }
+
+    private fun selectionFromMainOrEditing(activity: Activity): Boolean {
+        val intent = activity.intent
+        return when (activity) {
+            is AccountSelectActivity2 ->
+                intent.getBooleanExtra(AccountSelectActivity2.IS_FROM_MAIN_ACTIVITY, false) ||
+                    intent.getBooleanExtra(AccountSelectActivity2.IS_EDITING_FROM_MAIN_ACTIVITY, false)
+            is AccountSelectActivity ->
+                intent.getBooleanExtra("isFromMainActivity", false) ||
+                    intent.getBooleanExtra("isEditingFromMainActivity", false)
+            else -> true
+        }
+    }
+
+    private fun selectionLoggedIn(activity: Activity): Boolean = when (activity) {
+        is AccountSelectActivity -> AccountSelectActivity.hasLoggedIn
+        is AccountSelectActivity2 -> AccountSelectActivity2.hasLoggedIn
+        else -> false
+    }
+
     private fun fenceReceiverAuthorization() {
+        startSupervisor.cancel("fence")
+        processMainAuthorization.cleared()
         receiverAuthorization.fence()
         TvLinkReceiverBridge.fenceDispatchAuthorization()
         receiverGate.fenceAuthorization()
@@ -206,12 +294,18 @@ internal object TvLink {
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
                 if (activity is AccountSelectActivity || activity is AccountSelectActivity2) {
                     fenceReceiverAuthorization()
+                    accountResume.selectionCreated(
+                        activity = activity,
+                        fromMainOrEditing = selectionFromMainOrEditing(activity),
+                        loggedInAtCreate = selectionLoggedIn(activity),
+                    )
                 }
             }
 
             override fun onActivityStarted(activity: Activity) {
                 if (activity is AccountSelectActivity || activity is AccountSelectActivity2) {
                     fenceReceiverAuthorization()
+                    accountResume.selectionStarted(activity)
                 }
             }
 
@@ -219,7 +313,15 @@ internal object TvLink {
             override fun onActivityPaused(activity: Activity) = Unit
             override fun onActivityStopped(activity: Activity) = Unit
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
-            override fun onActivityDestroyed(activity: Activity) = Unit
+            override fun onActivityDestroyed(activity: Activity) {
+                if (activity is AccountSelectActivity || activity is AccountSelectActivity2) {
+                    accountResume.selectionDestroyed(
+                        activity = activity,
+                        finishing = activity.isFinishing,
+                        loggedInAfter = selectionLoggedIn(activity),
+                    )
+                }
+            }
         })
     }
 
@@ -227,9 +329,28 @@ internal object TvLink {
         if (runtimeRole != TvLinkUiRole.TV) return
         val context = receiverContext ?: return
         TvLinkReceiverBridge.requestStart(context)
+        startSupervisor.request()
     }
 
+    private fun scheduleStart(delayMillis: Long, action: () -> Unit): () -> Unit {
+        val task = Runnable { action() }
+        mainHandler.postDelayed(task, delayMillis)
+        return { mainHandler.removeCallbacks(task) }
+    }
+
+    /** Foreground service starts are only reliable once a host is RESUMED, not merely STARTED. */
+    private fun receiverHostResumed(): Boolean =
+        runtimeRole == TvLinkUiRole.TV &&
+            receiverAuthorization.current() != null &&
+            accountAuthorized() &&
+            activities.keys.any {
+                receiverHost(it) != ReceiverHost.OTHER &&
+                    it.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            }
+
     private fun stopReceiverService() {
+        startSupervisor.cancel("stop")
+        accountResume.receiverStopped()
         receiverAuthorization.fence()
         TvLinkReceiverBridge.requestStop(receiverContext)
     }

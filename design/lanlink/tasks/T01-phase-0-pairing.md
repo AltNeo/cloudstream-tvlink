@@ -1,6 +1,44 @@
 # T01 · Phase 0 phone-to-TV pairing
 
-Status: in progress
+Status: gate PASS at `64d32f676` for the approved usable Phase 0 slice, with the deferred checks listed below. This does not claim all original Architecture exit checks are complete. The HOME-path blocker is resolved. Merged locally into `tvlink/t01-receiver-dispatch-auth` (see merge record below).
+
+## Current evidence (feature `64d32f676`)
+
+- Build and tests: 246 unit tests pass (app 190 fresh; lanlink 56 unchanged). Normal and ARM-only (`armeabi-v7a`) `assemble` pass.
+- Real TV, all required checks PASS:
+  - HOME returns: 15/15 (5 each for TV Link, Main Settings and normal Settings).
+  - Ready alone: 0.942–4.299 s.
+  - BACK retains the receiver service.
+  - Visible selector is fenced. Account pick reaches Ready.
+  - Quick pair succeeds, and the pair appears in the list. DPAD focus passes.
+- Service-start diagnosis, as observed: logs show the first request with `null_service`, and the second request starts and attaches. The root cause is not established beyond this.
+- Identity, trust and app data preserved. Prior reboot PASS and simulated endpoint change PASS stand. No second reboot.
+
+## Deferred and parked (explicit)
+
+- Parked by Director: instrumentation and control harness (`TvLinkPairingScreenTest`, `SettingsEntryTest`), API 23 component heap, real LAN address change, PIN-profile device check.
+- Deferred: TV per-phone revoke.
+- Supervisor coverage gaps (Flash): actual Main/Settings lifecycle tests; separate stop, fence, configure-race and runtime-failure tests.
+- Follow-ups kept: duplicate trust entry for the same static key with a new device ID; camera and deeplink not integrated (optional selectable TV URI fallback exists).
+
+## Superseded evidence (`7b98e2b6e`, historical)
+
+- HOME-path FAIL on the TV: Settings resumed directly, with no selector, no TvLinkService, and the phone stuck Connecting. Resolved at `64d32f676`.
+
+## Superseded evidence (`885c2b071`, historical)
+
+- 233 unit tests passed; normal and ARM `assemble` passed.
+- TV re-pair, new pair, list, and DPAD focus passed. Phone relaunch and forget passed.
+- HOME-path bug open after 2 attempts. Superseded by the `7b98e2b6e` FAIL above.
+
+## Superseded evidence (`b2ea9db0e`, historical)
+
+- Build and unit tests: app 217 total, 0 failures (app 161 fresh; lanlink 56 from valid cached inputs). Normal and test APK `assemble` pass.
+- Phone (API 30 and API 23): manual Settings → TV Link entry and blank invite validation pass.
+- Instrumentation, open: `TvLinkPairingScreenTest` 0/3 pass (Sonnet escalation still failing). Control `SettingsEntryTest` 1/1 fails while the manual route works. Repro: run the two instrumentation classes by name on the emulator with bounded waits. Symptom: pairing screen elements not focusable or text not found.
+- TV ARM-only build (`armeabi-v7a`, from `intermediates/apk`, 60.9 MB, signing cert matches installed build): install failed with insufficient storage twice. Only our stale test package was removed. Main app data preserved. No further cleanup authorized.
+- Not run: real-TV pairing, DPAD focus, reboot, foreground and relaunch. Simulated endpoint change: PASS at `b2ea9db0e` (real TV + WhiteWolf QA; temporary TCP proxy, cached endpoint failure → manual real endpoint, same peer, no re-pair; proxy removed). Not rerun at `885c2b071`. Real LAN address change still manual.
+- API 23 idle Home footprint (full-process comparison, not isolated component measurement): Java heap 23,884 KB → 34,752 KB (+10,868 KB); PSS 103,206 KB → 138,589 KB (+35,383 KB). This exceeds the 3 MB target in the full-app comparison. It is not a proven lanlink allocation regression.
 
 Scope: `lanlink/**`, `app/src/main/java/com/lagradost/cloudstream3/tvlink/**`, `app/src/test/java/com/lagradost/cloudstream3/tvlink/**`, `app/src/androidTest/java/com/lagradost/cloudstream3/tvlink/**`, `settings.gradle.kts`, `app/build.gradle.kts`, `app/src/main/java/com/lagradost/cloudstream3/MainActivity.kt`, `app/src/main/java/com/lagradost/cloudstream3/ui/settings/SettingsFragmentScreen.kt`, `app/src/main/AndroidManifest.xml`
 
