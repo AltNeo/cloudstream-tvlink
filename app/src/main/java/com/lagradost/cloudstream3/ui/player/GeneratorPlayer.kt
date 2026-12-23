@@ -76,6 +76,7 @@ import com.lagradost.cloudstream3.mvvm.safe
 import com.lagradost.cloudstream3.subtitles.AbstractSubtitleEntities
 import com.lagradost.cloudstream3.subtitles.AbstractSubtitleEntities.SubtitleSearch
 import com.lagradost.cloudstream3.syncproviders.AccountManager.Companion.subtitleProviders
+import com.lagradost.cloudstream3.tvlink.PlayerRemotePort
 import com.lagradost.cloudstream3.ui.download.DownloadButtonSetup
 import com.lagradost.cloudstream3.ui.player.CS3IPlayer.Companion.preferredAudioTrackLanguage
 import com.lagradost.cloudstream3.ui.player.CustomDecoder.Companion.updateForcedEncoding
@@ -201,6 +202,10 @@ class GeneratorPlayer : FullScreenPlayer() {
                     episode.copy(position = data.position, duration = data.duration)
                 } ?: episode
             }
+
+    // region TvLink
+    internal val remotePort: PlayerRemotePort = PlayerRemotePort()
+    // endregion
 
     private fun setSubtitles(subtitle: SubtitleData?, userInitiated: Boolean): Boolean {
         // If subtitle is changed and user initiated -> Save the language
@@ -1628,9 +1633,10 @@ class GeneratorPlayer : FullScreenPlayer() {
             return
         }
 
-        val links = viewModel.state.sortLinks(currentQualityProfile)
-
-        val firstAvailableLink = links.firstOrNull { it.shouldUseLink }?.link
+        val firstAvailableLink = remotePort.initialLink(viewModel.generator) {
+            viewModel.state.sortLinks(currentQualityProfile)
+                .firstOrNull { it.shouldUseLink }?.link
+        }
         if (firstAvailableLink == null) {
             noLinksFound()
             return
