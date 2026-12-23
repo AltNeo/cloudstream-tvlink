@@ -305,14 +305,13 @@ class TvLinkPairingModelTest {
 
     @Test
     fun scan_failures_use_documented_codes_not_message_text() {
-        val e = com.google.mlkit.common.MlKitException
-        assertTrue(classifyScanErrorCode(e.CODE_SCANNER_CANCELLED) is TvLinkScanResult.Cancelled)
-        assertTrue(classifyScanErrorCode(e.CANCELLED) is TvLinkScanResult.Cancelled)
+        assertTrue(classifyScanErrorCode(com.google.mlkit.common.MlKitException.CODE_SCANNER_CANCELLED) is TvLinkScanResult.Cancelled)
+        assertTrue(classifyScanErrorCode(com.google.mlkit.common.MlKitException.CANCELLED) is TvLinkScanResult.Cancelled)
         assertTrue(classifyScanErrorCode(200) is TvLinkScanResult.Downloading)
-        assertTrue(classifyScanErrorCode(e.CODE_SCANNER_UNAVAILABLE) is TvLinkScanResult.Downloading)
-        assertTrue(classifyScanErrorCode(e.UNAVAILABLE) is TvLinkScanResult.Unavailable)
-        assertTrue(classifyScanErrorCode(e.NETWORK_ISSUE) is TvLinkScanResult.Unavailable)
-        assertTrue(classifyScanErrorCode(e.CODE_SCANNER_GOOGLE_PLAY_SERVICES_VERSION_TOO_OLD) is TvLinkScanResult.Unavailable)
+        assertTrue(classifyScanErrorCode(com.google.mlkit.common.MlKitException.CODE_SCANNER_UNAVAILABLE) is TvLinkScanResult.Downloading)
+        assertTrue(classifyScanErrorCode(com.google.mlkit.common.MlKitException.UNAVAILABLE) is TvLinkScanResult.Unavailable)
+        assertTrue(classifyScanErrorCode(com.google.mlkit.common.MlKitException.NETWORK_ISSUE) is TvLinkScanResult.Unavailable)
+        assertTrue(classifyScanErrorCode(com.google.mlkit.common.MlKitException.CODE_SCANNER_GOOGLE_PLAY_SERVICES_VERSION_TOO_OLD) is TvLinkScanResult.Unavailable)
         assertTrue(classifyScanErrorCode(null) is TvLinkScanResult.Unavailable)
         // Message text that merely mentions downloading must not change the outcome.
         assertTrue(classifyScanFailure(RuntimeException("module download")) is TvLinkScanResult.Unavailable)
