@@ -1,0 +1,229 @@
+package com.lagradost.cloudstream3.tvlink.handoff
+
+import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
+import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
+import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingQuote
+import com.lagradost.cloudstream3.tvlink.BindingConsentPrompt
+import com.lagradost.cloudstream3.tvlink.ProfileBindingConsentUiState
+import com.lagradost.cloudstream3.tvlink.ProfileConsentRole
+import com.lagradost.cloudstream3.tvlink.TvLinkProfileConsent
+import java.util.Collections
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.withContext
+
+/**
+ * P1 phone coordinator backend implementing the existing UI [TvLinkHandoffBackend] contract.
+ *
+ * Real adapters inject the live session/transport and phone header cache; this class never owns
+ * sockets or Android UI. Mapping, cache reads, consent/store and transport delivery run on
+ * [ioDispatcher], never on the caller's main dispatcher. All statuses are tagged with the exact
+ * [SendToTvRequest.operationId]; stale/unknown updates are ignored. No media values are logged or
+ * exposed in exception/diagnostic strings.
+ */
+internal class TvLinkPhoneHandoff(
+    private val sessionPort: HandoffSessionPort,
+    private val transport: HandoffTransportPort,
+    private val headerCache: HeaderCachePort,
+    private val capabilities: ProviderCapabilityLookup,
+    bindingStore: ProfileBindingStore,
+    private val clockMillis: () -> Long = { System.currentTimeMillis() },
+    newConsentRequestId: () -> String = { ProfileBindingStore.newBindingId() },
+    newHandoffId: () -> String = { ProfileBindingStore.newBindingId() },
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+) : TvLinkHandoffBackend {
+    private val profileConsent = TvLinkProfileConsent(
+        role = ProfileConsentRole.PHONE,
+        store = bindingStore,
+        transport = transport,
+        newBindingId = { ProfileBindingStore.newBindingId() },
+        clockMillis = clockMillis,
+    )
+    private val coordinator = HandoffCoordinator(
+        sessionPort = sessionPort,
+        transport = transport,
+        consent = profileConsent,
+        newConsentRequestId = newConsentRequestId,
+        newHandoffId = newHandoffId,
+        clockMillis = clockMillis,
+    )
+    private val mutableTargets = MutableStateFlow<List<TvTarget>>(emptyList())
+    override val targets: StateFlow<List<TvTarget>> = mutableTargets
+
+    override val status: StateFlow<TvHandoffUpdate> get() = coordinator.status
+
+    /** Observable consent-core state for the separate phone consent prompt component. */
+    val consentState: StateFlow<ProfileBindingConsentUiState> get() = profileConsent.state
+
+    /** Host mapping to the existing consent prompt model. */
+    fun bindingConsentPrompt(): BindingConsentPrompt? = profileConsent.bindingConsentPrompt()
+
+    /** Session adapter target/readiness update hook. */
+    fun updateTargets(targets: List<TvTarget>) {
+        mutableTargets.value = Collections.unmodifiableList(ArrayList(targets))
+    }
+
+    override fun isSendable(peerId: String): Boolean {
+        val target = mutableTargets.value.firstOrNull { it.peerId == peerId } ?: return false
+        if (!target.sendable) return false
+        val session = sessionPort.currentSession() ?: return false
+        return session.authenticatedPeerId == peerId &&
+            session.authenticated &&
+            session.pinned &&
+            session.playGranted &&
+            session.localDeviceId.isNotBlank() &&
+            session.sessionToken.isNotBlank() &&
+            session.sessionGeneration >= 1L &&
+            session.localProfile != null
+    }
+
+    override suspend fun send(peerId: String, request: SendToTvRequest) {
+        val operationId = request.operationId
+        val tvName = mutableTargets.value.firstOrNull { it.peerId == peerId }?.name ?: "TV"
+        withContext(ioDispatcher) {
+            currentCoroutineContext().ensureActive()
+            if (!isSendable(peerId)) {
+                coordinator.begin(operationId)
+                coordinator.reject(
+                    operationId = operationId,
+                    tvName = tvName,
+                    failure = HandoffFailure.DISCONNECTED,
+                    canPlayHere = true,
+                )
+                return@withContext
+            }
+
+            val parentId = request.episode.parentId
+            val cachedHeader = try {
+                headerCache.read(parentId.toString())
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                null
+            }
+            if (cachedHeader == null || cachedHeader.id != parentId) {
+                coordinator.begin(operationId)
+                coordinator.reject(operationId, tvName, HandoffFailure.NO_LINKS)
+                return@withContext
+            }
+
+            val mapped = try {
+                WireMapper.map(
+                    header = cachedHeader,
+                    episode = request.episode,
+                    links = request.links,
+                    capabilities = capabilities,
+                    subtitles = request.subtitles,
+                )
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                coordinator.begin(operationId)
+                coordinator.reject(operationId, tvName, HandoffFailure.UNSUPPORTED)
+                return@withContext
+            }
+
+            if (mapped.links.isEmpty()) {
+                val failure = when {
+                    mapped.droppedBySource.values.any {
+                        it.credential > 0 || it.requiresPhone > 0
+                    } -> HandoffFailure.REQUIRES_PHONE
+                    mapped.droppedBySource.values.any { it.unsupported > 0 } ||
+                        mapped.hasOverflow -> HandoffFailure.UNSUPPORTED
+                    else -> HandoffFailure.NO_LINKS
+                }
+                coordinator.begin(operationId)
+                coordinator.reject(operationId, tvName, failure)
+                return@withContext
+            }
+            if (mapped.hasOverflow) {
+                coordinator.begin(operationId)
+                coordinator.reject(operationId, tvName, HandoffFailure.UNSUPPORTED)
+                return@withContext
+            }
+
+            currentCoroutineContext().ensureActive()
+            coordinator.send(
+                operationId = operationId,
+                peerId = peerId,
+                tvName = tvName,
+                mapped = mapped,
+                startPositionMs = mapped.episode.position,
+            )
+        }
+    }
+
+    // ----- Inbound session/message hooks for real adapters -----
+
+    fun onProfileBindingQuote(
+        quote: ProfileBindingQuote,
+        session: ProfileBindingSessionContext? = sessionPort.currentSession(),
+    ): Boolean {
+        val current = session ?: return false
+        return coordinator.onQuote(quote, current)
+    }
+
+    fun onProfileBindingDecision(
+        decision: ProfileBindingDecision,
+        session: ProfileBindingSessionContext? = sessionPort.currentSession(),
+    ): Boolean {
+        val current = session ?: return false
+        return coordinator.onTvDecision(decision, current)
+    }
+
+    fun onHandoffStatus(
+        status: HandoffStatus,
+        session: ProfileBindingSessionContext? = sessionPort.currentSession(),
+    ): Boolean {
+        val current = session ?: return false
+        return coordinator.onHandoffStatus(status, current)
+    }
+
+    /** Generic adapter dispatch for already-decoded handoff/consent payloads. */
+    fun deliverMessage(
+        payload: Any,
+        session: ProfileBindingSessionContext? = sessionPort.currentSession(),
+    ): Boolean {
+        val current = session ?: return false
+        return when (payload) {
+            is ProfileBindingQuote -> coordinator.onQuote(payload, current)
+            is ProfileBindingDecision -> coordinator.onTvDecision(payload, current)
+            is HandoffStatus -> coordinator.onHandoffStatus(payload, current)
+            else -> false
+        }
+    }
+
+    /** Local phone consent prompt actions (explicit user Allow/Cancel only). */
+    fun onPhoneAllow(
+        requestId: String,
+        session: ProfileBindingSessionContext? = sessionPort.currentSession(),
+    ): Boolean {
+        val current = session ?: return false
+        return coordinator.onPhoneAllow(requestId, current)
+    }
+
+    fun onPhoneCancel(
+        requestId: String,
+        session: ProfileBindingSessionContext? = sessionPort.currentSession(),
+    ): Boolean {
+        val current = session ?: return false
+        return coordinator.onPhoneCancel(requestId, current)
+    }
+
+    fun onSessionChanged(session: ProfileBindingSessionContext?) {
+        coordinator.onSessionChanged(session)
+    }
+
+    fun onSessionDisconnected() {
+        coordinator.onSessionDisconnected()
+    }
+
+    /** Timer hook: resumes the 60 s consent core window or 10 s play-start timeout. */
+    fun checkTimeouts(nowMillis: Long = clockMillis()): Boolean =
+        coordinator.checkTimeouts(nowMillis)
+}

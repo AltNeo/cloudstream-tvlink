@@ -1,0 +1,581 @@
+package com.lagradost.cloudstream3.tvlink.handoff
+
+import com.lagradost.cloudstream3.lanlink.wire.Handoff
+import com.lagradost.cloudstream3.lanlink.wire.HandoffReason
+import com.lagradost.cloudstream3.lanlink.wire.HandoffState
+import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
+import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
+import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingQuote
+import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingRef
+import com.lagradost.cloudstream3.lanlink.wire.WireCodec
+import com.lagradost.cloudstream3.lanlink.wire.WireFormatException
+import com.lagradost.cloudstream3.tvlink.BindingConsentText
+import com.lagradost.cloudstream3.tvlink.PROFILE_BINDING_SAVE_FAILED
+import com.lagradost.cloudstream3.tvlink.ProfileBindingConsentUiState
+import com.lagradost.cloudstream3.tvlink.TvLinkProfileConsent
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+
+/** Injectable live-session snapshot port; real session owner supplies the current context. */
+interface HandoffSessionPort {
+    fun currentSession(): ProfileBindingSessionContext?
+}
+
+/** Outbound authenticated transport port. Consent messages + handoff share one session owner. */
+interface HandoffTransportPort : ProfileBindingTransport {
+    fun sendHandoff(handoff: Handoff): Boolean
+}
+
+/**
+ * Phone-side handoff state machine. Owns one active send operation at a time, correlates every
+ * status update with the UI [SendToTvRequest.operationId], drives real [TvLinkProfileConsent]
+ * explicit dual approval, and starts the 10 s play-start timeout only after the Handoff is handed
+ * to the transport. Raw media lives only in the pending in-memory mapping and is never logged.
+ */
+internal class HandoffCoordinator(
+    private val sessionPort: HandoffSessionPort,
+    private val transport: HandoffTransportPort,
+    private val consent: TvLinkProfileConsent,
+    private val newConsentRequestId: () -> String = { ProfileBindingStore.newBindingId() },
+    private val newHandoffId: () -> String = { ProfileBindingStore.newBindingId() },
+    private val clockMillis: () -> Long = { System.currentTimeMillis() },
+    private val playStartTimeoutMs: Long = PROFILE_PLAY_START_TIMEOUT_MS,
+) {
+    private class Pending(
+        val operationId: String,
+        val peerId: String,
+        val tvName: String,
+        val mapped: MappedHandoff,
+        val drops: List<DroppedSource>,
+        val startPositionMs: Long?,
+        val initialSession: ProfileBindingSessionContext,
+        val completion: CompletableDeferred<Unit>,
+        var consentRequestId: String? = null,
+        var handoffId: String? = null,
+        var sentSession: ProfileBindingSessionContext? = null,
+        var sentAtMillis: Long? = null,
+    )
+
+    private val lock = Any()
+    private val mutableStatus = MutableStateFlow(
+        TvHandoffUpdate(operationId = null, status = TvHandoffStatus.Idle),
+    )
+    val status: StateFlow<TvHandoffUpdate> = mutableStatus
+
+    private var currentOperationId: String? = null
+    private var pending: Pending? = null
+
+    /** Starts a new UI operation, cancelling any superseded pending/consent work without a late failure. */
+    fun begin(operationId: String) {
+        var old: Pending? = null
+        synchronized(lock) {
+            if (currentOperationId == operationId && pending == null) return
+            old = pending
+            pending = null
+            old?.completion?.complete(Unit)
+            currentOperationId = operationId
+        }
+        old?.let { cancelConsentFor(it) }
+    }
+
+    /** Publishes a pre-send failure tagged with [operationId] if it is still the current operation. */
+    fun reject(
+        operationId: String,
+        tvName: String,
+        failure: HandoffFailure,
+        detail: String? = null,
+        canPlayHere: Boolean = false,
+    ) {
+        val status = TvHandoffStatus.CantPlay(
+            tvName = tvName,
+            failure = failure,
+            detail = if (failure == HandoffFailure.PROFILE_MISMATCH) detail else null,
+            canPlayHere = canPlayHere && failure == HandoffFailure.DISCONNECTED,
+        )
+        synchronized(lock) {
+            if (currentOperationId != operationId) return
+            val p = pending
+            if (p != null && p.operationId == operationId) {
+                pending = null
+                p.completion.complete(Unit)
+            }
+            mutableStatus.value = TvHandoffUpdate(operationId, status)
+        }
+    }
+
+    /**
+     * Sends one already-mapped handoff after an existing binding check or explicit consent.
+     * Suspends until the Handoff is handed to the transport (or fails/declines/times out).
+     */
+    suspend fun send(
+        operationId: String,
+        peerId: String,
+        tvName: String,
+        mapped: MappedHandoff,
+        startPositionMs: Long?,
+    ) {
+        begin(operationId)
+        val session = sessionPort.currentSession()
+        val sessionFailure = validateSession(session, peerId)
+        if (sessionFailure != null) {
+            reject(
+                operationId = operationId,
+                tvName = tvName,
+                failure = sessionFailure,
+                canPlayHere = sessionFailure == HandoffFailure.DISCONNECTED,
+            )
+            return
+        }
+        val activeSession = session ?: return
+        val completion = CompletableDeferred<Unit>()
+        val drops = HandoffText.dropsOf(mapped.droppedBySource)
+        val active = Pending(
+            operationId = operationId,
+            peerId = peerId,
+            tvName = tvName,
+            mapped = mapped,
+            drops = drops,
+            startPositionMs = startPositionMs,
+            initialSession = activeSession,
+            completion = completion,
+        )
+        synchronized(lock) {
+            if (currentOperationId != operationId) {
+                completion.complete(Unit)
+                return
+            }
+            pending = active
+        }
+        publish(operationId, TvHandoffStatus.Sending(tvName, drops))
+
+        try {
+            val existingRef = consent.outgoingHandoffRef(activeSession)
+            if (existingRef != null) {
+                val gate = consent.authorizeExistingHandoff(existingRef, activeSession)
+                if (gate.approved) {
+                    sendHandoff(operationId, active, existingRef, activeSession)
+                    completion.await()
+                    return
+                }
+                if (gate.outcome == ProfileGateOutcome.profile_locked) {
+                    failPending(operationId, HandoffFailure.PHONE_PROFILE_LOCKED)
+                    return
+                }
+            }
+
+            val consentRequestId = newConsentRequestId()
+            synchronized(lock) {
+                if (pending !== active || currentOperationId != operationId) return
+                active.consentRequestId = consentRequestId
+            }
+            val started = consent.startPhoneConsent(
+                requestId = consentRequestId,
+                phoneProfile = activeSession.localProfile ?: return,
+                session = activeSession,
+            ) { approvedRequestId ->
+                onConsentApproved(operationId, approvedRequestId)
+            }
+            if (!started) {
+                val failure = if (activeSession.localProfile?.locked == true) {
+                    HandoffFailure.PHONE_PROFILE_LOCKED
+                } else if (isPinLockedState(consent.state.value)) {
+                    HandoffFailure.PHONE_PROFILE_LOCKED
+                } else {
+                    HandoffFailure.NOT_READY
+                }
+                failPending(operationId, failure)
+                return
+            }
+            completion.await()
+        } catch (cancel: CancellationException) {
+            cancelOperation(operationId)
+            throw cancel
+        }
+    }
+
+    fun onQuote(quote: ProfileBindingQuote, session: ProfileBindingSessionContext): Boolean {
+        val active: Pending
+        synchronized(lock) {
+            val p = pending ?: return false
+            if (p.consentRequestId != quote.requestId || p.sentAtMillis != null) return false
+            if (!matchesPendingSession(p, session)) return false
+            active = p
+        }
+        val accepted = consent.onQuote(quote, session)
+        if (!accepted) syncConsentFailure(active)
+        return accepted
+    }
+
+    fun onPhoneAllow(requestId: String, session: ProfileBindingSessionContext): Boolean {
+        val active: Pending
+        synchronized(lock) {
+            val p = pending ?: return false
+            if (p.consentRequestId != requestId || p.sentAtMillis != null) return false
+            if (!matchesPendingSession(p, session)) return false
+            active = p
+        }
+        val accepted = consent.onPhoneAllow(requestId, session)
+        if (!accepted) syncConsentFailure(active)
+        return accepted
+    }
+
+    fun onPhoneCancel(requestId: String, session: ProfileBindingSessionContext): Boolean {
+        val active: Pending
+        synchronized(lock) {
+            val p = pending ?: return false
+            if (p.consentRequestId != requestId || p.sentAtMillis != null) return false
+            if (!matchesPendingSession(p, session)) return false
+            active = p
+        }
+        val accepted = consent.onPhoneCancel(requestId, session)
+        if (!accepted) return false
+        finishPending(active.operationId) { TvHandoffStatus.Declined }
+        return true
+    }
+
+    fun onTvDecision(decision: ProfileBindingDecision, session: ProfileBindingSessionContext): Boolean {
+        val active: Pending
+        synchronized(lock) {
+            val p = pending ?: return false
+            if (p.consentRequestId != decision.requestId || p.sentAtMillis != null) return false
+            if (!matchesPendingSession(p, session)) return false
+            active = p
+        }
+        val accepted = consent.onTvDecision(decision, session)
+        if (!accepted) {
+            syncConsentFailure(active)
+            return false
+        }
+        if (!decision.approved) {
+            finishPending(active.operationId) { TvHandoffStatus.Declined }
+        }
+        return true
+    }
+
+    fun onHandoffStatus(status: HandoffStatus, session: ProfileBindingSessionContext): Boolean {
+        synchronized(lock) {
+            val p = pending ?: return false
+            p.sentAtMillis ?: return false
+            val handoffId = p.handoffId ?: return false
+            if (status.id != handoffId) return false
+            val sentSession = p.sentSession ?: return false
+            val current = sessionPort.currentSession() ?: return false
+            if (!sameSession(sentSession, session) || !sameSession(sentSession, current)) return false
+            val next = when (status.state) {
+                HandoffState.RECEIVED -> return true
+                HandoffState.STARTED -> TvHandoffStatus.Playing(p.tvName, p.drops)
+                HandoffState.REJECTED -> {
+                    val reason = status.reason ?: return false
+                    val failure = mapRejection(reason)
+                    val detail = if (failure == HandoffFailure.PROFILE_MISMATCH) {
+                        status.reasonDetail?.let { ProfileBindingBounds.safeReasonDetail(it) }
+                    } else {
+                        null
+                    }
+                    TvHandoffStatus.CantPlay(p.tvName, failure, detail = detail)
+                }
+            }
+            pending = null
+            p.completion.complete(Unit)
+            if (currentOperationId == p.operationId) {
+                mutableStatus.value = TvHandoffUpdate(p.operationId, next)
+            }
+        }
+        return true
+    }
+
+    fun onSessionChanged(session: ProfileBindingSessionContext?) {
+        var active: Pending? = null
+        var identityChanged = false
+        var outcome: TvHandoffStatus = TvHandoffStatus.Idle
+        synchronized(lock) {
+            val p = pending ?: run {
+                if (session == null) consent.onSessionDisconnected()
+                return
+            }
+            if (session != null && sameSession(p.initialSession, session)) return
+            active = p
+            pending = null
+            p.completion.complete(Unit)
+            identityChanged = session == null || !sameSessionIdentity(p.initialSession, session)
+            val profile = session?.localProfile
+            outcome = when {
+                identityChanged -> TvHandoffStatus.CantPlay(
+                    tvName = p.tvName,
+                    failure = HandoffFailure.DISCONNECTED,
+                    canPlayHere = true,
+                )
+                profile == null || profile.locked ->
+                    TvHandoffStatus.CantPlay(p.tvName, HandoffFailure.PHONE_PROFILE_LOCKED)
+                else -> TvHandoffStatus.Idle
+            }
+            if (currentOperationId == p.operationId) {
+                mutableStatus.value = TvHandoffUpdate(p.operationId, outcome)
+            }
+        }
+        if (identityChanged) {
+            consent.onSessionDisconnected()
+        } else if (session != null) {
+            consent.onLocalProfileChanged(session.authenticatedPeerId, session.localProfile)
+        }
+    }
+
+    fun onSessionDisconnected() = onSessionChanged(null)
+
+    /** Resumes consent timeout (60 s core) or play-start timeout (10 s from send), not both. */
+    fun checkTimeouts(nowMillis: Long = clockMillis()): Boolean {
+        val active: Pending
+        synchronized(lock) {
+            active = pending ?: run {
+                consent.checkTimeout(nowMillis)
+                return false
+            }
+        }
+        val sentAt = active.sentAtMillis
+        if (sentAt == null) {
+            if (active.consentRequestId != null && consent.checkTimeout(nowMillis)) {
+                failPending(active.operationId, HandoffFailure.CONSENT_TIMEOUT)
+                return true
+            }
+            return false
+        }
+        if (nowMillis - sentAt >= playStartTimeoutMs) {
+            failPending(active.operationId, HandoffFailure.TIMEOUT)
+            return true
+        }
+        return false
+    }
+
+    private fun onConsentApproved(operationId: String, approvedRequestId: String) {
+        val active: Pending
+        synchronized(lock) {
+            val p = pending ?: return
+            if (p.operationId != operationId || p.consentRequestId != approvedRequestId) return
+            if (p.sentAtMillis != null || p.handoffId != null) return
+            active = p
+        }
+        val current = sessionPort.currentSession()
+        if (current == null) {
+            failPending(operationId, HandoffFailure.DISCONNECTED, canPlayHere = true)
+            return
+        }
+        if (!sameSession(active.initialSession, current)) {
+            val locked = current.localProfile?.locked == true
+            if (locked) {
+                failPending(operationId, HandoffFailure.PHONE_PROFILE_LOCKED)
+            } else if (!sameSessionIdentity(active.initialSession, current)) {
+                failPending(operationId, HandoffFailure.DISCONNECTED, canPlayHere = true)
+            } else {
+                finishPending(operationId) { TvHandoffStatus.Idle }
+            }
+            return
+        }
+        if (current.localProfile?.locked == true) {
+            failPending(operationId, HandoffFailure.PHONE_PROFILE_LOCKED)
+            return
+        }
+        val ref = consent.outgoingHandoffRef(current)
+        if (ref == null) {
+            failPending(operationId, HandoffFailure.NOT_READY)
+            return
+        }
+        val gate = consent.authorizeExistingHandoff(ref, current)
+        if (!gate.approved) {
+            val failure = if (gate.outcome == ProfileGateOutcome.profile_locked) {
+                HandoffFailure.PHONE_PROFILE_LOCKED
+            } else {
+                HandoffFailure.NOT_READY
+            }
+            failPending(operationId, failure)
+            return
+        }
+        sendHandoff(operationId, active, ref, current)
+    }
+
+    private fun sendHandoff(
+        operationId: String,
+        active: Pending,
+        ref: ProfileBindingRef,
+        session: ProfileBindingSessionContext,
+    ) {
+        val handoffId = newHandoffId()
+        val handoff = Handoff(
+            id = handoffId,
+            leaseGen = 0L,
+            profile = ref,
+            header = active.mapped.header,
+            episode = active.mapped.episode,
+            siblings = null,
+            links = active.mapped.links,
+            subs = active.mapped.subs,
+            preferredLink = active.mapped.preferredLink,
+            startPositionMs = active.startPositionMs,
+        )
+        try {
+            WireCodec.encode(WireCodec.handoffEnvelope(handoff, sequence = 0L))
+        } catch (_: WireFormatException) {
+            failPending(operationId, HandoffFailure.UNSUPPORTED)
+            return
+        } catch (_: IllegalArgumentException) {
+            failPending(operationId, HandoffFailure.UNSUPPORTED)
+            return
+        }
+
+        synchronized(lock) {
+            if (pending !== active || currentOperationId != operationId || active.handoffId != null) return
+            active.handoffId = handoffId
+            active.sentSession = session
+            active.sentAtMillis = clockMillis()
+        }
+        val sent = try {
+            transport.sendHandoff(handoff)
+        } catch (cancel: CancellationException) {
+            cancelOperation(operationId)
+            throw cancel
+        } catch (_: Exception) {
+            false
+        }
+        if (!sent) {
+            failPending(operationId, HandoffFailure.DISCONNECTED, canPlayHere = true)
+            return
+        }
+        synchronized(lock) {
+            active.completion.complete(Unit)
+        }
+    }
+
+    private fun failPending(
+        operationId: String,
+        failure: HandoffFailure,
+        detail: String? = null,
+        canPlayHere: Boolean = false,
+    ) {
+        finishPending(operationId) { p ->
+            TvHandoffStatus.CantPlay(
+                tvName = p.tvName,
+                failure = failure,
+                detail = if (failure == HandoffFailure.PROFILE_MISMATCH) detail else null,
+                canPlayHere = canPlayHere && failure == HandoffFailure.DISCONNECTED,
+            )
+        }
+    }
+
+    private fun finishPending(
+        operationId: String,
+        build: (Pending) -> TvHandoffStatus,
+    ): Boolean {
+        synchronized(lock) {
+            val p = pending ?: return false
+            if (p.operationId != operationId) return false
+            pending = null
+            p.completion.complete(Unit)
+            if (currentOperationId == operationId) {
+                mutableStatus.value = TvHandoffUpdate(operationId, build(p))
+            }
+            return true
+        }
+    }
+
+    private fun syncConsentFailure(active: Pending) {
+        if (active.sentAtMillis != null) return
+        val state = consent.state.value as? ProfileBindingConsentUiState.Status ?: return
+        when (state.message) {
+            BindingConsentText.DECLINED -> finishPending(active.operationId) { TvHandoffStatus.Declined }
+            BindingConsentText.PIN_LOCKED ->
+                failPending(active.operationId, HandoffFailure.PHONE_PROFILE_LOCKED)
+            BindingConsentText.TIMED_OUT ->
+                failPending(active.operationId, HandoffFailure.CONSENT_TIMEOUT)
+            PROFILE_BINDING_SAVE_FAILED ->
+                failPending(active.operationId, HandoffFailure.NOT_READY)
+        }
+    }
+
+    private fun cancelOperation(operationId: String) {
+        var cancelled: Pending? = null
+        synchronized(lock) {
+            val p = pending ?: return
+            if (p.operationId != operationId) return
+            pending = null
+            p.completion.complete(Unit)
+            cancelled = p
+        }
+        cancelled?.let { p ->
+            if (p.sentAtMillis == null) cancelConsentFor(p)
+        }
+    }
+
+    private fun cancelConsentFor(p: Pending) {
+        val requestId = p.consentRequestId ?: return
+        if (p.sentAtMillis != null) return
+        val current = sessionPort.currentSession()
+        if (current != null && sameSession(p.initialSession, current)) {
+            if (!consent.onPhoneCancel(requestId, current)) {
+                consent.onLocalStateChanged(null)
+            }
+        } else {
+            consent.onLocalStateChanged(null)
+        }
+    }
+
+    private fun publish(operationId: String, status: TvHandoffStatus) {
+        synchronized(lock) {
+            if (currentOperationId != operationId) return
+            mutableStatus.value = TvHandoffUpdate(operationId, status)
+        }
+    }
+
+    private fun validateSession(
+        session: ProfileBindingSessionContext?,
+        peerId: String,
+    ): HandoffFailure? {
+        if (session == null) return HandoffFailure.DISCONNECTED
+        if (session.localProfile?.locked == true) return HandoffFailure.PHONE_PROFILE_LOCKED
+        if (session.localProfile == null) return HandoffFailure.DISCONNECTED
+        if (!session.isValid() ||
+            !session.authenticated ||
+            !session.pinned ||
+            !session.playGranted ||
+            session.authenticatedPeerId != peerId
+        ) {
+            return HandoffFailure.DISCONNECTED
+        }
+        if (!session.isConsentEligible()) return HandoffFailure.NOT_READY
+        return null
+    }
+
+    private fun matchesPendingSession(
+        pending: Pending,
+        session: ProfileBindingSessionContext,
+    ): Boolean {
+        if (!sameSession(pending.initialSession, session)) return false
+        val current = sessionPort.currentSession() ?: return false
+        return sameSession(pending.initialSession, current)
+    }
+
+    private fun sameSession(
+        a: ProfileBindingSessionContext,
+        b: ProfileBindingSessionContext,
+    ): Boolean = sameSessionIdentity(a, b) && a.localProfile == b.localProfile
+
+    private fun sameSessionIdentity(
+        a: ProfileBindingSessionContext,
+        b: ProfileBindingSessionContext,
+    ): Boolean =
+        a.authenticatedPeerId == b.authenticatedPeerId &&
+            a.localDeviceId == b.localDeviceId &&
+            a.sessionToken == b.sessionToken &&
+            a.sessionGeneration == b.sessionGeneration
+
+    private fun mapRejection(reason: HandoffReason): HandoffFailure = when (reason) {
+        HandoffReason.not_ready -> HandoffFailure.NOT_READY
+        HandoffReason.profile_locked -> HandoffFailure.PROFILE_LOCKED
+        HandoffReason.profile_mismatch -> HandoffFailure.PROFILE_MISMATCH
+        HandoffReason.unsupported -> HandoffFailure.UNSUPPORTED
+        HandoffReason.busy -> HandoffFailure.BUSY
+    }
+
+    private fun isPinLockedState(state: ProfileBindingConsentUiState): Boolean =
+        state is ProfileBindingConsentUiState.Status && state.message == BindingConsentText.PIN_LOCKED
+}
