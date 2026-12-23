@@ -509,6 +509,7 @@ internal class TvLinkReceiverSessionPort(
     }
 
     private fun runNavigate(effect: TvNavigate) {
+        val expectedProfile = contextsByOrigin[effect.origin]?.localProfile
         val acceptedFact = java.util.concurrent.atomic.AtomicBoolean(false)
         fun settle(outcome: TvNavigationOutcome) {
             refreshAllContexts()
@@ -531,7 +532,8 @@ internal class TvLinkReceiverSessionPort(
                     val snapshot = launcher.actorHostPort.captureSnapshot(effect.origin.peerId)
                     val token = tokens[effect.navRef]
                     if (snapshot == null || snapshot.kind != TvLaunchHostKind.MAIN || snapshot.authorization == null ||
-                        snapshot.profile?.locked != false ||
+                        snapshot.caller?.peerId != effect.origin.peerId || snapshot.caller?.hasPlayGrant != true ||
+                        expectedProfile == null || snapshot.profile != expectedProfile || snapshot.profile?.locked != false ||
                         snapshot.profile?.accountKeyIndex != effect.handoff.profile.tvAccountKeyIndex ||
                         !session.isLive() || !session.authorizePlay() || !lease.valid.get() || token == null) {
                         TvNavigationOutcome.NOT_RUN
