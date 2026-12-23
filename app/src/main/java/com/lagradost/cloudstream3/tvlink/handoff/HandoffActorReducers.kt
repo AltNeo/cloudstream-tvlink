@@ -779,7 +779,7 @@ internal data class TvConsentOperation(
     val tvName: String,
     val origin: ActorOrigin,
 )
-internal data class TvLaunchOperation(
+internal data class TvReducerLaunchOperation(
     val actorOpId: Long,
     val handoff: Handoff,
     val origin: ActorOrigin,
@@ -809,7 +809,7 @@ internal data class TvAwaitHandoff(
     val consentDeadlineMs: Long,
 ) : TvPhase
 internal data class TvLaunching(
-    val op: TvLaunchOperation,
+    val op: TvReducerLaunchOperation,
     val binding: ProfileBinding,
     val navRef: String,
     val launchDeadlineMs: Long,
@@ -820,7 +820,7 @@ internal data class TvLaunching(
 internal enum class TvEndReason { TIMEOUT, DISCONNECTED, PAUSE, PROFILE_LOCKED, PROFILE_MISMATCH, NOT_READY, FAILURE, DECLINED, CONSENT_TIMEOUT }
 internal enum class TokenInvalidationOutcome { WON, NAVIGATING }
 internal data class TvEnding(
-    val op: TvLaunchOperation,
+    val op: TvReducerLaunchOperation,
     val binding: ProfileBinding,
     val navRef: String,
     val reason: TvEndReason,
@@ -1125,7 +1125,7 @@ private class TvRun(initial: TvActorState) {
         }
         st = st.copy(
             phase = TvLaunching(
-                op = TvLaunchOperation(actorOpId, handoff, origin),
+                op = TvReducerLaunchOperation(actorOpId, handoff, origin),
                 binding = binding, navRef = navRef, launchDeadlineMs = at + PROFILE_PLAY_START_TIMEOUT_MS,
                 cacheDone = false, mainReady = mainReady, navigateEmitted = false,
             ),

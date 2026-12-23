@@ -48,7 +48,7 @@ class TvHandoffReducerTest {
     private fun consentOp(actorId: Long = 1L, request: String = requestId, c: TvHostContext = ctx()) =
         TvConsentOperation(actorId, request, offer(request), phoneProfile, tvProfile, "Living Room TV", c.origin())
     private fun launchOp(actorId: Long = 1L, h: Handoff = handoff(), c: TvHostContext = ctx()) =
-        TvLaunchOperation(actorId, h, c.origin())
+        TvReducerLaunchOperation(actorId, h, c.origin())
     private fun pending(kind: TvInFlight, bound: Long = 11_000L) = TvPendingEffect(kind, bound)
 
     private data class Fixture(val name: String, val state: TvActorState, val actorOpId: Long)
