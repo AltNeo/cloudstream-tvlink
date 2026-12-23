@@ -104,6 +104,7 @@ internal class TvLinkPhoneHandoff(
             preparing = true
             selectedPeer = peerId
             val ticket = ++preparationId
+            val issuedAt = clockMillis()
             val initialProfile = currentSession()?.localProfile
             val target = mutableTargets.value.firstOrNull { it.peerId == peerId }
             val name = target?.name?.takeIf { it.isNotBlank() } ?: "TV"
@@ -125,7 +126,7 @@ internal class TvLinkPhoneHandoff(
                 mappedRequests[request] = mapped
                 reduceAndApply(PhoneSend(request, name, peerId, HandoffText.dropsOf(mapped.droppedBySource),
                     targetReady = connected, targetPaired = freshTarget?.let { it.paired || it.ready } ?: false,
-                    origin = origin, actorOpId = 0L, at = clockMillis()))
+                    origin = origin, actorOpId = 0L, at = issuedAt))
             }, failed = { error ->
                 if (!preparing || ticket != preparationId) return@prepare
                 preparing = false
