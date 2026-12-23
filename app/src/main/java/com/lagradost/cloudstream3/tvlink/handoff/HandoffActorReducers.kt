@@ -1188,7 +1188,7 @@ private class TvRun(initial: TvActorState) {
     }
     private fun rejectUnlaunchedIfLive(op: TvReducerLaunchOperation, at: Long) {
         val ctx = st.ctx
-        if (ctx != null && ctx.origin() == op.origin && isLiveEligible(ctx.session)) {
+        if (ctx != null && ctx.origin() == op.origin && ctx.session.pinned && ctx.session.authenticated) {
             reject(op.origin, op.actorOpId, op.handoff.id, HandoffReason.not_ready, null, at)
         }
     }
@@ -1517,8 +1517,9 @@ private class TvRun(initial: TvActorState) {
                 }
             } else {
                 clearNav(opOrigin, opId, navRef, discardTemp = true, at = event.at)
-                val handoff = if (phase is TvLaunching) phase.op.handoff else (phase as TvEnding).op.handoff
-                st = st.copy(phase = TvFailed(handoff.id, opOrigin, opId, HandoffFailure.NOT_READY, navRefCleared = true), inFlight = emptyMap())
+                val launchOp = if (phase is TvLaunching) phase.op else (phase as TvEnding).op
+                st = st.copy(phase = TvFailed(launchOp.handoff.id, opOrigin, opId, HandoffFailure.NOT_READY, navRefCleared = true), inFlight = emptyMap())
+                rejectUnlaunchedIfLive(launchOp, event.at)
             }
             return this
         }
