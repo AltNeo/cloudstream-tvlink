@@ -240,37 +240,38 @@ class ProductionHandoffLoopbackTest {
         val tvObserved = observeTvLinkState(tvStateStore)
         val phoneDeviceId = hex(phoneStateStore.localKeyId())
         val tvDeviceId = hex(tvStateStore.localKeyId())
+        val reconnectHandshakeEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseReconnectHandshake = java.util.concurrent.CountDownLatch(1)
+        val reconnectHandshakeArmed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val reconnectHandshakeUsed = java.util.concurrent.atomic.AtomicBoolean(false)
         val tvNoise = object : TvLinkReceiverNoise {
             override fun createHandshake(
                 protocolName: String,
                 role: NoiseRole,
                 prologue: ByteArray,
                 preSharedKeys: List<ByteArray>,
-            ): NoiseHandshake = requireNotNull(
-                tvStateStore.createReceiverHandshake(protocolName, role, prologue, preSharedKeys),
-            )
-        }
-        val reconnectHandshakeEntered = java.util.concurrent.CountDownLatch(1)
-        val releaseReconnectHandshake = java.util.concurrent.CountDownLatch(1)
-        val reconnectHandshakeArmed = java.util.concurrent.atomic.AtomicBoolean(false)
-        val reconnectHandshakeUsed = java.util.concurrent.atomic.AtomicBoolean(false)
-        val phoneNoise = object : TvLinkReceiverNoise {
-            override fun createHandshake(
-                protocolName: String,
-                role: NoiseRole,
-                prologue: ByteArray,
-                preSharedKeys: List<ByteArray>,
             ): NoiseHandshake {
-                if (reconnectHandshakeArmed.get() &&
+                if (reconnectHandshakeArmed.get() && role == NoiseRole.RESPONDER &&
+                    protocolName == TvLinkReceiverRuntime.RECONNECT_PROTOCOL &&
                     reconnectHandshakeUsed.compareAndSet(false, true)
                 ) {
                     reconnectHandshakeEntered.countDown()
                     releaseReconnectHandshake.await(5, TimeUnit.SECONDS)
                 }
                 return requireNotNull(
-                    phoneStateStore.createReceiverHandshake(protocolName, role, prologue, preSharedKeys),
+                    tvStateStore.createReceiverHandshake(protocolName, role, prologue, preSharedKeys),
                 )
             }
+        }
+        val phoneNoise = object : TvLinkReceiverNoise {
+            override fun createHandshake(
+                protocolName: String,
+                role: NoiseRole,
+                prologue: ByteArray,
+                preSharedKeys: List<ByteArray>,
+            ): NoiseHandshake = requireNotNull(
+                phoneStateStore.createReceiverHandshake(protocolName, role, prologue, preSharedKeys),
+            )
         }
         val tvBindingStore = ProfileBindingStore(File(folder.root, "tv-bindings"))
         val phoneBindingStore = ProfileBindingStore(File(folder.root, "phone-bindings"))
@@ -516,6 +517,10 @@ class ProductionHandoffLoopbackTest {
                 val stateField = TvLinkPhoneHandoff::class.java.getDeclaredField("state").apply { isAccessible = true }
                 val coreField = TvLinkPhoneHandoff::class.java.getDeclaredField("core").apply { isAccessible = true }
                 val connectingState = stateField.get(wiring.backend) as PhoneActorState
+                assertTrue(
+                    "before old close phase=${connectingState.phase.javaClass.simpleName} failure=${(connectingState.status as? TvHandoffStatus.CantPlay)?.failure}",
+                    connectingState.phase is PhoneConnecting,
+                )
                 val connecting = connectingState.phase as PhoneConnecting
                 assertEquals("op-e2e-direct", connecting.op.uiOperationId)
                 val connectingOpId = connecting.op.actorOpId
@@ -530,6 +535,10 @@ class ProductionHandoffLoopbackTest {
                     oldCloseProcessed.await(5, TimeUnit.SECONDS),
                 )
                 val afterClose = stateField.get(wiring.backend) as PhoneActorState
+                assertTrue(
+                    "after old close phase=${afterClose.phase.javaClass.simpleName} failure=${(afterClose.status as? TvHandoffStatus.CantPlay)?.failure}",
+                    afterClose.phase is PhoneConnecting,
+                )
                 val preserved = afterClose.phase as PhoneConnecting
                 assertEquals(connectingOpId, preserved.op.actorOpId)
                 assertEquals("op-e2e-direct", preserved.op.uiOperationId)
