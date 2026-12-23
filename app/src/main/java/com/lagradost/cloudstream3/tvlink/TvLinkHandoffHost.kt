@@ -14,6 +14,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -177,6 +178,29 @@ internal fun shouldClearOnSessionEnd(state: com.lagradost.cloudstream3.tvlink.ha
     }
 }
 
+/**
+ * Tells the runtime when what the host can show changes (lifecycle, account, authorization), so a pending
+ * prompt that is no longer visible is hidden/failed by the runtime rather than left waiting. Fires only on
+ * a real change of (resumed, eligible); a rejected or failing notify is logged safely (operation + class).
+ */
+internal class HostStateNotifier(private val notify: () -> Boolean) {
+    private var last: Pair<Boolean, Boolean>? = null
+
+    fun onChanged(resumed: Boolean, eligible: Boolean) {
+        val now = resumed to eligible
+        if (now == last) return
+        last = now
+        try {
+            if (!notify()) TvLinkLog.log("consent-host op=hostStateChanged error=NotAccepted")
+        } catch (error: Throwable) {
+            logHostFailure("hostStateChanged", error)
+        }
+    }
+}
+
+/** How often the TV host re-reads non-observable eligibility (account, authorization) while mounted. */
+internal const val ELIGIBILITY_POLL_MILLIS = 500L
+
 /** Adds [action] unless one is already registered; returns whether it was added. */
 internal fun registerOnce(actions: MutableList<VideoClickAction>, action: SendToTvAction): Boolean =
     synchronized(actions) {
@@ -210,7 +234,20 @@ internal fun TvLinkHandoffHostContent(
     val revision by (port?.revision ?: IDLE_REVISION).collectAsState()
     val consentState = remember(rawState, revision, port) { port?.visible(rawState) ?: rawState }
     val uiRole = if (role == TvLinkUiRole.TV) BindingConsentRole.TV else BindingConsentRole.PHONE
-    val eligible = if (role == TvLinkUiRole.TV) TvLink.consentUiEligible(activity) else resumed
+    // Account/authorization are not observable: re-read them while mounted so visibility is never stale.
+    var tvEligible by remember { mutableStateOf(role == TvLinkUiRole.TV && TvLink.consentUiEligible(activity)) }
+    if (role == TvLinkUiRole.TV) {
+        val notifier = remember { HostStateNotifier { TvLink.queueReceiverConsentHostStateChanged() } }
+        LaunchedEffect(activity) {
+            while (true) {
+                tvEligible = TvLink.consentUiEligible(activity)
+                delay(ELIGIBILITY_POLL_MILLIS)
+            }
+        }
+        LaunchedEffect(resumed, tvEligible) { notifier.onChanged(resumed, tvEligible) }
+        DisposableEffect(activity) { onDispose { notifier.onChanged(resumed = false, eligible = false) } }
+    }
+    val eligible = if (role == TvLinkUiRole.TV) tvEligible && resumed else resumed
     val prompt = consentPromptToShow(consentState, uiRole, resumed, eligible)
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -381,10 +418,9 @@ internal object TvLinkHandoffHost {
 
     /** Explicit "Play here": replays the held, already-resolved links in the in-app player. */
     private fun playHereLocally(request: SendToTvRequest) {
-        val activity = CommonActivity.activity as? FragmentActivity ?: return
-        val navHost = activity.supportFragmentManager.findFragmentById(R.id.nav_host_fragment)
-            as? NavHostFragment ?: return
-        try {
+        val activity = CommonActivity.activity as? FragmentActivity
+        val navHost = activity?.supportFragmentManager?.findFragmentById(R.id.nav_host_fragment) as? NavHostFragment
+        val started = navHost != null && try {
             navHost.navController.navigate(
                 R.id.global_to_navigation_player,
                 GeneratorPlayer.newInstance(
@@ -393,11 +429,20 @@ internal object TvLinkHandoffHost {
                 ),
                 NavOptions.Builder().setPopUpTo(R.id.navigation_player, inclusive = true, saveState = false).build(),
             )
+            true
         } catch (error: Exception) {
-            logHostFailure("playHere", error) // host going away; the user can tap Send to TV again
+            logHostFailure("playHere", error)
+            false
+        }
+        if (!started) {
+            if (navHost == null) TvLinkLog.log("consent-host op=playHere error=NoNavHost")
+            // The card is already cleared; say plainly that nothing started.
+            activity?.let { android.widget.Toast.makeText(it.applicationContext, PLAY_HERE_FAILED, android.widget.Toast.LENGTH_LONG).show() }
         }
     }
 }
+
+internal const val PLAY_HERE_FAILED = "Couldn't play here"
 
 /** Request id of the pending Prompt, if any. */
 internal fun ProfileBindingConsentUiState.pendingRequestId(): String? =

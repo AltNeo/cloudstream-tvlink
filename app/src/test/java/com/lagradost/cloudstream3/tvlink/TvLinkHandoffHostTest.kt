@@ -254,4 +254,24 @@ class TvLinkHandoffHostTest {
             lastOp = request.operationId
         }
     }
+
+    @Test
+    fun host_state_notifier_fires_only_on_real_change() {
+        var calls = 0
+        val n = HostStateNotifier { calls++; true }
+        n.onChanged(true, true); n.onChanged(true, true)
+        assertEquals(1, calls)
+        n.onChanged(false, true); n.onChanged(false, false); n.onChanged(true, true)
+        assertEquals(4, calls)
+    }
+
+    @Test
+    fun host_state_notifier_logs_rejection_and_failure_safely() = withLog { log ->
+        HostStateNotifier { false }.onChanged(true, true)
+        HostStateNotifier { throw IllegalStateException("secret") }.onChanged(true, true)
+        assertEquals(
+            listOf("consent-host op=hostStateChanged error=NotAccepted", "consent-host op=hostStateChanged error=IllegalStateException"),
+            log,
+        )
+    }
 }
