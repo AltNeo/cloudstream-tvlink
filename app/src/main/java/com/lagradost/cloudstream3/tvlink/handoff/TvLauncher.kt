@@ -11,11 +11,55 @@ import com.lagradost.cloudstream3.tvlink.TvLaunchSession
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+
+/**
+ * One TV launch, ended exactly once. Navigation may begin only while the op is still live, and the
+ * navigation critical section is short and synchronous (no await/disk/network), so a deadline that
+ * loses the race waits at most [SETTLE_WAIT_MS] for its result instead of deferring indefinitely.
+ */
+class TvLaunchOperation {
+    private val state = AtomicInteger(LIVE)
+    private val settled = CountDownLatch(1)
+
+    @Volatile
+    var accepted: Boolean = false
+        private set
+
+    /** Main-thread critical section entry; false when the op already ended. */
+    fun beginNavigation(): Boolean = state.compareAndSet(LIVE, NAVIGATING)
+
+    fun settle(navigationAccepted: Boolean) {
+        accepted = navigationAccepted
+        settled.countDown()
+    }
+
+    /** Deadline/disconnect/failure end: true when no navigation had begun, so it can never start. */
+    fun end(): Boolean = state.compareAndSet(LIVE, ENDED)
+
+    /** After a lost [end] race: waits briefly for the in-flight navigation result. */
+    fun awaitSettled(): Boolean {
+        settled.await(SETTLE_WAIT_MS, TimeUnit.MILLISECONDS)
+        return accepted
+    }
+
+    private companion object {
+        const val LIVE = 0
+        const val NAVIGATING = 1
+        const val ENDED = 2
+        const val SETTLE_WAIT_MS = 250L
+    }
+}
 
 /** Mapper-ready launch request; all links/subtitles are already portable app types. */
 data class TvLaunchRequest(
@@ -28,6 +72,7 @@ data class TvLaunchRequest(
     val preferredLink: Int? = null,
     val session: TvLaunchSession,
     val authenticatedPeerId: String,
+    val operation: TvLaunchOperation = TvLaunchOperation(),
 ) {
     override fun toString(): String =
         "TvLaunchRequest(handoffIdPresent=${handoffId.isNotBlank()}, episodeId=${episode.id}, " +
@@ -124,9 +169,11 @@ class TvLauncher(
                 return rejected(request, HandoffReason.not_ready)
             }
 
+            currentCoroutineContext().ensureActive()
             val created = generatorFactory(request)
             generator = created
             val cacheResult = headerCacheWriter.write(request.header)
+            currentCoroutineContext().ensureActive()
             if (!cacheResult.ready) {
                 return rejected(request, HandoffReason.not_ready)
             }
@@ -147,13 +194,19 @@ class TvLauncher(
             }
 
             var navigated = false
-            withContext(mainDispatcher) {
-                navigated = hostPort.navigateToPlayer(
-                    rechecked,
-                    created,
-                    request.session,
-                ) {
-                    started.set(true)
+            withContext(NonCancellable + mainDispatcher) {
+                // Short synchronous critical section: an ended op can never navigate.
+                if (!request.operation.beginNavigation()) return@withContext
+                try {
+                    navigated = hostPort.navigateToPlayer(
+                        rechecked,
+                        created,
+                        request.session,
+                    ) {
+                        started.set(true)
+                    }
+                } finally {
+                    request.operation.settle(navigated)
                 }
             }
             if (!navigated) {

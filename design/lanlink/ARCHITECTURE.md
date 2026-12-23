@@ -53,7 +53,7 @@ app/src/main/java/com/lagradost/cloudstream3/tvlink/   (NEW package, Android glu
 | H1 | `settings.gradle.kts` | `include(":lanlink")` | 1 |
 | H2 | `app/build.gradle.kts` | `implementation(project(":lanlink"))`. One `androidTestImplementation` line allowed if needed for the driver | 1–2 |
 | H3 | `app/src/main/java/com/lagradost/cloudstream3/MainActivity.kt` `onCreate` | `TvLink.attach(this)` — registers action, lifecycle callbacks, injects media bar into existing `cast_mini_controller_holder`, starts FGS when foreground | 2 incl. import |
-| H4 | `app/src/main/java/com/lagradost/cloudstream3/ui/player/GeneratorPlayer.kt` | one `internal val remotePort: PlayerRemotePort` object (fenced `// region TvLink`), delegating to existing private `loadLink`, `setSubtitles`, `sortLinks`, `shownTimestamp`, current selections | ~13 incl. import |
+| H4 | `app/src/main/java/com/lagradost/cloudstream3/ui/player/GeneratorPlayer.kt` | one `internal val remotePort: PlayerRemotePort` object (fenced `// region TvLink`), delegating to existing private `loadLink`, `setSubtitles`, `sortLinks`, `shownTimestamp`, current selections; plus one fenced companion `discardUnconsumed(args)` that removes only the exact failed-navigation generator registration | ~20 incl. import |
 | H5 | `app/src/main/java/com/lagradost/cloudstream3/ui/settings/SettingsFragmentScreen.kt` | one category row launching `TvLinkSettingsActivity` (no nav-graph / `updateNavBar` change) | ~9 incl. import |
 | H6 | `app/src/main/AndroidManifest.xml` | service (`foregroundServiceType="connectedDevice"`), activity, `FOREGROUND_SERVICE_CONNECTED_DEVICE`, `CHANGE_NETWORK_STATE`, `CHANGE_WIFI_MULTICAST_STATE` | ~8 |
 

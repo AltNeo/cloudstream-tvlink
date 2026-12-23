@@ -146,19 +146,25 @@ internal class TvLinkLaunchHost(
             val activity = mainSnapshot.instance as? FragmentActivity ?: return@withLive false
             val navHost = activity.supportFragmentManager.findFragmentById(R.id.nav_host_fragment)
                 as? NavHostFragment ?: return@withLive false
+            var args: android.os.Bundle? = null
+            var accepted = false
             try {
+                args = GeneratorPlayer.newInstance(generator, 0)
                 navHost.navController.navigate(
                     R.id.global_to_navigation_player,
-                    GeneratorPlayer.newInstance(generator, 0),
+                    args,
                     playerNavOptions,
                 )
-                val accepted =
+                accepted =
                     navHost.navController.currentDestination?.id == R.id.navigation_player
                 if (accepted) onAccepted()
-                accepted
-            } catch (_: Exception) {
-                false
+            } catch (error: Exception) {
+                TvLinkFailureLog.log("tv-navigate", error)
+            } finally {
+                // Release exactly this registration if navigation was refused or threw.
+                if (!accepted) GeneratorPlayer.discardUnconsumed(args)
             }
+            accepted
         } ?: false
     }
 

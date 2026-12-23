@@ -36,10 +36,11 @@ internal class TvLinkPhoneHandoff(
     private val headerCache: HeaderCachePort,
     private val capabilities: ProviderCapabilityLookup,
     bindingStore: ProfileBindingStore,
-    private val clockMillis: () -> Long = { System.currentTimeMillis() },
+    private val clockMillis: () -> Long = { System.nanoTime() / 1_000_000L },
     newConsentRequestId: () -> String = { ProfileBindingStore.newBindingId() },
     newHandoffId: () -> String = { ProfileBindingStore.newBindingId() },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    effects: java.util.concurrent.Executor = boundedEffectExecutor(),
 ) : TvLinkHandoffBackend {
     private val transportRouter = HandoffTransportRouter(transport)
     private val profileConsent = TvLinkProfileConsent(
@@ -57,6 +58,7 @@ internal class TvLinkPhoneHandoff(
         newConsentRequestId = newConsentRequestId,
         newHandoffId = newHandoffId,
         clockMillis = clockMillis,
+        effects = effects,
     )
     private val mutableTargets = MutableStateFlow<List<TvTarget>>(emptyList())
     override val targets: StateFlow<List<TvTarget>> = mutableTargets
@@ -94,8 +96,6 @@ internal class TvLinkPhoneHandoff(
         // Claim/invalidate synchronously before any async header-cache or mapper I/O.
         val operationToken = coordinator.begin(operationId)
         withContext(ioDispatcher) {
-            // Deferred superseded-consent cancellation runs on IO, never on the caller thread.
-            coordinator.cancelSuperseded()
             currentCoroutineContext().ensureActive()
             if (!isSendable(peerId)) {
                 coordinator.reject(
@@ -255,22 +255,8 @@ internal class TvLinkPhoneHandoff(
         else -> false
     }
 
-    /** Local phone consent prompt actions (explicit user Allow/Cancel only). */
-    fun onPhoneAllow(
-        requestId: String,
-        session: ProfileBindingSessionContext? = sessionPort.currentSession(),
-    ): Boolean {
-        val current = session ?: return false
-        return coordinator.onPhoneAllow(requestId, current)
-    }
-
-    fun onPhoneCancel(
-        requestId: String,
-        session: ProfileBindingSessionContext? = sessionPort.currentSession(),
-    ): Boolean {
-        val current = session ?: return false
-        return coordinator.onPhoneCancel(requestId, current)
-    }
+    /** Owner of the phone prompt being shown; the UI captures it once and then acts only through it. */
+    fun promptOwner(requestId: String): PhoneOperation? = coordinator.promptOwner(requestId)
 
     fun onSessionChanged(session: ProfileBindingSessionContext?) {
         coordinator.onSessionChanged(session)

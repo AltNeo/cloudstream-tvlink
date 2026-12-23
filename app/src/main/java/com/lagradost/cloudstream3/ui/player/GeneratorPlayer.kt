@@ -170,6 +170,13 @@ class GeneratorPlayer : FullScreenPlayer() {
             }
         }
 
+        // region TvLink
+        /** Removes only the generator registered in [args] by a failed navigation; never clears others. */
+        internal fun discardUnconsumed(args: Bundle?) {
+            args?.getString("uuid")?.let { generators.remove(it) }
+        }
+        // endregion TvLink
+
         val subsProviders = subtitleProviders
         val subsProvidersIsActive
             get() = subsProviders.isNotEmpty()

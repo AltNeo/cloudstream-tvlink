@@ -66,6 +66,19 @@ internal interface ConsentUiPort {
     fun promptRendered(requestId: String, resumed: Boolean)
     fun allow(requestId: String)
     fun cancel(requestId: String)
+
+    /**
+     * Binds the displayed prompt to its exact owner once, when it is shown. The UI then acts only
+     * through the returned handle; null means no live owner, so nothing can be acted on.
+     */
+    fun bind(requestId: String): ConsentHandle?
+}
+
+/** Owner-bound UI handle: never re-resolves an owner by request id at call time. */
+internal interface ConsentHandle {
+    fun rendered(resumed: Boolean)
+    fun allow()
+    fun cancel()
 }
 
 /**
@@ -95,14 +108,28 @@ internal class ExecutorConsentPort<O : Any>(
         return if (dismissed.contains(owner)) ProfileBindingConsentUiState.Idle else raw
     }
 
-    override fun promptRendered(requestId: String, resumed: Boolean) =
-        queue("promptRendered", requestId) { onRendered(it, resumed) }
+    override fun promptRendered(requestId: String, resumed: Boolean) {
+        bind(requestId)?.rendered(resumed)
+    }
 
-    override fun allow(requestId: String) = queue("allow", requestId) { onAllow(it) }
-    override fun cancel(requestId: String) = queue("cancel", requestId) { onCancel(it) }
+    override fun allow(requestId: String) {
+        bind(requestId)?.allow()
+    }
 
-    private fun queue(operation: String, requestId: String, action: (O) -> Unit) {
-        val owner = ownerOf(requestId) ?: return // stale: prompt already replaced or gone
+    override fun cancel(requestId: String) {
+        bind(requestId)?.cancel()
+    }
+
+    override fun bind(requestId: String): ConsentHandle? {
+        val owner = ownerOf(requestId) ?: return null // stale: prompt already replaced or gone
+        return object : ConsentHandle {
+            override fun rendered(resumed: Boolean) = queue("promptRendered", owner) { onRendered(it, resumed) }
+            override fun allow() = queue("allow", owner) { onAllow(it) }
+            override fun cancel() = queue("cancel", owner) { onCancel(it) }
+        }
+    }
+
+    private fun queue(operation: String, owner: O, action: (O) -> Unit) {
         try {
             executor.execute {
                 try {
@@ -189,9 +216,13 @@ internal class HostStateNotifier(private val notify: () -> Boolean) {
     fun onChanged(resumed: Boolean, eligible: Boolean) {
         val now = resumed to eligible
         if (now == last) return
-        last = now
+        // Remember the state only once the runtime accepted it, so a failed notify is retried.
         try {
-            if (!notify()) TvLinkLog.log("consent-host op=hostStateChanged error=NotAccepted")
+            if (notify()) {
+                last = now
+            } else {
+                TvLinkLog.log("consent-host op=hostStateChanged error=NotAccepted")
+            }
         } catch (error: Throwable) {
             logHostFailure("hostStateChanged", error)
         }
@@ -269,18 +300,20 @@ internal fun TvLinkHandoffHostContent(
 @Composable
 private fun ConsentLayer(prompt: BindingConsentPrompt, port: ConsentUiPort, resumed: Boolean) {
     var laidOut by remember(prompt.requestId) { mutableStateOf(false) }
+    // Bound once when this prompt is shown; later taps never re-resolve an owner by request id.
+    val handle = remember(prompt.requestId, port) { port.bind(prompt.requestId) }
     // Report "rendered" only after the owned prompt is laid out AND the host is RESUMED.
     LaunchedEffect(prompt.requestId, laidOut, resumed) {
-        renderReport(laidOut, resumed)?.let { port.promptRendered(prompt.requestId, it) }
+        renderReport(laidOut, resumed)?.let { handle?.rendered(it) }
     }
     DisposableEffect(prompt.requestId) {
-        onDispose { port.promptRendered(prompt.requestId, false) }
+        onDispose { handle?.rendered(false) }
     }
     Box(modifier = Modifier.fillMaxSize().onGloballyPositioned { laidOut = true }) {
         TvLinkBindingConsent(
             prompt = prompt,
-            onAllow = port::allow,
-            onCancel = port::cancel,
+            onAllow = { handle?.allow() },
+            onCancel = { handle?.cancel() },
         )
     }
 }
@@ -317,8 +350,10 @@ internal object TvLinkHandoffHost {
             onAllow = { owner -> TvLink.tvConsentActions()?.tvOk(owner) },
             onCancel = { owner -> TvLink.tvConsentActions()?.tvCancel(owner) },
             // Allow/Cancel could not run: best-effort cancel of the exact owner so the runtime does not wait.
-            onFailed = { owner, op ->
-                if (op != "cancel") TvLink.tvConsentActions()?.tvCancel(owner)
+            onFailed = { owner, _ ->
+                if (TvLink.tvConsentActions()?.tvCancel(owner) != true) {
+                    TvLinkLog.log("consent-host op=cleanupTvCancel error=NotAccepted")
+                }
             },
         )
     }
@@ -394,12 +429,13 @@ internal object TvLinkHandoffHost {
                 ExecutorConsentPort(
                     state = b.consentState,
                     executor = consentExecutor,
-                    ownerOf = { id -> id.takeIf { b.consentState.value.pendingRequestId() == it } },
-                    onAllow = { id -> b.onPhoneAllow(id) },
-                    onCancel = { id -> b.onPhoneCancel(id) },
-                    // Consent could not complete: cancel it on the IO scope and clear any Sending card.
-                    onFailed = { id, op ->
-                        if (op != "cancel") TvLink.queuePhoneConsentCancel(id)
+                    ownerOf = { id -> b.promptOwner(id) },
+                    onAllow = { op -> op.allow() },
+                    onCancel = { op -> op.cancel() },
+                    // Callback failed (also a failed cancel): always end the exact operation once,
+                    // log a refused cleanup, and clear any Sending card.
+                    onFailed = { op, _ ->
+                        if (!op.cancel()) TvLinkLog.log("consent-host op=cleanupPhoneCancel error=NotAccepted")
                         appScope.launch { controller.clear() }
                     },
                 )
@@ -420,19 +456,29 @@ internal object TvLinkHandoffHost {
     private fun playHereLocally(request: SendToTvRequest) {
         val activity = CommonActivity.activity as? FragmentActivity
         val navHost = activity?.supportFragmentManager?.findFragmentById(R.id.nav_host_fragment) as? NavHostFragment
-        val started = navHost != null && try {
-            navHost.navController.navigate(
-                R.id.global_to_navigation_player,
-                GeneratorPlayer.newInstance(
-                    RemoteLinkGenerator(listOf(request.episode), request.links, request.subtitles),
-                    0,
-                ),
-                NavOptions.Builder().setPopUpTo(R.id.navigation_player, inclusive = true, saveState = false).build(),
-            )
-            true
+        var generator: RemoteLinkGenerator? = null
+        var args: android.os.Bundle? = null
+        var started = false
+        try {
+            if (navHost != null) {
+                // Generator exists only for this explicit tap; the finally always releases it unless
+                // navigation was accepted (the player then owns it).
+                generator = RemoteLinkGenerator(listOf(request.episode), request.links, request.subtitles)
+                args = GeneratorPlayer.newInstance(generator, 0)
+                navHost.navController.navigate(
+                    R.id.global_to_navigation_player,
+                    args,
+                    NavOptions.Builder().setPopUpTo(R.id.navigation_player, inclusive = true, saveState = false).build(),
+                )
+                started = navHost.navController.currentDestination?.id == R.id.navigation_player
+            }
         } catch (error: Exception) {
             logHostFailure("playHere", error)
-            false
+        } finally {
+            if (!started) {
+                GeneratorPlayer.discardUnconsumed(args)
+                PlayerRemotePort.clearForcedInitialLink(generator)
+            }
         }
         if (!started) {
             if (navHost == null) TvLinkLog.log("consent-host op=playHere error=NoNavHost")

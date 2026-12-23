@@ -110,28 +110,6 @@ internal object TvLink {
 
     internal fun currentPhoneHandoff(): TvLinkPhoneHandoff? = phoneHandoffBackend
 
-    /** Queue phone consent Allow on the IO owner; fresh session context is read by backend. */
-    internal fun queuePhoneConsentAllow(requestId: String): Boolean {
-        val backend = phoneHandoffBackend ?: return false
-        return try {
-            ioScope.launch { backend.onPhoneAllow(requestId) }
-            true
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
-    /** Queue phone consent Cancel on the IO owner. */
-    internal fun queuePhoneConsentCancel(requestId: String): Boolean {
-        val backend = phoneHandoffBackend ?: return false
-        return try {
-            ioScope.launch { backend.onPhoneCancel(requestId) }
-            true
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
     /** Real TV consent host port for the future UI host (Sonnet 7ff). */
     internal fun receiverConsentPort(): TvLinkReceiverSessionPort? =
         receiverSessionPort as? TvLinkReceiverSessionPort

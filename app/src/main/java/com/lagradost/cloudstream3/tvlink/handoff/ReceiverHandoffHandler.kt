@@ -8,6 +8,10 @@ import com.lagradost.cloudstream3.lanlink.wire.HandoffValidation
 import com.lagradost.cloudstream3.lanlink.wire.WireFormatException
 import com.lagradost.cloudstream3.tvlink.TvLaunchSession
 import com.lagradost.cloudstream3.tvlink.TvLinkFailureLog
+import com.lagradost.cloudstream3.tvlink.TvLinkLog
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withTimeout
 
 /** Per-live-connection receiver authorization/session handle used by the handoff handler. */
 interface ReceiverHandoffSession : TvLaunchSession {
@@ -29,6 +33,7 @@ interface ReceiverHandoffSession : TvLaunchSession {
 class ReceiverHandoffHandler(
     private val launcher: TvLauncher,
     private val playbackMapper: suspend (Handoff) -> MappedWirePlayback = { WirePlaybackMapper.map(it) },
+    private val launchTimeoutMs: Long = LAUNCH_TIMEOUT_MS,
 ) {
     private val lock = Any()
     private val recentIds = LinkedHashSet<String>()
@@ -53,12 +58,38 @@ class ReceiverHandoffHandler(
         if (!session.sendStatus(HandoffStatus(handoff.id, HandoffState.RECEIVED))) {
             return false
         }
+        // launch10s starts at validated acceptance and covers mapping, cache, Transitioning and navigation.
+        val operation = TvLaunchOperation()
+        val result = try {
+            withTimeout(launchTimeoutMs) { launchValidated(handoff, session, operation) }
+        } catch (_: TimeoutCancellationException) {
+            if (operation.end()) {
+                TvLinkLog.log("op=handoff-launch class=Timeout")
+                TvLaunchResult.Rejected(handoff.id, HandoffReason.not_ready)
+            } else if (operation.awaitSettled()) {
+                TvLaunchResult.Started(handoff.id, 0)
+            } else {
+                TvLaunchResult.Rejected(handoff.id, HandoffReason.not_ready)
+            }
+        } catch (cancel: CancellationException) {
+            operation.end()
+            throw cancel
+        }
+        return report(handoff, session, result)
+    }
+
+    private suspend fun launchValidated(
+        handoff: Handoff,
+        session: ReceiverHandoffSession,
+        operation: TvLaunchOperation,
+    ): TvLaunchResult {
         val mapped = try {
             playbackMapper(handoff)
+        } catch (cancel: CancellationException) {
+            throw cancel
         } catch (error: Throwable) {
             TvLinkFailureLog.log("handoff-playback-map", error)
-            sendRejectedIfLive(session, handoff.id, HandoffReason.unsupported, null)
-            return false
+            return TvLaunchResult.Rejected(handoff.id, HandoffReason.unsupported)
         }
         val request = TvLaunchRequest(
             handoffId = handoff.id,
@@ -70,8 +101,16 @@ class ReceiverHandoffHandler(
             preferredLink = mapped.preferredLink,
             session = session,
             authenticatedPeerId = session.authenticatedPeerId,
+            operation = operation,
         )
-        val result = launcher.launch(request)
+        return launcher.launch(request)
+    }
+
+    private fun report(
+        handoff: Handoff,
+        session: ReceiverHandoffSession,
+        result: TvLaunchResult,
+    ): Boolean {
         if (!session.isLive()) return false
         return when (result) {
             is TvLaunchResult.Started -> {
@@ -112,5 +151,6 @@ class ReceiverHandoffHandler(
 
     private companion object {
         const val MAX_RECENT_IDS = 64
+        const val LAUNCH_TIMEOUT_MS = 10_000L
     }
 }
