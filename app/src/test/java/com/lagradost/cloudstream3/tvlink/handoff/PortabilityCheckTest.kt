@@ -491,6 +491,12 @@ class PortabilityCheckTest {
             "https:\\\\user@media.example/p",
             "https://media.example/p\u0000",
             "https://med ia.example/p",
+            "\u202Fhttps://media.example/p",
+            "\u00A0//user@media.example/p",
+            "https://media.example:99999/p",
+            "https://[::1/p",
+            "https://media.example/a\\b",
+            "https://127.1/p",
         )
         val healthy = directLink(source = "Mixed", url = "https://media.example/ok.mp4")
         val links = ArrayList<ExtractorLink>()
@@ -525,7 +531,11 @@ class PortabilityCheckTest {
             "Origin" to "https://media.example",
             "User-Agent" to "TVLinkTest/1.0",
         )
-        val link = directLink(url = "https://media.example/a@b?x=a@b", headers = headers)
+        val link = directLink(
+            url = "https://media.example/a@b?x=a@b",
+            referer = "https://media.example/page",
+            headers = headers,
+        )
         link.audioTracks = listOf(audio("https://media.example/a.m4a", headers))
         val result = PortabilityCheck.evaluate(listOf(link, directLink(referer = "")), lookup())
         assertEquals(2, result.sendableCount)

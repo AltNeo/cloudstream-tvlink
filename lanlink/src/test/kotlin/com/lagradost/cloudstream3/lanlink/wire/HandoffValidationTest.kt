@@ -100,14 +100,12 @@ class HandoffValidationTest {
             sample.copy(subs = listOf(sample.subs[0].copy(url = "https://user@media.example/sub.vtt"))),
         )
 
-        // Referer is metadata, not a fetched URL: safe non-http/local values stay as text,
-        // while URI authority userinfo is rejected (credential prevention).
+        // Referer is materialised as a header: ASCII http(s) URL only (same policy as every URL);
+        // empty means absent. Credentials, local and non-http metadata are rejected.
         val referers = listOf(
-            "android-app://com.example/page",
-            "http://localhost/page",
+            "",
             "https://media.example/page",
             "https://media.example/path?email=user@media.example",
-            "file:///local/referer.html",
         )
         for (referer in referers) {
             val withReferer = sample.copy(
@@ -119,6 +117,11 @@ class HandoffValidationTest {
             assertEquals(referer, ((decoded.payload as Handoff).links[0]).referer)
         }
         for (badReferer in listOf(
+            "android-app://com.example/page",
+            "http://localhost/page",
+            "file:///local/referer.html",
+            "\u00A0https://user:pass@media.example/page",
+            "\u202Fhttps://media.example/page",
             "https://media.example/page\r\nX-Injected: yes",
             "https://media.example/page\u0000tail",
             "https://media.example/page\u202Etail",
@@ -382,8 +385,14 @@ class HandoffValidationTest {
                 links = listOf(baseLink.copy(headers = mapOf(name33 to "v"))) + sample.links.drop(1),
             ),
         )
-        val value4096 = "é".repeat(2048)
+        val value4096 = "a".repeat(4096)
         assertEquals(4096, HandoffValidation.utf8Size(value4096))
+        // Header values must be ASCII even when within the byte bound.
+        assertRejected(
+            sample.copy(
+                links = listOf(baseLink.copy(headers = mapOf("X-V" to "é".repeat(2048)))) + sample.links.drop(1),
+            ),
+        )
         assertAccepted(
             sample.copy(
                 links = listOf(baseLink.copy(headers = mapOf("X-V" to value4096))) + sample.links.drop(1),
@@ -882,102 +891,136 @@ class HandoffValidationTest {
         assertNoTextSecret(envelope.toString(), "secret-token-value")
     }
 
+    private val goodUrlVectors = listOf(
+        "https://media.example",
+        "https://media.example/",
+        "http://a-b.example:8080/x?y=1|2&z={a}@b",
+        "https://cdn_1.example/p/\u00e9.m3u8",
+        "https://192.0.2.4:443/a",
+        "https://[2001:db8::1]:8443/x",
+        "HTTPS://X.example?q=a:b@c",
+        "https://m.example./x",
+    )
+    private val badUrlVectors = listOf(
+        "https://u:p@m.example/",
+        "https://u@m.example",
+        "\u00a0https://u:p@m.example/",
+        "\u202fhttps://m.example/",
+        " https://m.example",
+        "https://m.example\\@x.example/",
+        "https:\\\\m.example",
+        "https://m.example/a\\b",
+        "https://m.example:99999/",
+        "https://m.example:0/",
+        "https://m.example:/",
+        "https://m.example:8a/",
+        "https://[::1",
+        "https://::1]/",
+        "https://[::1::2]/",
+        "https://[::gggg]/",
+        "https:///x",
+        "//m.example/",
+        "m.example",
+        "https://m.exa mple/",
+        "https://m.example/\r\nX: y",
+        "https://m.example/a\n",
+        "https://m.example/\u00a0x",
+        "https://m.example/\u202fx",
+        "https://2130706433/",
+        "https://0x7f.1/",
+        "https://127.1/",
+        "https://0177.0.0.1/",
+        "ftp://m.example/",
+        "https://m%40x.example/",
+        "https://\uff4d.example/",
+        "http://localhost/v",
+        "http://sub.localhost/v",
+        "http://127.0.0.1/v",
+        "http://[::1]/v",
+        "http://[::]/v",
+        "http://[::ffff:127.0.0.1]/v",
+        "http://[::ffff:7f00:1]/v",
+        "http://[::127.0.0.1]/v",
+        "",
+    )
+
+    private enum class Kind { URL, REFERER_FIELD, HEADER_REFERER, HEADER_ORIGIN }
+
     @Test
-    fun url_policy_applies_to_every_url_location() {
+    fun url_policy_reference_vectors_apply_to_every_location() {
         val sample = sampleHandoff()
         val link = sample.links[0] as WireLink.Direct
         val sub = sample.subs[0]
         val audio = link.audio[0]
-        val headerNames = listOf("Referer", "referer", "REFERER", "Origin", "origin", "ORIGIN")
-        val locations: List<Pair<String, (String) -> Handoff>> = buildList {
-            add("link.url" to { v -> sample.withLink(link.copy(url = v)) })
-            add("link.referer" to { v -> sample.withLink(link.copy(referer = v)) })
-            add("audio.url" to { v -> sample.withLink(link.copy(audio = listOf(audio.copy(url = v)))) })
-            add("header.url" to { v -> sample.copy(header = sample.header.copy(url = v)) })
-            add("sub.url" to { v -> sample.copy(subs = listOf(sub.copy(url = v))) })
-            for (name in headerNames) {
-                add("link.headers[$name]" to { v ->
-                    sample.withLink(link.copy(headers = link.headers + (name to v)))
-                })
-                add("audio.headers[$name]" to { v ->
-                    sample.withLink(link.copy(audio = listOf(audio.copy(headers = audio.headers + (name to v)))))
-                })
-                add("sub.headers[$name]" to { v ->
-                    sample.copy(subs = listOf(sub.copy(headers = sub.headers + (name to v))))
-                })
+        val locations = ArrayList<Triple<Kind, String, (String) -> Handoff>>()
+        locations += Triple(Kind.URL, "link.url") { v -> sample.withLink(link.copy(url = v)) }
+        locations += Triple(Kind.URL, "audio.url") { v ->
+            sample.withLink(link.copy(audio = listOf(audio.copy(url = v))))
+        }
+        locations += Triple(Kind.URL, "sub.url") { v -> sample.copy(subs = listOf(sub.copy(url = v))) }
+        locations += Triple(Kind.URL, "header.url") { v -> sample.copy(header = sample.header.copy(url = v)) }
+        locations += Triple(Kind.URL, "header.poster") { v ->
+            sample.copy(header = sample.header.copy(poster = v))
+        }
+        locations += Triple(Kind.REFERER_FIELD, "link.referer") { v -> sample.withLink(link.copy(referer = v)) }
+        for (name in listOf("Referer", "referer", "REFERER", "Origin", "origin", "ORIGIN")) {
+            val kind = if (name.lowercase() == "referer") Kind.HEADER_REFERER else Kind.HEADER_ORIGIN
+            locations += Triple(kind, "link.headers[$name]") { v ->
+                sample.withLink(link.copy(headers = link.headers + (name to v)))
+            }
+            locations += Triple(kind, "audio.headers[$name]") { v ->
+                sample.withLink(link.copy(audio = listOf(audio.copy(headers = audio.headers + (name to v)))))
+            }
+            locations += Triple(kind, "sub.headers[$name]") { v ->
+                sample.copy(subs = listOf(sub.copy(headers = sub.headers + (name to v))))
             }
         }
-        val badForms = listOf(
-            "https://user:pass@media.example/p",
-            "https://user@media.example/p",
-            "https://@media.example/p",
-            "https://:pass@media.example/p",
-            "http://user:pass@media.example:8080/p",
-            "//user@media.example/p",
-            "//@media.example/p",
-            "HtTpS://USER@media.example/p",
-            "hTTp://user:pass@media.example/p",
-            "https:\\\\user@media.example/p",
-            "https://media.example\\@other.example/p",
-            "https://media.example\\p",
-            "https://media.example/p\u0000tail",
-            "https://media.example/p\r\nX-Injected: 1",
-            "https://med ia.example/p",
-            "https://media.example\u00A0/p",
-            "https://user@ media.example/p",
-            "https://media.example%40other.example/p",
-        )
-        for ((_, build) in locations) {
-            for (bad in badForms) {
-                val error = assertThrowsWireFormat { WireCodec.handoffEnvelope(build(bad), 7) }
-                assertNoValue(error, "media.example")
-                assertNoValue(error, "pass")
-            }
-        }
-
-        // Positive: '@' in path/query/fragment and normal metadata values stay unchanged.
-        val goods = listOf(
-            "https://media.example/a@b/path?x=a@b#@frag",
-            "https://media.example:8443/p",
-        )
-        for ((where, build) in locations) {
-            for (good in goods) {
-                try {
-                    assertAccepted(build(good))
-                } catch (e: AssertionError) {
-                    throw AssertionError("expected accept at $where", e)
+        for ((kind, where, build) in locations) {
+            for (good in goodUrlVectors) {
+                // Non-ASCII is fine in URL fields but never in anything materialised as a header.
+                val expectAccept = kind == Kind.URL || good.all { it.code < 0x80 }
+                if (expectAccept) {
+                    try {
+                        assertAccepted(build(good))
+                    } catch (e: AssertionError) {
+                        throw AssertionError("expected accept at $where", e)
+                    }
+                } else {
+                    val error = assertThrowsWireFormat { WireCodec.handoffEnvelope(build(good), 7) }
+                    assertNoValue(error, "cdn_1")
                 }
             }
-        }
-        // Metadata referer/Origin may be empty or safe non-http/local; never credentials.
-        for (name in headerNames) {
-            for (meta in listOf("", "null", "android-app://com.example/page", "http://localhost/page", "file:///local/x.html")) {
-                assertAccepted(sample.withLink(link.copy(headers = mapOf(name to meta))))
+            for (bad in badUrlVectors) {
+                if (bad.isEmpty() && kind == Kind.REFERER_FIELD) continue // empty referer = absent
+                val error = assertThrowsWireFormat { WireCodec.handoffEnvelope(build(bad), 7) }
+                assertNoValue(error, "pass")
+                if (bad.length > 8) assertNoValue(error, bad)
+            }
+            // Literal Origin "null" is the only non-URL value, and only for Origin headers.
+            val nullHandoff = build("null")
+            if (kind == Kind.HEADER_ORIGIN) {
+                assertAccepted(nullHandoff)
+            } else {
+                assertThrowsWireFormat { WireCodec.handoffEnvelope(nullHandoff, 7) }
+            }
+            if (kind == Kind.REFERER_FIELD) assertAccepted(build(""))
+            if (kind == Kind.HEADER_REFERER || kind == Kind.HEADER_ORIGIN) {
+                assertThrowsWireFormat { WireCodec.handoffEnvelope(build(""), 7) }
             }
         }
-        assertAccepted(sample.withLink(link.copy(referer = "android-app://com.example/page")))
+        // Non-Referer/Origin headers: ASCII only, otherwise untouched values.
+        assertRejected(sample.withLink(link.copy(headers = mapOf("X-Meta" to "caf\u00e9"))))
+        assertRejected(sample.copy(subs = listOf(sub.copy(headers = mapOf("X-Meta" to "a\u00a0b")))))
         // Normal Referer/Origin/User-Agent unchanged across the round trip.
         val normal = mapOf(
             "Referer" to "https://media.example/page",
             "Origin" to "https://media.example",
-            "User-Agent" to "TVLinkTest/1.0",
+            "User-Agent" to "Mozilla/5.0 (X11; Linux x86_64) TVLinkTest/1.0",
         )
         val decoded = WireCodec.decode(
             WireCodec.encode(WireCodec.handoffEnvelope(sample.withLink(link.copy(headers = normal)), 8)),
         ) as WireMessage.Known
         assertEquals(normal, ((decoded.payload as Handoff).links[0] as WireLink.Direct).headers)
-    }
-
-    @Test
-    fun loopback_and_mapped_hosts_stay_rejected_in_every_url_location() {
-        val sample = sampleHandoff()
-        val link = sample.links[0] as WireLink.Direct
-        for (host in listOf("localhost", "127.0.0.1", "127.1", "2130706433", "[::1]", "[::ffff:127.0.0.1]", "[::ffff:7f00:1]", "[::127.0.0.1]", "[::]")) {
-            val url = "http://$host/v"
-            assertRejected(sample.withLink(link.copy(url = url)))
-            assertRejected(sample.withLink(link.copy(audio = listOf(link.audio[0].copy(url = url)))))
-            assertRejected(sample.copy(subs = listOf(sample.subs[0].copy(url = url))))
-        }
     }
 
     private fun Handoff.withLink(link: WireLink): Handoff = copy(links = listOf(link) + links.drop(1))
