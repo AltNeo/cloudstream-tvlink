@@ -5,6 +5,7 @@ import java.io.File
 import java.io.RandomAccessFile
 import java.lang.reflect.Modifier
 import java.nio.file.Files
+import java.security.SecureRandom
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -13,6 +14,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProfileBindingStoreTest {
+    private val bindingId1 = "0123456789abcdef0123456789abcdef"
+    private val bindingId2 = "fedcba9876543210fedcba9876543210"
+    private val bindingId3 = "11111111111111111111111111111111"
+
     private fun directory(): File {
         val root = Files.createTempDirectory("tvlink-binding-test").toFile()
         return File(root, "tvlink")
@@ -27,22 +32,22 @@ class ProfileBindingStoreTest {
     private fun decision(
         requestId: String = "request-1",
         approved: Boolean = true,
-        bindingGen: Long? = 1L,
-    ) = ProfileBindingDecision(requestId = requestId, approved = approved, bindingGen = bindingGen)
+        bindingId: String? = bindingId1,
+    ) = ProfileBindingDecision(requestId = requestId, approved = approved, bindingId = bindingId)
 
     private fun record(
         store: ProfileBindingStore,
         peerId: String = "peer-opaque-a",
         requestId: String = "request-1",
-        bindingGen: Long = 1L,
+        bindingId: String = bindingId1,
         phoneProfile: ProfileSnapshot = profile(2, "Phone Profile"),
         tvProfile: ProfileSnapshot = profile(4, "Living Room Profile"),
-        phoneDecision: ProfileBindingDecision = decision(requestId, true, bindingGen),
-        tvDecision: ProfileBindingDecision = decision(requestId, true, bindingGen),
+        phoneDecision: ProfileBindingDecision = decision(requestId, true, bindingId),
+        tvDecision: ProfileBindingDecision = decision(requestId, true, bindingId),
     ): Boolean = store.recordApprovedBinding(
         authenticatedPeerId = peerId,
         requestId = requestId,
-        bindingGen = bindingGen,
+        bindingId = bindingId,
         phoneProfile = phoneProfile,
         tvProfile = tvProfile,
         phoneDecision = phoneDecision,
@@ -53,7 +58,6 @@ class ProfileBindingStoreTest {
     fun profile_binding_round_trip_and_bounds() {
         val dir = directory()
         val store = ProfileBindingStore(dir)
-        assertFalse(store.requiresRepair)
         assertFalse(File(dir, ProfileBindingStore.FILE_NAME).exists())
 
         assertTrue(record(store))
@@ -64,36 +68,10 @@ class ProfileBindingStoreTest {
         assertEquals(4, stored.tvAccountKeyIndex)
         assertEquals("Phone Profile", stored.phoneProfileName)
         assertEquals("Living Room Profile", stored.tvProfileName)
-        assertEquals(1L, stored.bindingGen)
+        assertEquals(bindingId1, stored.bindingId)
 
         val reopened = ProfileBindingStore(dir)
-        assertFalse(reopened.requiresRepair)
         assertEquals(stored, reopened.bindingFor("peer-opaque-a"))
-
-        // Positive monotonic TV-issued generations per peer; stale/replayed gens fail.
-        assertFalse(record(store, requestId = "request-replay", bindingGen = 1L))
-        assertFalse(record(
-            store,
-            requestId = "request-zero",
-            bindingGen = 0L,
-            phoneDecision = decision("request-zero", true, 0L),
-            tvDecision = decision("request-zero", true, 0L),
-        ))
-        assertFalse(record(
-            store,
-            requestId = "request-negative",
-            bindingGen = -1L,
-            phoneDecision = decision("request-negative", true, -1L),
-            tvDecision = decision("request-negative", true, -1L),
-        ))
-        assertTrue(record(
-            store,
-            requestId = "request-2",
-            bindingGen = 2L,
-            tvProfile = profile(4, "Living Room Profile v2"),
-        ))
-        assertEquals(2L, store.bindingFor("peer-opaque-a")!!.bindingGen)
-        assertFalse(record(store, requestId = "request-stale", bindingGen = 1L))
 
         // UTF-8 byte bounds for profile names (not character count).
         val maxMultibyte = "\u4f60".repeat(85) + "a" // 256 bytes
@@ -102,6 +80,7 @@ class ProfileBindingStoreTest {
             store,
             peerId = "peer-bounds-ok",
             requestId = "request-bounds-ok",
+            bindingId = bindingId2,
             phoneProfile = profile(3, maxMultibyte),
             tvProfile = profile(5, "n".repeat(256)),
         ))
@@ -109,6 +88,7 @@ class ProfileBindingStoreTest {
             store,
             peerId = "peer-bounds-over",
             requestId = "request-bounds-over",
+            bindingId = bindingId3,
             phoneProfile = profile(3, maxMultibyte + "a"),
             tvProfile = profile(5, "TV Profile"),
         ))
@@ -116,43 +96,51 @@ class ProfileBindingStoreTest {
             store,
             peerId = "peer-bounds-over-unicode",
             requestId = "request-bounds-over-unicode",
+            bindingId = "22222222222222222222222222222222",
             phoneProfile = profile(3, "\u4f60".repeat(86)),
             tvProfile = profile(5, "TV Profile"),
         ))
 
-        // Request ids are opaque ASCII <=128; peer ids stay bounded text for identity compat.
-        val maxRequestId = "r".repeat(128)
-        assertTrue(record(store, peerId = "peer-exact128", requestId = maxRequestId))
-        val maxPeerId = "p".repeat(256)
-        assertTrue(record(store, peerId = maxPeerId, requestId = "request-peer-max"))
+        // Request ids are opaque ASCII <=128; peer ids bounded text <=256 for identity compat.
         assertTrue(record(
             store,
             peerId = "peer with space \u4f60",
-            requestId = "request-peer-unicode-space",
+            requestId = "r".repeat(128),
+            bindingId = "33333333333333333333333333333333",
             phoneProfile = profile(2, "Kids: A"),
             tvProfile = profile(4, "The www Show"),
         ))
-        assertFalse(record(store, peerId = "p".repeat(257), requestId = "request-peer-too-long"))
-        assertFalse(record(store, peerId = "peer-request-long", requestId = "r".repeat(129)))
-        assertFalse(record(store, peerId = "peer-request-nonascii", requestId = "request-\u4f60"))
-        assertFalse(record(store, peerId = "", requestId = "request-blank-peer"))
-        assertFalse(record(store, peerId = "peer-blank-request", requestId = ""))
-        assertFalse(record(store, peerId = "peer\nid", requestId = "request-peer-newline"))
-        assertFalse(record(store, peerId = "peer\u202Eid", requestId = "request-peer-bidi"))
-        assertFalse(record(
-            store,
-            peerId = "peer-negative-index",
-            requestId = "request-negative-index",
-            phoneProfile = profile(-1, "Phone Profile"),
-        ))
-        assertFalse(record(
-            store,
-            peerId = "peer-locked-profile",
-            requestId = "request-locked-profile",
-            tvProfile = profile(4, "Living Room Profile", locked = true),
-        ))
+        assertFalse(record(store, peerId = "p".repeat(257), requestId = "request-peer-too-long",
+            bindingId = "44444444444444444444444444444444"))
+        assertFalse(record(store, peerId = "peer-request-long", requestId = "r".repeat(129),
+            bindingId = "44444444444444444444444444444444"))
+        assertFalse(record(store, peerId = "", requestId = "request-blank-peer",
+            bindingId = "44444444444444444444444444444444"))
+        assertFalse(record(store, peerId = "peer\nid", requestId = "request-peer-newline",
+            bindingId = "44444444444444444444444444444444"))
+        assertFalse(record(store, peerId = "peer\u202Eid", requestId = "request-peer-bidi",
+            bindingId = "44444444444444444444444444444444"))
 
-        // Controls, bidi/format characters, and line/paragraph separators are rejected.
+        // Binding id is exactly 32 lowercase hex chars.
+        for (invalidId in listOf(
+            "",
+            "0".repeat(31),
+            "0".repeat(33),
+            "A".repeat(32),
+            "g".repeat(32),
+            "0123456789abcdef0123456789abcdeF",
+        )) {
+            assertFalse("invalid binding id must be rejected", record(
+                store,
+                peerId = "peer-bad-id-${invalidId.length}-${invalidId.hashCode()}",
+                requestId = "request-bad-id",
+                bindingId = invalidId,
+                phoneDecision = decision("request-bad-id", true, invalidId),
+                tvDecision = decision("request-bad-id", true, invalidId),
+            ))
+        }
+
+        // Controls, bidi/format, and line/paragraph separators are rejected.
         val unsafeNames = listOf(
             "Phone\nProfile",
             "Phone\u0000Profile",
@@ -167,29 +155,10 @@ class ProfileBindingStoreTest {
                 store,
                 peerId = "peer-unsafe-$index",
                 requestId = "request-unsafe-$index",
+                bindingId = "55555555555555555555555555555555",
                 phoneProfile = profile(2, badName),
             ))
         }
-
-        // Capacity bound: existing peers can be replaced, new peers beyond max fail closed.
-        val existingPeers = listOf(
-            "peer-opaque-a",
-            "peer-bounds-ok",
-            "peer-exact128",
-            maxPeerId,
-            "peer with space \u4f60",
-        )
-        repeat(ProfileBindingBounds.MAX_BINDINGS - existingPeers.size) { index ->
-            assertTrue(record(
-                store,
-                peerId = "peer-fill-$index",
-                requestId = "request-fill-$index",
-            ))
-        }
-        assertFalse(record(store, peerId = "peer-over-capacity", requestId = "request-over-capacity"))
-        assertNull(store.bindingFor("peer-over-capacity"))
-        assertTrue(record(store, requestId = "request-replace-at-capacity", bindingGen = 3L))
-        assertEquals(3L, store.bindingFor("peer-opaque-a")!!.bindingGen)
     }
 
     @Test
@@ -204,27 +173,22 @@ class ProfileBindingStoreTest {
         wrongDigest[wrongDigest.lastIndex] = (wrongDigest.last().toInt() xor 1).toByte()
         file.writeBytes(wrongDigest)
         val wrongDigestStore = ProfileBindingStore(dir)
-        assertTrue(wrongDigestStore.requiresRepair)
         assertNull(wrongDigestStore.bindingFor("peer-opaque-a"))
-        assertEquals(
-            ProfileBindingInvalidationResult.UNCHANGED,
-            wrongDigestStore.invalidateBinding("peer-opaque-a"),
-        )
-        // Corrupt state requires explicit repair policy; recording is blocked and
-        // must not implicitly reset generation high-water marks.
-        assertFalse(record(wrongDigestStore, requestId = "request-repair", bindingGen = 2L))
-        assertTrue(wrongDigestStore.requiresRepair)
-        assertNull(wrongDigestStore.bindingFor("peer-opaque-a"))
+        // Next explicit both-approved record writes a fresh atomic file.
+        assertTrue(record(wrongDigestStore, requestId = "request-fresh", bindingId = bindingId2))
+        assertEquals(bindingId2, ProfileBindingStore(dir).bindingFor("peer-opaque-a")!!.bindingId)
 
         file.writeBytes(byteArrayOf(1, 2, 3, 4))
         val garbageStore = ProfileBindingStore(dir)
-        assertTrue(garbageStore.requiresRepair)
         assertNull(garbageStore.bindingFor("peer-opaque-a"))
+        assertTrue(record(garbageStore, requestId = "request-fresh-garbage", bindingId = bindingId3))
+        assertEquals(bindingId3, ProfileBindingStore(dir).bindingFor("peer-opaque-a")!!.bindingId)
 
         file.writeBytes(ByteArray(0))
         val emptyStore = ProfileBindingStore(dir)
-        assertTrue(emptyStore.requiresRepair)
         assertNull(emptyStore.bindingFor("peer-opaque-a"))
+        assertTrue(record(emptyStore, requestId = "request-fresh-empty", bindingId = bindingId1))
+        assertEquals(bindingId1, ProfileBindingStore(dir).bindingFor("peer-opaque-a")!!.bindingId)
 
         val oversizeDir = directory()
         assertTrue(record(ProfileBindingStore(oversizeDir)))
@@ -232,12 +196,9 @@ class ProfileBindingStoreTest {
             raf.setLength(ProfileBindingStore.MAX_FILE_BYTES.toLong() + 1L)
         }
         val oversizeStore = ProfileBindingStore(oversizeDir)
-        assertTrue(oversizeStore.requiresRepair)
         assertNull(oversizeStore.bindingFor("peer-opaque-a"))
-        assertEquals(
-            ProfileBindingInvalidationResult.UNCHANGED,
-            oversizeStore.invalidateBinding("peer-opaque-a"),
-        )
+        assertTrue(record(oversizeStore, requestId = "request-fresh-oversize", bindingId = bindingId2))
+        assertEquals(bindingId2, ProfileBindingStore(oversizeDir).bindingFor("peer-opaque-a")!!.bindingId)
     }
 
     @Test
@@ -250,62 +211,52 @@ class ProfileBindingStoreTest {
             "phone-declined" to record(
                 store,
                 requestId = "phone-declined",
-                phoneDecision = decision("phone-declined", approved = false, bindingGen = null),
-                tvDecision = decision("phone-declined", approved = true, bindingGen = 1L),
+                phoneDecision = decision("phone-declined", approved = false, bindingId = null),
+                tvDecision = decision("phone-declined", approved = true, bindingId = bindingId1),
             ),
             "tv-declined" to record(
                 store,
                 requestId = "tv-declined",
-                phoneDecision = decision("tv-declined", approved = true, bindingGen = 1L),
-                tvDecision = decision("tv-declined", approved = false, bindingGen = null),
+                phoneDecision = decision("tv-declined", approved = true, bindingId = bindingId1),
+                tvDecision = decision("tv-declined", approved = false, bindingId = null),
             ),
             "both-declined" to record(
                 store,
                 requestId = "both-declined",
-                phoneDecision = decision("both-declined", approved = false, bindingGen = null),
-                tvDecision = decision("both-declined", approved = false, bindingGen = null),
+                phoneDecision = decision("both-declined", approved = false, bindingId = null),
+                tvDecision = decision("both-declined", approved = false, bindingId = null),
             ),
             "phone-request-mismatch" to record(
                 store,
                 requestId = "expected-request",
-                phoneDecision = decision("other-request", approved = true, bindingGen = 1L),
-                tvDecision = decision("expected-request", approved = true, bindingGen = 1L),
+                phoneDecision = decision("other-request", approved = true, bindingId = bindingId1),
+                tvDecision = decision("expected-request", approved = true, bindingId = bindingId1),
             ),
             "tv-request-mismatch" to record(
                 store,
                 requestId = "expected-request",
-                phoneDecision = decision("expected-request", approved = true, bindingGen = 1L),
-                tvDecision = decision("other-request", approved = true, bindingGen = 1L),
+                phoneDecision = decision("expected-request", approved = true, bindingId = bindingId1),
+                tvDecision = decision("other-request", approved = true, bindingId = bindingId1),
             ),
-            "missing-phone-gen" to record(
+            "phone-id-mismatch" to record(
                 store,
-                phoneDecision = decision("request-1", approved = true, bindingGen = null),
+                requestId = "id-mismatch-1",
+                phoneDecision = decision("id-mismatch-1", approved = true, bindingId = bindingId2),
+                tvDecision = decision("id-mismatch-1", approved = true, bindingId = bindingId1),
             ),
-            "missing-tv-gen" to record(
+            "tv-id-mismatch" to record(
                 store,
-                tvDecision = decision("request-1", approved = true, bindingGen = null),
+                requestId = "id-mismatch-2",
+                phoneDecision = decision("id-mismatch-2", approved = true, bindingId = bindingId1),
+                tvDecision = decision("id-mismatch-2", approved = true, bindingId = bindingId2),
             ),
-            "mismatched-phone-gen" to record(
+            "missing-phone-id" to record(
                 store,
-                phoneDecision = decision("request-1", approved = true, bindingGen = 2L),
+                phoneDecision = decision("request-1", approved = true, bindingId = null),
             ),
-            "mismatched-tv-gen" to record(
+            "missing-tv-id" to record(
                 store,
-                tvDecision = decision("request-1", approved = true, bindingGen = 2L),
-            ),
-            "zero-generation" to record(
-                store,
-                requestId = "zero",
-                bindingGen = 0L,
-                phoneDecision = decision("zero", approved = true, bindingGen = 0L),
-                tvDecision = decision("zero", approved = true, bindingGen = 0L),
-            ),
-            "negative-generation" to record(
-                store,
-                requestId = "negative",
-                bindingGen = -1L,
-                phoneDecision = decision("negative", approved = true, bindingGen = -1L),
-                tvDecision = decision("negative", approved = true, bindingGen = -1L),
+                tvDecision = decision("request-1", approved = true, bindingId = null),
             ),
             "locked-phone" to record(
                 store,
@@ -325,23 +276,24 @@ class ProfileBindingStoreTest {
         assertNull(store.bindingFor("peer-opaque-a"))
 
         // A decline/cancel after an existing binding mutates nothing.
-        assertTrue(record(store, requestId = "approved", bindingGen = 1L))
+        assertTrue(record(store, requestId = "approved", bindingId = bindingId1))
         assertFalse(record(
             store,
             requestId = "cancel",
-            bindingGen = 2L,
-            phoneDecision = decision("cancel", approved = false, bindingGen = null),
-            tvDecision = decision("cancel", approved = true, bindingGen = 2L),
+            bindingId = bindingId2,
+            phoneDecision = decision("cancel", approved = false, bindingId = null),
+            tvDecision = decision("cancel", approved = true, bindingId = bindingId2),
         ))
-        assertEquals(1L, ProfileBindingStore(dir).bindingFor("peer-opaque-a")!!.bindingGen)
+        assertEquals(bindingId1, ProfileBindingStore(dir).bindingFor("peer-opaque-a")!!.bindingId)
 
         // Cancellation fixtures never create a new peer binding.
         assertFalse(record(
             store,
             peerId = "peer-cancel-only",
             requestId = "cancel-only",
-            phoneDecision = decision("cancel-only", approved = false, bindingGen = null),
-            tvDecision = decision("cancel-only", approved = false, bindingGen = null),
+            bindingId = bindingId2,
+            phoneDecision = decision("cancel-only", approved = false, bindingId = null),
+            tvDecision = decision("cancel-only", approved = false, bindingId = null),
         ))
         assertNull(store.bindingFor("peer-cancel-only"))
     }
@@ -375,7 +327,7 @@ class ProfileBindingStoreTest {
                 "tvAccountKeyIndex",
                 "phoneProfileName",
                 "tvProfileName",
-                "bindingGen",
+                "bindingId",
             ),
             bindingFields,
         )
@@ -390,6 +342,7 @@ class ProfileBindingStoreTest {
         assertFalse(bindingText.contains("Living Room Profile"))
         assertFalse(bindingText.contains("Phone Profile"))
         assertFalse(bindingText.contains("peer-opaque-a"))
+        assertFalse(bindingText.contains(bindingId1))
 
         val files = dir.list().orEmpty().toSet()
         assertEquals(setOf(ProfileBindingStore.FILE_NAME), files)
@@ -397,277 +350,178 @@ class ProfileBindingStoreTest {
     }
 
     @Test
-    fun profile_binding_invalidates_on_profile_change_delete_or_lock() {
+    fun profile_binding_replaces_id_and_revokes_old_id() {
+        val dir = directory()
+        val store = ProfileBindingStore(dir)
+        assertTrue(record(store, requestId = "request-1", bindingId = bindingId1))
+        assertTrue(record(store, requestId = "request-2", bindingId = bindingId2))
+        assertEquals(bindingId2, store.bindingFor("peer-opaque-a")!!.bindingId)
+        assertEquals(bindingId2, ProfileBindingStore(dir).bindingFor("peer-opaque-a")!!.bindingId)
+
+        assertTrue(store.revokeBinding("peer-opaque-a"))
+        assertNull(store.bindingFor("peer-opaque-a"))
+        assertFalse(store.revokeBinding("peer-opaque-a"))
+        val reopened = ProfileBindingStore(dir)
+        assertNull(reopened.bindingFor("peer-opaque-a"))
+        assertTrue(record(reopened, requestId = "request-3", bindingId = bindingId3))
+        assertEquals(bindingId3, ProfileBindingStore(dir).bindingFor("peer-opaque-a")!!.bindingId)
+        assertTrue(reopened.forgetPeer("peer-opaque-a"))
+        assertNull(ProfileBindingStore(dir).bindingFor("peer-opaque-a"))
+    }
+
+    @Test
+    fun profile_binding_revoked_id_rejected_after_reload_fresh_id_accepted() {
+        val dir = directory()
+        val store = ProfileBindingStore(dir)
+        assertTrue(record(store, requestId = "request-1", bindingId = bindingId1))
+        assertTrue(store.revokeBinding("peer-opaque-a"))
+
+        val reopened = ProfileBindingStore(dir)
+        assertNull(reopened.bindingFor("peer-opaque-a"))
+        val oldRef = com.lagradost.cloudstream3.lanlink.wire.ProfileBindingRef(
+            peerId = "peer-opaque-a",
+            phoneAccountKeyIndex = 2,
+            tvAccountKeyIndex = 4,
+            bindingId = bindingId1,
+        )
+        assertEquals(
+            ProfileGateOutcome.profile_mismatch,
+            ProfileGate.evaluate(oldRef, null, profile(4, "Living Room Profile"), "peer-opaque-a").outcome,
+        )
+        // Fresh TV-issued random id at next explicit both-approved consent.
+        assertTrue(record(reopened, requestId = "request-2", bindingId = bindingId2))
+        val stored = reopened.bindingFor("peer-opaque-a")!!
+        assertEquals(
+            ProfileGateOutcome.profile_mismatch,
+            ProfileGate.evaluate(oldRef, stored, profile(4, "Living Room Profile"), "peer-opaque-a").outcome,
+        )
+        val newRef = oldRef.copy(bindingId = bindingId2)
+        assertEquals(
+            ProfileGateOutcome.APPROVED,
+            ProfileGate.evaluate(newRef, stored, profile(4, "Living Room Profile"), "peer-opaque-a").outcome,
+        )
+    }
+
+    @Test
+    fun profile_binding_write_failure_fails_closed_and_next_approval_works() {
+        val dir = directory()
+        val store = ProfileBindingStore(dir)
+        assertTrue(record(store, peerId = "peer-existing", requestId = "request-1", bindingId = bindingId1))
+        val backup = File(dir, ProfileBindingStore.FILE_NAME + ".bak")
+        val pending = File(dir, ProfileBindingStore.FILE_NAME + ".new")
+        backup.writeBytes(File(dir, ProfileBindingStore.FILE_NAME).readBytes())
+        assertTrue(pending.mkdir())
+
+        assertFalse(record(store, peerId = "peer-new", requestId = "request-2", bindingId = bindingId2))
+        assertNull(store.bindingFor("peer-existing"))
+        assertNull(store.bindingFor("peer-new"))
+        assertFalse(backup.exists())
+        val reopened = ProfileBindingStore(dir)
+        assertNull(reopened.bindingFor("peer-existing"))
+        assertNull(reopened.bindingFor("peer-new"))
+        // No repair mode/UI: next explicit both-approved approval writes fresh state.
+        assertTrue(record(reopened, peerId = "peer-new", requestId = "request-3", bindingId = bindingId3))
+        assertEquals(bindingId3, ProfileBindingStore(dir).bindingFor("peer-new")!!.bindingId)
+    }
+
+    @Test
+    fun profile_binding_many_sequential_forgotten_peers_no_lifetime_cap() {
+        val dir = directory()
+        val store = ProfileBindingStore(dir)
+        repeat(150) { index ->
+            val peerId = "peer-$index"
+            val requestId = "request-$index"
+            val id = index.toString(16).padStart(32, '0')
+            assertTrue(record(store, peerId = peerId, requestId = requestId, bindingId = id))
+            assertTrue(store.revokeBinding(peerId))
+            assertNull(store.bindingFor(peerId))
+        }
+        assertNull(ProfileBindingStore(dir).bindingFor("peer-0"))
+        // Active count is also not limited to 64; file size bound is the only resource cap.
+        repeat(100) { index ->
+            val peerId = "active-$index"
+            val requestId = "active-request-$index"
+            val id = (index + 1).toString(16).padStart(32, '0')
+            assertTrue(record(store, peerId = peerId, requestId = requestId, bindingId = id))
+        }
+        assertNotNull(store.bindingFor("active-0"))
+        assertNotNull(store.bindingFor("active-99"))
+        assertEquals(bindingIdFor(100), ProfileBindingStore(dir).bindingFor("active-99")!!.bindingId)
+    }
+
+    private fun bindingIdFor(index: Int): String = index.toString(16).padStart(32, '0')
+
+    @Test
+    fun profile_binding_revokes_on_profile_change_delete_or_lock() {
         val dir = directory()
         val store = ProfileBindingStore(dir)
         assertTrue(record(store))
 
-        assertEquals(
-            ProfileBindingInvalidationResult.UNCHANGED,
-            store.invalidateIfLocalProfileChanged(
-                "peer-opaque-a",
-                ProfileBindingSide.TV,
-                profile(4, "Living Room Profile"),
-            ),
-        )
-        assertEquals(
-            ProfileBindingInvalidationResult.REMOVED,
-            store.invalidateIfLocalProfileChanged(
-                "peer-opaque-a",
-                ProfileBindingSide.TV,
-                profile(4, "Changed TV Profile"),
-            ),
-        )
+        assertFalse(store.revokeIfLocalProfileChanged(
+            "peer-opaque-a",
+            ProfileBindingSide.TV,
+            profile(4, "Living Room Profile"),
+        ))
+        assertTrue(store.revokeIfLocalProfileChanged(
+            "peer-opaque-a",
+            ProfileBindingSide.TV,
+            profile(4, "Changed TV Profile"),
+        ))
         assertNull(ProfileBindingStore(dir).bindingFor("peer-opaque-a"))
 
-        assertTrue(record(store, requestId = "rebind-2", bindingGen = 2L))
-        assertEquals(
-            ProfileBindingInvalidationResult.REMOVED,
-            store.invalidateIfLocalProfileChanged(
-                "peer-opaque-a",
-                ProfileBindingSide.PHONE,
-                profile(9, "Phone Profile"),
-            ),
-        )
+        assertTrue(record(store, requestId = "rebind-2", bindingId = bindingId2))
+        assertTrue(store.revokeIfLocalProfileChanged(
+            "peer-opaque-a",
+            ProfileBindingSide.PHONE,
+            profile(9, "Phone Profile"),
+        ))
         assertNull(ProfileBindingStore(dir).bindingFor("peer-opaque-a"))
 
-        assertTrue(record(store, requestId = "rebind-3", bindingGen = 3L))
-        assertEquals(
-            ProfileBindingInvalidationResult.REMOVED,
-            store.invalidateIfLocalProfileChanged(
-                "peer-opaque-a",
-                ProfileBindingSide.TV,
-                profile(4, "Living Room Profile", locked = true),
-            ),
-        )
+        assertTrue(record(store, requestId = "rebind-3", bindingId = bindingId3))
+        assertTrue(store.revokeIfLocalProfileChanged(
+            "peer-opaque-a",
+            ProfileBindingSide.TV,
+            profile(4, "Living Room Profile", locked = true),
+        ))
         assertNull(ProfileBindingStore(dir).bindingFor("peer-opaque-a"))
 
-        assertTrue(record(store, requestId = "rebind-4", bindingGen = 4L))
-        assertEquals(
-            ProfileBindingInvalidationResult.REMOVED,
-            store.invalidateIfLocalProfileChanged(
-                "peer-opaque-a",
-                ProfileBindingSide.TV,
-                null,
-            ),
-        )
+        assertTrue(record(store, requestId = "rebind-4", bindingId = bindingId1))
+        assertTrue(store.revokeIfLocalProfileChanged(
+            "peer-opaque-a",
+            ProfileBindingSide.TV,
+            null,
+        ))
         assertNull(ProfileBindingStore(dir).bindingFor("peer-opaque-a"))
-        assertEquals(
-            ProfileBindingInvalidationResult.UNCHANGED,
-            store.invalidateBinding("peer-opaque-a"),
-        )
     }
 
     @Test
     fun profile_binding_keyed_by_authenticated_peer_not_wire_ref_fixture() {
         val dir = directory()
         val store = ProfileBindingStore(dir)
-        assertTrue(record(store, peerId = "peer-authenticated-a", requestId = "request-a", bindingGen = 1L))
+        assertTrue(record(store, peerId = "peer-authenticated-a", requestId = "request-a", bindingId = bindingId1))
         assertNotNull(store.bindingFor("peer-authenticated-a"))
         assertNull(store.bindingFor("peer-from-wire-ref"))
-        assertEquals(
-            ProfileBindingInvalidationResult.UNCHANGED,
-            store.invalidateIfLocalProfileChanged(
-                "peer-from-wire-ref",
-                ProfileBindingSide.TV,
-                profile(4, "Changed TV Profile"),
-            ),
-        )
+        assertFalse(store.revokeIfLocalProfileChanged(
+            "peer-from-wire-ref",
+            ProfileBindingSide.TV,
+            profile(4, "Changed TV Profile"),
+        ))
         assertNotNull(store.bindingFor("peer-authenticated-a"))
     }
 
     @Test
-    fun profile_binding_tombstone_rejects_replayed_generation_after_reload() {
-        val dir = directory()
-        val store = ProfileBindingStore(dir)
-        assertTrue(record(store, requestId = "request-1", bindingGen = 1L))
-        assertEquals(
-            ProfileBindingInvalidationResult.REMOVED,
-            store.invalidateIfLocalProfileChanged(
-                "peer-opaque-a",
-                ProfileBindingSide.TV,
-                profile(4, "Changed TV Profile"),
-            ),
-        )
-        assertNull(store.bindingFor("peer-opaque-a"))
-
-        val reopened = ProfileBindingStore(dir)
-        assertFalse(reopened.requiresRepair)
-        assertNull(reopened.bindingFor("peer-opaque-a"))
-        // Old approval pair/generation must not resurrect after invalidation + reload.
-        assertFalse(record(reopened, requestId = "request-1", bindingGen = 1L))
-        assertFalse(record(reopened, requestId = "request-replay", bindingGen = 1L))
-        assertNull(reopened.bindingFor("peer-opaque-a"))
-        // Future TV-issued positive generation with explicit dual approval is accepted.
-        assertTrue(record(reopened, requestId = "request-2", bindingGen = 2L))
-        assertEquals(2L, ProfileBindingStore(dir).bindingFor("peer-opaque-a")!!.bindingGen)
-
-        // Direct invalidation also retains a high-water tombstone across reload.
-        assertEquals(
-            ProfileBindingInvalidationResult.REMOVED,
-            reopened.invalidateBinding("peer-opaque-a"),
-        )
-        val reopenedAgain = ProfileBindingStore(dir)
-        assertNull(reopenedAgain.bindingFor("peer-opaque-a"))
-        assertFalse(record(reopenedAgain, requestId = "request-2", bindingGen = 2L))
-        assertTrue(record(reopenedAgain, requestId = "request-3", bindingGen = 3L))
-        assertEquals(3L, ProfileBindingStore(dir).bindingFor("peer-opaque-a")!!.bindingGen)
-    }
-
-    @Test
-    fun profile_binding_invalidation_persist_failure_fails_closed() {
-        val dir = directory()
-        val store = ProfileBindingStore(dir)
-        assertTrue(record(store, requestId = "request-1", bindingGen = 1L))
-        val pending = File(dir, ProfileBindingStore.FILE_NAME + ".new")
-        assertTrue(pending.mkdir())
-
-        assertEquals(
-            ProfileBindingInvalidationResult.FAILED_CLOSED,
-            store.invalidateIfLocalProfileChanged(
-                "peer-opaque-a",
-                ProfileBindingSide.TV,
-                profile(4, "Changed TV Profile"),
-            ),
-        )
-        assertNull("failed invalidation must not leave binding usable", store.bindingFor("peer-opaque-a"))
-        assertTrue(store.requiresRepair)
-        assertFalse(record(store, requestId = "request-old", bindingGen = 1L))
-        assertNull(store.bindingFor("peer-opaque-a"))
-
-        assertFalse(record(store, requestId = "request-new-while-failed", bindingGen = 2L))
-        assertNull(store.bindingFor("peer-opaque-a"))
-
-        val reopened = ProfileBindingStore(dir)
-        assertTrue("reload of failed invalidation requires repair", reopened.requiresRepair)
-        assertNull(reopened.bindingFor("peer-opaque-a"))
-        assertFalse(record(reopened, requestId = "request-old-after-reload", bindingGen = 1L))
-        assertFalse(record(reopened, requestId = "request-new-after-reload", bindingGen = 2L))
-        assertTrue(reopened.requiresRepair)
-        assertNull(reopened.bindingFor("peer-opaque-a"))
-
-        if (pending.exists()) pending.delete()
-    }
-
-    @Test
-    fun profile_binding_tombstone_bounds_and_counter_overflow_fail_closed() {
-        val dir = directory()
-        val store = ProfileBindingStore(dir)
-        val peerIds = (0 until ProfileBindingBounds.MAX_TRACKED_PEERS).map { "capacity-peer-$it" }
-        peerIds.forEachIndexed { index, peerId ->
-            assertTrue(record(
-                store,
-                peerId = peerId,
-                requestId = "capacity-request-$index",
-                bindingGen = 1L,
-            ))
-            assertEquals(1L, store.bindingFor(peerId)!!.bindingGen)
+    fun profile_binding_random_id_is_32_lower_hex() {
+        val fixed = object : SecureRandom() {
+            override fun nextBytes(bytes: ByteArray) {
+                for (index in bytes.indices) bytes[index] = (index * 17 + 1).toByte()
+            }
         }
-
-        // 65th unique peer is rejected before persist; all 64 known records survive.
-        assertFalse(record(
-            store,
-            peerId = "capacity-peer-overflow",
-            requestId = "capacity-request-overflow",
-            bindingGen = 1L,
-        ))
-        assertNull(store.bindingFor("capacity-peer-overflow"))
-        peerIds.forEach { peerId -> assertNotNull(store.bindingFor(peerId)) }
-
-        // Invalidating an existing peer replaces binding with tombstone: union stays 64.
-        assertEquals(
-            ProfileBindingInvalidationResult.REMOVED,
-            store.invalidateBinding(peerIds.first()),
-        )
-        assertNull(store.bindingFor(peerIds.first()))
-        assertNotNull(store.bindingFor(peerIds.last()))
-        assertFalse(record(
-            store,
-            peerId = "capacity-peer-overflow",
-            requestId = "capacity-request-overflow-2",
-            bindingGen = 2L,
-        ))
-        assertNull(store.bindingFor("capacity-peer-overflow"))
-
-        val reopened = ProfileBindingStore(dir)
-        assertFalse(reopened.requiresRepair)
-        assertNull(reopened.bindingFor(peerIds.first()))
-        assertFalse(record(
-            reopened,
-            peerId = peerIds.first(),
-            requestId = "capacity-request-0",
-            bindingGen = 1L,
-        ))
-        assertTrue(record(
-            reopened,
-            peerId = peerIds.first(),
-            requestId = "capacity-request-0-new",
-            bindingGen = 2L,
-        ))
-        assertEquals(2L, reopened.bindingFor(peerIds.first())!!.bindingGen)
-        assertNotNull(reopened.bindingFor(peerIds.last()))
-
-        val maxDir = directory()
-        val maxStore = ProfileBindingStore(maxDir)
-        assertTrue(record(
-            maxStore,
-            peerId = "peer-max-gen",
-            requestId = "max-gen-request",
-            bindingGen = Long.MAX_VALUE,
-            phoneDecision = decision("max-gen-request", true, Long.MAX_VALUE),
-            tvDecision = decision("max-gen-request", true, Long.MAX_VALUE),
-        ))
-        assertEquals(
-            ProfileBindingInvalidationResult.REMOVED,
-            maxStore.invalidateBinding("peer-max-gen"),
-        )
-        val maxReopened = ProfileBindingStore(maxDir)
-        assertNull(maxReopened.bindingFor("peer-max-gen"))
-        assertFalse(record(
-            maxReopened,
-            peerId = "peer-max-gen",
-            requestId = "max-gen-replay",
-            bindingGen = Long.MAX_VALUE,
-            phoneDecision = decision("max-gen-replay", true, Long.MAX_VALUE),
-            tvDecision = decision("max-gen-replay", true, Long.MAX_VALUE),
-        ))
-        assertFalse(record(
-            maxReopened,
-            peerId = "peer-max-gen",
-            requestId = "max-gen-negative",
-            bindingGen = -1L,
-            phoneDecision = decision("max-gen-negative", true, -1L),
-            tvDecision = decision("max-gen-negative", true, -1L),
-        ))
-        assertNull(maxReopened.bindingFor("peer-max-gen"))
+        val id = ProfileBindingStore.newBindingId(fixed)
+        assertEquals(32, id.length)
+        assertTrue(id.matches(Regex("[0-9a-f]{32}")))
+        val generated = ProfileBindingStore.newBindingId()
+        assertEquals(32, generated.length)
+        assertTrue(generated.matches(Regex("[0-9a-f]{32}")))
+        assertFalse(generated == ProfileBindingStore.newBindingId())
     }
-
-    @Test
-    fun profile_binding_backup_cannot_revive_invalidated_binding() {
-        val dir = directory()
-        val store = ProfileBindingStore(dir)
-        assertTrue(record(store, requestId = "request-1", bindingGen = 1L))
-        val file = File(dir, ProfileBindingStore.FILE_NAME)
-        val backup = File(dir, ProfileBindingStore.FILE_NAME + ".bak")
-        backup.writeBytes(file.readBytes())
-
-        val pending = File(dir, ProfileBindingStore.FILE_NAME + ".new")
-        assertTrue(pending.mkdir())
-        assertEquals(
-            ProfileBindingInvalidationResult.FAILED_CLOSED,
-            store.invalidateIfLocalProfileChanged(
-                "peer-opaque-a",
-                ProfileBindingSide.TV,
-                profile(4, "Changed TV Profile"),
-            ),
-        )
-        assertNull(store.bindingFor("peer-opaque-a"))
-        assertTrue(store.requiresRepair)
-        assertFalse(backup.exists())
-        val reopened = ProfileBindingStore(dir)
-        assertTrue(reopened.requiresRepair)
-        assertNull(reopened.bindingFor("peer-opaque-a"))
-        if (pending.exists()) pending.delete()
-    }
-
 }

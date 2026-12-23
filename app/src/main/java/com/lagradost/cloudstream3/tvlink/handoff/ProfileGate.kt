@@ -1,6 +1,7 @@
 package com.lagradost.cloudstream3.tvlink.handoff
 
 import com.lagradost.cloudstream3.lanlink.wire.HandoffReason
+import com.lagradost.cloudstream3.lanlink.wire.HandoffValidation
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingRef
 
 internal object ProfileBindingBounds {
@@ -8,9 +9,6 @@ internal object ProfileBindingBounds {
     const val MAX_REQUEST_ID_BYTES = 128
     const val MAX_PROFILE_NAME_BYTES = 256
     const val MAX_REASON_DETAIL_BYTES = 64
-    const val MAX_TRACKED_PEERS = 64
-    const val MAX_BINDINGS = MAX_TRACKED_PEERS
-    const val MAX_TOMBSTONES = MAX_TRACKED_PEERS
 
     fun utf8Size(value: String): Int = value.toByteArray(Charsets.UTF_8).size
 
@@ -36,7 +34,7 @@ internal object ProfileBindingBounds {
             utf8Size(value) <= maxBytes &&
             !hasUnsafeCharacters(value)
 
-    /** Opaque identifiers are bounded printable ASCII (no whitespace/controls/Unicode). */
+    /** Opaque request ids are bounded printable ASCII (no whitespace/controls/Unicode). */
     fun isValidOpaqueId(value: String, maxBytes: Int): Boolean =
         value.isNotEmpty() &&
             value.length <= maxBytes &&
@@ -51,9 +49,9 @@ internal object ProfileBindingBounds {
         isValidText(binding.peerId, MAX_PEER_ID_BYTES) &&
             binding.phoneAccountKeyIndex >= 0 &&
             binding.tvAccountKeyIndex >= 0 &&
-            binding.bindingGen >= 1 &&
             isValidText(binding.phoneProfileName, MAX_PROFILE_NAME_BYTES) &&
-            isValidText(binding.tvProfileName, MAX_PROFILE_NAME_BYTES)
+            isValidText(binding.tvProfileName, MAX_PROFILE_NAME_BYTES) &&
+            HandoffValidation.isValidBindingId(binding.bindingId)
 
     /**
      * Wire reasonDetail is <=64 UTF-8 bytes with no controls/URL. If the stored
@@ -82,19 +80,19 @@ data class ProfileSnapshot(
             "profileNameLength=${profileName.length}, locked=$locked)"
 }
 
-/** Stored, explicitly approved phone/TV profile binding (index + name only). */
+/** Stored, explicitly approved phone/TV profile binding (index + name + random id). */
 data class ProfileBinding(
     val peerId: String,
     val phoneAccountKeyIndex: Int,
     val tvAccountKeyIndex: Int,
     val phoneProfileName: String,
     val tvProfileName: String,
-    val bindingGen: Long,
+    val bindingId: String,
 ) {
     override fun toString(): String =
         "ProfileBinding(peerPresent=${peerId.isNotBlank()}, " +
             "phoneAccountKeyIndex=$phoneAccountKeyIndex, " +
-            "tvAccountKeyIndex=$tvAccountKeyIndex, bindingGen=$bindingGen, " +
+            "tvAccountKeyIndex=$tvAccountKeyIndex, hasBindingId=${bindingId.isNotBlank()}, " +
             "hasPhoneProfileName=${phoneProfileName.isNotBlank()}, " +
             "hasTvProfileName=${tvProfileName.isNotBlank()})"
 }
@@ -132,11 +130,11 @@ data class ProfileGateResult(
 /**
  * Pure handoff profile gate.
  *
- * Checks the wire ref against the stored binding keyed by the authenticated peer,
- * and checks the receiver's current active profile against the bound TV snapshot.
- * Locked/missing active profiles fail closed as profile_locked; all other mismatches
- * fail closed as profile_mismatch. Mismatch detail is only ever the stored bound TV
- * profile name for the same authenticated peer, and only when it is wire-safe.
+ * Checks the wire ref, authenticated peer and current active TV profile against
+ * the stored binding. Locked/missing active profiles fail closed as profile_locked;
+ * all other mismatches fail closed as profile_mismatch. Mismatch detail is only
+ * ever the stored bound TV profile name for the same authenticated peer, and only
+ * when it is wire-safe.
  */
 object ProfileGate {
     fun evaluate(
@@ -171,7 +169,7 @@ object ProfileGate {
         val matches =
             ref.phoneAccountKeyIndex == storedBinding.phoneAccountKeyIndex &&
                 ref.tvAccountKeyIndex == storedBinding.tvAccountKeyIndex &&
-                ref.bindingGen == storedBinding.bindingGen &&
+                ref.bindingId == storedBinding.bindingId &&
                 activeProfile.accountKeyIndex == storedBinding.tvAccountKeyIndex &&
                 activeProfile.profileName == storedBinding.tvProfileName
         if (matches) {

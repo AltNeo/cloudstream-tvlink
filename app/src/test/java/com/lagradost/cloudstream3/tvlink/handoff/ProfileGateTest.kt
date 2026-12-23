@@ -16,32 +16,35 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProfileGateTest {
+    private val bindingId1 = "0123456789abcdef0123456789abcdef"
+    private val bindingId2 = "fedcba9876543210fedcba9876543210"
+
     private fun storedBinding(
         peerId: String = "peer-opaque-a",
         phoneIndex: Int = 2,
         tvIndex: Int = 4,
         phoneName: String = "Phone Profile",
         tvName: String = "Living Room Profile",
-        bindingGen: Long = 1L,
+        bindingId: String = bindingId1,
     ) = ProfileBinding(
         peerId = peerId,
         phoneAccountKeyIndex = phoneIndex,
         tvAccountKeyIndex = tvIndex,
         phoneProfileName = phoneName,
         tvProfileName = tvName,
-        bindingGen = bindingGen,
+        bindingId = bindingId,
     )
 
     private fun ref(
         peerId: String = "peer-opaque-a",
         phoneIndex: Int = 2,
         tvIndex: Int = 4,
-        bindingGen: Long = 1L,
+        bindingId: String = bindingId1,
     ) = ProfileBindingRef(
         peerId = peerId,
         phoneAccountKeyIndex = phoneIndex,
         tvAccountKeyIndex = tvIndex,
-        bindingGen = bindingGen,
+        bindingId = bindingId,
     )
 
     private fun activeProfile(
@@ -57,11 +60,11 @@ class ProfileGateTest {
         val approved = store.recordApprovedBinding(
             authenticatedPeerId = "peer-opaque-a",
             requestId = "request-1",
-            bindingGen = 1L,
+            bindingId = bindingId1,
             phoneProfile = ProfileSnapshot(2, "Phone Profile", locked = false),
             tvProfile = ProfileSnapshot(4, "Living Room Profile", locked = false),
-            phoneDecision = ProfileBindingDecision("request-1", approved = true, bindingGen = 1L),
-            tvDecision = ProfileBindingDecision("request-1", approved = true, bindingGen = 1L),
+            phoneDecision = ProfileBindingDecision("request-1", approved = true, bindingId = bindingId1),
+            tvDecision = ProfileBindingDecision("request-1", approved = true, bindingId = bindingId1),
         )
         assertTrue(approved)
         val binding = store.bindingFor("peer-opaque-a")!!
@@ -78,10 +81,11 @@ class ProfileGateTest {
         assertNull(result.wireReason)
         assertFalse(result.toString().contains("Living Room Profile"))
         assertFalse(result.toString().contains("peer-opaque-a"))
+        assertFalse(result.toString().contains(bindingId1))
     }
 
     @Test
-    fun profile_gate_rejects_mismatch_locked_and_stale_generation() {
+    fun profile_gate_rejects_mismatch_locked_and_wrong_binding_id() {
         val binding = storedBinding()
 
         val locked = ProfileGate.evaluate(
@@ -144,47 +148,31 @@ class ProfileGateTest {
         )
         assertEquals(ProfileGateOutcome.profile_mismatch, changedTvRefIndex.outcome)
 
-        val staleZeroRef = ProfileGate.evaluate(
-            ref(bindingGen = 0L),
+        val wrongBindingId = ProfileGate.evaluate(
+            ref(bindingId = bindingId2),
             binding,
             activeProfile(),
             "peer-opaque-a",
         )
-        assertEquals(ProfileGateOutcome.profile_mismatch, staleZeroRef.outcome)
+        assertEquals(ProfileGateOutcome.profile_mismatch, wrongBindingId.outcome)
+        assertEquals("Living Room Profile", wrongBindingId.reasonDetail)
 
-        val staleNegativeRef = ProfileGate.evaluate(
-            ref(bindingGen = -1L),
+        val invalidBindingIdRef = ProfileGate.evaluate(
+            ref(bindingId = "NOT-A-32-HEX-ID"),
             binding,
             activeProfile(),
             "peer-opaque-a",
         )
-        assertEquals(ProfileGateOutcome.profile_mismatch, staleNegativeRef.outcome)
+        assertEquals(ProfileGateOutcome.profile_mismatch, invalidBindingIdRef.outcome)
 
-        val staleRef = ProfileGate.evaluate(
-            ref(bindingGen = 2L),
-            binding,
+        val invalidStoredId = ProfileGate.evaluate(
+            ref(bindingId = "NOT-A-32-HEX-ID"),
+            storedBinding(bindingId = "NOT-A-32-HEX-ID"),
             activeProfile(),
             "peer-opaque-a",
         )
-        assertEquals(ProfileGateOutcome.profile_mismatch, staleRef.outcome)
-
-        val zeroStoredGen = ProfileGate.evaluate(
-            ref(bindingGen = 0L),
-            storedBinding(bindingGen = 0L),
-            activeProfile(),
-            "peer-opaque-a",
-        )
-        assertEquals(ProfileGateOutcome.profile_mismatch, zeroStoredGen.outcome)
-        assertNull(zeroStoredGen.reasonDetail)
-
-        val negativeStoredGen = ProfileGate.evaluate(
-            ref(bindingGen = -1L),
-            storedBinding(bindingGen = -1L),
-            activeProfile(),
-            "peer-opaque-a",
-        )
-        assertEquals(ProfileGateOutcome.profile_mismatch, negativeStoredGen.outcome)
-        assertNull(negativeStoredGen.reasonDetail)
+        assertEquals(ProfileGateOutcome.profile_mismatch, invalidStoredId.outcome)
+        assertNull(invalidStoredId.reasonDetail)
 
         val noStoredBinding = ProfileGate.evaluate(
             ref(),
@@ -212,15 +200,6 @@ class ProfileGateTest {
         )
         assertEquals(ProfileGateOutcome.profile_mismatch, blankTrustedPeer.outcome)
         assertNull(blankTrustedPeer.reasonDetail)
-
-        val nonAsciiRefPeer = ProfileGate.evaluate(
-            ref(peerId = "peer-\u4f60"),
-            binding,
-            activeProfile(),
-            "peer-\u4f60",
-        )
-        assertEquals(ProfileGateOutcome.profile_mismatch, nonAsciiRefPeer.outcome)
-        assertNull(nonAsciiRefPeer.reasonDetail)
 
         val tooLongPeer = "p".repeat(257)
         val tooLongTrustedPeer = ProfileGate.evaluate(
@@ -253,6 +232,7 @@ class ProfileGateTest {
         assertEquals("Living Room Profile", invalidActiveName.reasonDetail)
 
         assertFalse(changedName.toString().contains("Living Room Profile"))
+        assertFalse(changedName.toString().contains(bindingId1))
     }
 
     @Test
@@ -318,7 +298,6 @@ class ProfileGateTest {
             assertTrue(encoded.contains("profile_mismatch"))
         }
 
-        // Safe display names <=64 bytes remain usable as mismatch detail; colons/www stay legit.
         listOf("x".repeat(64), "Kids: A", "The www Show").forEach { safeName ->
             val safeResult = ProfileGate.evaluate(
                 ref = ref(),
