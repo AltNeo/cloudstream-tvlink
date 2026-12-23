@@ -44,6 +44,7 @@ internal class HandoffCoordinator(
     private val playStartTimeoutMs: Long = PROFILE_PLAY_START_TIMEOUT_MS,
 ) {
     private class Pending(
+        val operationToken: Long,
         val operationId: String,
         val peerId: String,
         val tvName: String,
@@ -65,23 +66,32 @@ internal class HandoffCoordinator(
     val status: StateFlow<TvHandoffUpdate> = mutableStatus
 
     private var currentOperationId: String? = null
+    private var currentOperationToken: Long = 0L
     private var pending: Pending? = null
 
-    /** Starts a new UI operation, cancelling any superseded pending/consent work without a late failure. */
-    fun begin(operationId: String) {
+    /**
+     * Claims a new UI operation synchronously before any async I/O. Returns the operation token
+     * that all later map/reject/send/consent callbacks must carry; older tokens can never take
+     * over a newer operation even when their I/O is slow or non-cooperative.
+     */
+    fun begin(operationId: String): Long {
         var old: Pending? = null
+        val token: Long
         synchronized(lock) {
-            if (currentOperationId == operationId && pending == null) return
             old = pending
             pending = null
             old?.completion?.complete(Unit)
+            currentOperationToken += 1L
             currentOperationId = operationId
+            token = currentOperationToken
         }
         old?.let { cancelConsentFor(it) }
+        return token
     }
 
-    /** Publishes a pre-send failure tagged with [operationId] if it is still the current operation. */
+    /** Publishes a pre-send failure tagged with [operationId] if token and operation still match. */
     fun reject(
+        operationToken: Long,
         operationId: String,
         tvName: String,
         failure: HandoffFailure,
@@ -95,9 +105,9 @@ internal class HandoffCoordinator(
             canPlayHere = canPlayHere && failure == HandoffFailure.DISCONNECTED,
         )
         synchronized(lock) {
-            if (currentOperationId != operationId) return
+            if (!isCurrentOperation(operationToken, operationId)) return
             val p = pending
-            if (p != null && p.operationId == operationId) {
+            if (p != null && p.operationToken == operationToken) {
                 pending = null
                 p.completion.complete(Unit)
             }
@@ -110,17 +120,21 @@ internal class HandoffCoordinator(
      * Suspends until the Handoff is handed to the transport (or fails/declines/times out).
      */
     suspend fun send(
+        operationToken: Long,
         operationId: String,
         peerId: String,
         tvName: String,
         mapped: MappedHandoff,
         startPositionMs: Long?,
     ) {
-        begin(operationId)
+        synchronized(lock) {
+            if (!isCurrentOperation(operationToken, operationId)) return
+        }
         val session = sessionPort.currentSession()
         val sessionFailure = validateSession(session, peerId)
         if (sessionFailure != null) {
             reject(
+                operationToken = operationToken,
                 operationId = operationId,
                 tvName = tvName,
                 failure = sessionFailure,
@@ -132,6 +146,7 @@ internal class HandoffCoordinator(
         val completion = CompletableDeferred<Unit>()
         val drops = HandoffText.dropsOf(mapped.droppedBySource)
         val active = Pending(
+            operationToken = operationToken,
             operationId = operationId,
             peerId = peerId,
             tvName = tvName,
@@ -142,13 +157,13 @@ internal class HandoffCoordinator(
             completion = completion,
         )
         synchronized(lock) {
-            if (currentOperationId != operationId) {
+            if (!isCurrentOperation(operationToken, operationId)) {
                 completion.complete(Unit)
                 return
             }
             pending = active
         }
-        publish(operationId, TvHandoffStatus.Sending(tvName, drops))
+        publish(operationToken, operationId, TvHandoffStatus.Sending(tvName, drops))
 
         try {
             val existingRef = consent.outgoingHandoffRef(activeSession)
@@ -167,7 +182,7 @@ internal class HandoffCoordinator(
 
             val consentRequestId = newConsentRequestId()
             synchronized(lock) {
-                if (pending !== active || currentOperationId != operationId) return
+                if (pending !== active || !isCurrentOperation(operationToken, operationId)) return
                 active.consentRequestId = consentRequestId
             }
             val started = consent.startPhoneConsent(
@@ -175,7 +190,7 @@ internal class HandoffCoordinator(
                 phoneProfile = activeSession.localProfile ?: return,
                 session = activeSession,
             ) { approvedRequestId ->
-                onConsentApproved(operationId, approvedRequestId)
+                onConsentApproved(operationToken, operationId, approvedRequestId)
             }
             if (!started) {
                 val failure = if (activeSession.localProfile?.locked == true) {
@@ -348,11 +363,13 @@ internal class HandoffCoordinator(
         return false
     }
 
-    private fun onConsentApproved(operationId: String, approvedRequestId: String) {
+    private fun onConsentApproved(operationToken: Long, operationId: String, approvedRequestId: String) {
         val active: Pending
         synchronized(lock) {
             val p = pending ?: return
-            if (p.operationId != operationId || p.consentRequestId != approvedRequestId) return
+            if (!isCurrentOperation(operationToken, operationId)) return
+            if (p.operationToken != operationToken || p.operationId != operationId) return
+            if (p.consentRequestId != approvedRequestId) return
             if (p.sentAtMillis != null || p.handoffId != null) return
             active = p
         }
@@ -424,7 +441,8 @@ internal class HandoffCoordinator(
         }
 
         synchronized(lock) {
-            if (pending !== active || currentOperationId != operationId || active.handoffId != null) return
+            if (pending !== active || !isCurrentOperation(active.operationToken, operationId)) return
+            if (active.handoffId != null) return
             active.handoffId = handoffId
             active.sentSession = session
             active.sentAtMillis = clockMillis()
@@ -471,7 +489,7 @@ internal class HandoffCoordinator(
             if (p.operationId != operationId) return false
             pending = null
             p.completion.complete(Unit)
-            if (currentOperationId == operationId) {
+            if (isCurrentOperation(p.operationToken, operationId)) {
                 mutableStatus.value = TvHandoffUpdate(operationId, build(p))
             }
             return true
@@ -519,12 +537,15 @@ internal class HandoffCoordinator(
         }
     }
 
-    private fun publish(operationId: String, status: TvHandoffStatus) {
+    private fun publish(operationToken: Long, operationId: String, status: TvHandoffStatus) {
         synchronized(lock) {
-            if (currentOperationId != operationId) return
+            if (!isCurrentOperation(operationToken, operationId)) return
             mutableStatus.value = TvHandoffUpdate(operationId, status)
         }
     }
+
+    private fun isCurrentOperation(operationToken: Long, operationId: String): Boolean =
+        currentOperationToken == operationToken && currentOperationId == operationId
 
     private fun validateSession(
         session: ProfileBindingSessionContext?,
