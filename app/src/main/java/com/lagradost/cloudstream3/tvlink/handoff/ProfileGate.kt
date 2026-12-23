@@ -8,8 +8,9 @@ internal object ProfileBindingBounds {
     const val MAX_REQUEST_ID_BYTES = 128
     const val MAX_PROFILE_NAME_BYTES = 256
     const val MAX_REASON_DETAIL_BYTES = 64
-    const val MAX_BINDINGS = 64
-    const val MAX_TOMBSTONES = 64
+    const val MAX_TRACKED_PEERS = 64
+    const val MAX_BINDINGS = MAX_TRACKED_PEERS
+    const val MAX_TOMBSTONES = MAX_TRACKED_PEERS
 
     fun utf8Size(value: String): Int = value.toByteArray(Charsets.UTF_8).size
 
