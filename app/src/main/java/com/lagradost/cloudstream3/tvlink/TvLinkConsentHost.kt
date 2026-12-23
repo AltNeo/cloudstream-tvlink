@@ -1,0 +1,258 @@
+package com.lagradost.cloudstream3.tvlink
+
+import com.lagradost.cloudstream3.lanlink.wire.Handoff
+import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
+import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
+import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingOffer
+import com.lagradost.cloudstream3.tvlink.handoff.MappedWirePlayback
+import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingSessionContext
+import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingStore
+import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingTransport
+import com.lagradost.cloudstream3.tvlink.handoff.ReceiverHandoffHandler
+import com.lagradost.cloudstream3.tvlink.handoff.TvLauncher
+import com.lagradost.cloudstream3.tvlink.handoff.WirePlaybackMapper
+import java.util.IdentityHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.flow.StateFlow
+
+/**
+ * Per-live-session TV consent host. Fresh session/profile/host/grant context is requested
+ * from the owner at every callback; prompt visibility is true only after the UI host reports
+ * the prompt actually rendered while RESUMED.
+ */
+internal class TvLinkConsentHost(
+    store: ProfileBindingStore,
+    transport: ProfileBindingTransport,
+    private val contextProvider: () -> ProfileBindingSessionContext?,
+    newBindingId: () -> String = { ProfileBindingStore.newBindingId() },
+    private val clockMillis: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val onStateChanged: (ProfileBindingConsentUiState) -> Unit = {},
+) {
+    private val runtime = TvLinkProfileConsent(
+        role = ProfileConsentRole.TV,
+        store = store,
+        transport = transport,
+        newBindingId = newBindingId,
+        clockMillis = clockMillis,
+    )
+    val state: StateFlow<ProfileBindingConsentUiState> = runtime.state
+    private var renderedRequestId: String? = null
+    private var resumed = false
+
+    fun onOffer(offer: ProfileBindingOffer): Boolean {
+        val context = contextProvider() ?: return false
+        val result = runtime.onOffer(offer, context)
+        publish()
+        return result
+    }
+
+    fun onPhoneDecision(decision: ProfileBindingDecision): Boolean {
+        val context = contextProvider() ?: return false
+        val result = runtime.onPhoneDecision(decision, context)
+        publish()
+        return result
+    }
+
+    fun onPromptRendered(requestId: String, resumed: Boolean): Boolean {
+        this.resumed = resumed
+        if (!resumed) {
+            renderedRequestId = null
+            val hidden = runtime.onTvPromptHidden(requestId)
+            publish()
+            return hidden
+        }
+        renderedRequestId = requestId
+        val visible = runtime.onTvPromptVisible(requestId)
+        publish()
+        return visible
+    }
+
+    fun onResumedChanged(resumed: Boolean) {
+        this.resumed = resumed
+        if (!resumed) {
+            val requestId = renderedRequestId
+            renderedRequestId = null
+            runtime.onTvPromptHidden(requestId)
+            publish()
+        }
+    }
+
+    fun onTvOk(requestId: String): Boolean {
+        if (!resumed || renderedRequestId != requestId) return false
+        val context = contextProvider() ?: return false
+        val result = runtime.onTvOk(requestId, context)
+        publish()
+        return result
+    }
+
+    fun onTvCancel(requestId: String): Boolean {
+        val context = contextProvider() ?: return false
+        val result = runtime.onTvCancel(requestId, context)
+        publish()
+        return result
+    }
+
+    fun onHostStateChanged(): Boolean {
+        val result = runtime.onLocalStateChanged(contextProvider())
+        publish()
+        return result
+    }
+
+    fun onSessionDisconnected() {
+        runtime.onSessionDisconnected()
+        publish()
+    }
+
+    fun tick(nowMillis: Long = clockMillis()): Boolean {
+        val result = runtime.checkTimeout(nowMillis)
+        publish()
+        return result
+    }
+
+    fun onLocalProfileChanged(authenticatedPeerId: String, currentProfile: com.lagradost.cloudstream3.tvlink.handoff.ProfileSnapshot?): Boolean {
+        val result = runtime.onLocalProfileChanged(authenticatedPeerId, currentProfile)
+        publish()
+        return result
+    }
+
+    fun forgetPeer(authenticatedPeerId: String): Boolean {
+        val result = runtime.forgetPeer(authenticatedPeerId)
+        publish()
+        return result
+    }
+
+    fun currentPrompt(): BindingConsentPrompt? = runtime.bindingConsentPrompt()
+
+    private fun publish() {
+        onStateChanged(runtime.state.value)
+    }
+}
+
+/**
+ * Production-shaped receiver session port: routes typed envelopes on IO, creates a fresh
+ * consent host per live session, drives 60 s monotonic timeout ticks, and runs handoff
+ * launch through the existing TvLauncher/TvLaunchSession contract.
+ */
+internal class TvLinkReceiverSessionPort(
+    private val store: ProfileBindingStore,
+    private val launcher: TvLauncher,
+    private val contextProvider: (ReceiverSessionTransport) -> ProfileBindingSessionContext?,
+    private val onConsentState: (ReceiverSessionTransport, ProfileBindingConsentUiState) -> Unit = { _, _ -> },
+    private val clockMillis: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val playbackMapper: suspend (Handoff) -> MappedWirePlayback = { WirePlaybackMapper.map(it) },
+    private val ioExecutor: java.util.concurrent.ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "tvlink-consent-io").apply { isDaemon = true }
+    },
+    private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "tvlink-consent-timer").apply { isDaemon = true }
+    },
+) : ReceiverSessionPort, AutoCloseable {
+    private class SessionState(
+        val session: ReceiverSessionTransport,
+        val host: TvLinkConsentHost,
+        val handler: ReceiverHandoffHandler,
+        var ticker: ScheduledFuture<*>? = null,
+    )
+
+    private val lock = Any()
+    private val sessions = IdentityHashMap<ReceiverSessionTransport, SessionState>()
+
+    override fun onSessionOpened(session: ReceiverSessionTransport) {
+        val host = TvLinkConsentHost(
+            store = store,
+            transport = session,
+            contextProvider = { contextProvider(session) },
+            clockMillis = clockMillis,
+            onStateChanged = { state -> onConsentState(session, state) },
+        )
+        val handler = ReceiverHandoffHandler(launcher, playbackMapper)
+        val state = SessionState(session, host, handler)
+        synchronized(lock) { sessions[session] = state }
+        state.ticker = scheduler.scheduleAtFixedRate(
+            {
+                ioExecutor.execute {
+                    try {
+                        host.tick(clockMillis())
+                        host.onHostStateChanged()
+                    } catch (_: Exception) {
+                        // Session may have closed between ticks.
+                    }
+                }
+            },
+            TICK_MILLIS,
+            TICK_MILLIS,
+            TimeUnit.MILLISECONDS,
+        )
+    }
+
+    override fun onSessionClosed(session: ReceiverSessionTransport) {
+        val state = synchronized(lock) { sessions.remove(session) } ?: return
+        state.ticker?.cancel(false)
+        ioExecutor.execute {
+            try {
+                state.host.onSessionDisconnected()
+            } catch (_: Exception) {
+                // Session is already closed.
+            }
+        }
+    }
+
+    override fun onPayload(session: ReceiverSessionTransport, payload: Any): Boolean {
+        val state = synchronized(lock) { sessions[session] } ?: return false
+        return when (payload) {
+            is Handoff -> {
+                ioExecutor.execute {
+                    try {
+                        state.handler.handle(payload, session)
+                    } catch (_: Exception) {
+                        // Handler fails closed; no launch/status on unexpected failure.
+                    }
+                }
+                true
+            }
+            is ProfileBindingOffer -> {
+                ioExecutor.execute { state.host.onOffer(payload) }
+                true
+            }
+            is ProfileBindingDecision -> {
+                ioExecutor.execute { state.host.onPhoneDecision(payload) }
+                true
+            }
+            is HandoffStatus -> true
+            else -> false
+        }
+    }
+
+    /** Test hook: drive pending consent deadlines deterministically on the IO owner. */
+    fun checkTimeouts(nowMillis: Long) {
+        val snapshot = synchronized(lock) { sessions.values.toList() }
+        ioExecutor.execute {
+            snapshot.forEach { state ->
+                try {
+                    state.host.tick(nowMillis)
+                    state.host.onHostStateChanged()
+                } catch (_: Exception) {
+                    // Ignore closed sessions.
+                }
+            }
+        }
+    }
+
+    override fun close() {
+        val snapshot = synchronized(lock) {
+            val values = sessions.values.toList()
+            sessions.clear()
+            values
+        }
+        snapshot.forEach { it.ticker?.cancel(false) }
+        scheduler.shutdownNow()
+        ioExecutor.shutdownNow()
+    }
+
+    private companion object {
+        const val TICK_MILLIS = 250L
+    }
+}

@@ -16,6 +16,7 @@ import com.lagradost.cloudstream3.lanlink.transport.TransportDeadlineScheduler
 import com.lagradost.cloudstream3.lanlink.wire.Bye
 import com.lagradost.cloudstream3.lanlink.wire.Hello
 import com.lagradost.cloudstream3.lanlink.wire.WireCodec
+import com.lagradost.cloudstream3.lanlink.wire.WireEnvelope
 import com.lagradost.cloudstream3.lanlink.wire.WireMessage
 import java.io.IOException
 import java.net.Inet4Address
@@ -24,6 +25,7 @@ import java.net.NetworkInterface
 import java.security.MessageDigest
 import java.util.IdentityHashMap
 import java.util.Timer
+import java.util.UUID
 import java.util.TimerTask
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -39,6 +41,7 @@ internal class TvLinkReceiverRuntime(
     private val listenerForTest: (() -> TvLinkReceiverListener)? = null,
     private val connectionListenerForTest: (((TvLinkSocket) -> Unit) -> TvLinkReceiverListener)? = null,
     private val dispatchAuthorizationForTest: (((String) -> Boolean) -> ReceiverDispatchAuthorization)? = null,
+    private val sessionPort: ReceiverSessionPort? = null,
 ) : AutoCloseable {
     private val lock = Any()
     private var active = false
@@ -54,6 +57,7 @@ internal class TvLinkReceiverRuntime(
         dispatchAuthorizationForTest?.invoke(::isPinned) ?: receiverDispatchAuthorization(::isPinned)
     private var dispatchLiveAuthorization: Any? = null
     private var dispatchGateAuthorization: Any? = null
+    private var sessionSequence = 0L
     private val liveSessions = IdentityHashMap<Any, LiveSession>()
 
     private val scheduler = object : TransportDeadlineScheduler {
@@ -220,6 +224,7 @@ internal class TvLinkReceiverRuntime(
         var transport: NoiseTransport? = null
         var reader: Future<InboundEnd>? = null
         var session: Any? = null
+        var liveEntry: LiveSession? = null
         try {
             val workerPool = synchronized(lock) { workers } ?: return
             reader = workerPool.submit<InboundEnd> { socket.runReceiver() }
@@ -263,26 +268,56 @@ internal class TvLinkReceiverRuntime(
                     }
                     dispatchGate.registerAuthenticatedSession(gateAuthorization, liveSession, peerId)
                     transports += live
-                    liveSessions[liveSession] = LiveSession(liveSession, peerId, live, socket)
+                    val entry = LiveSession(liveSession, peerId, live, socket)
+                    liveSessions[liveSession] = entry
+                    liveEntry = entry
                     session = liveSession
                     true
                 }
             }
             if (!keep) return
+            val entry = liveEntry ?: return
+            val generation = synchronized(lock) { ++sessionSequence }
+            val adapter = ReceiverSessionTransport(
+                canonicalSession = liveSession,
+                authenticatedPeerId = peerId,
+                sessionToken = UUID.randomUUID().toString(),
+                sessionGeneration = generation,
+                sendEnvelope = { envelope -> sendEnvelope(entry, envelope) },
+                liveCheck = {
+                    synchronized(lock) {
+                        active && liveSessions[liveSession] === entry && entry.open
+                    }
+                },
+                authorizePlayCheck = {
+                    val pinnedPlay = state.peer(peerId)?.grants?.contains("play") == true
+                    if (!pinnedPlay) {
+                        false
+                    } else {
+                        var allowed = false
+                        val dispatched = dispatchGate.dispatch(liveSession) { allowed = true }
+                        dispatched && allowed
+                    }
+                },
+            )
+            entry.adapter = adapter
+            try {
+                sessionPort?.onSessionOpened(adapter)
+            } catch (_: Exception) {
+                closeLiveSession(entry)
+                return
+            }
             pairedPeerId?.let { peerId ->
                 val name = state.peer(peerId)?.name?.takeIf { it.isNotBlank() } ?: "Phone"
                 state.notifyPairingSucceeded(peerId, name)
             }
-            runLiveSession(liveSession, live, socket)
+            runLiveSession(entry)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         } catch (_: Exception) {
             // Rejected, malformed or closed sessions are cleaned up below.
         } finally {
-            session?.let { ended ->
-                dispatchGate.closeSession(ended)
-                synchronized(lock) { liveSessions.remove(ended) }
-            }
+            liveEntry?.let { closeLiveSession(it) }
             reader?.cancel(true)
             transport?.let { live ->
                 synchronized(lock) { transports.remove(live) }
@@ -293,13 +328,55 @@ internal class TvLinkReceiverRuntime(
         }
     }
 
-    private fun runLiveSession(session: Any, transport: NoiseTransport, socket: TvLinkSocket) {
+    private fun sendEnvelope(live: LiveSession, envelope: WireEnvelope): Boolean {
+        if (!live.open) return false
+        val encoded = try {
+            WireCodec.encode(envelope)
+        } catch (_: Exception) {
+            return false
+        }
+        val payload = encoded.encodeToByteArray()
+        return try {
+            synchronized(live.transportLock) {
+                if (!live.open) return false
+                val ciphertext = live.transport.writeMessage(payload)
+                live.socket.send(ciphertext)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun closeLiveSession(live: LiveSession) {
+        live.open = false
+        val adapter = live.adapter
+        if (adapter != null && adapter.markClosed()) {
+            try {
+                sessionPort?.onSessionClosed(adapter)
+            } catch (_: Exception) {
+                // Session cleanup must continue.
+            }
+        }
+        dispatchGate.closeSession(live.session)
+        synchronized(lock) { liveSessions.remove(live.session) }
+        closeQuietly(live.transport)
+        closeQuietly(live.socket)
+    }
+
+    private fun runLiveSession(live: LiveSession) {
+        val session = live.session
+        val transport = live.transport
+        val socket = live.socket
         while (true) {
             val frame = socket.take() ?: return
-            val plaintext = try {
-                transport.readMessage(frame)
-            } catch (_: Exception) {
-                return
+            val plaintext = synchronized(live.transportLock) {
+                if (!live.open) return
+                try {
+                    transport.readMessage(frame)
+                } catch (_: Exception) {
+                    return
+                }
             }
             val message = try {
                 WireCodec.decode(plaintext.decodeToString())
@@ -309,12 +386,21 @@ internal class TvLinkReceiverRuntime(
             when (message) {
                 is WireMessage.Known -> {
                     val body = message.payload
-                    if (body !is Hello && body !is Bye) continue
-                    var close = body is Bye
-                    val allowed = dispatchGate.dispatch(session) {
-                        if (body is Bye) close = true
+                    if (body is Hello || body is Bye) {
+                        var close = body is Bye
+                        val allowed = dispatchGate.dispatch(session) {
+                            if (body is Bye) close = true
+                        }
+                        if (!allowed || close) return
+                    } else {
+                        val adapter = live.adapter ?: continue
+                        val consumed = try {
+                            sessionPort?.onPayload(adapter, body) ?: false
+                        } catch (_: Exception) {
+                            false
+                        }
+                        if (!consumed) continue
                     }
-                    if (!allowed || close) return
                 }
                 is WireMessage.VersionMismatch -> {
                     var close = false
@@ -463,11 +549,7 @@ internal class TvLinkReceiverRuntime(
             }
             closing = matches
         }
-        closing.forEach { live ->
-            dispatchGate.closeSession(live.session)
-            closeQuietly(live.transport)
-            closeQuietly(live.socket)
-        }
+        closing.forEach { live -> closeLiveSession(live) }
     }
 
     fun fenceDispatchAuthorization() {
@@ -479,11 +561,7 @@ internal class TvLinkReceiverRuntime(
             closing = liveSessions.values.toList()
             liveSessions.clear()
         }
-        closing.forEach { live ->
-            dispatchGate.closeSession(live.session)
-            closeQuietly(live.transport)
-            closeQuietly(live.socket)
-        }
+        closing.forEach { live -> closeLiveSession(live) }
     }
 
     fun invalidateOffer() {
@@ -503,13 +581,13 @@ internal class TvLinkReceiverRuntime(
         val ownedAcceptor: ExecutorService?
         val ownedWorkers: ExecutorService?
         val ownedAlarms: Timer?
-        val ownedSessions: List<Any>
+        val ownedSessions: List<LiveSession>
         synchronized(lock) {
             active = false
             pairingScreenVisible = false
             dispatchLiveAuthorization = null
             dispatchGateAuthorization = null
-            ownedSessions = liveSessions.keys.toList()
+            ownedSessions = liveSessions.values.toList()
             liveSessions.clear()
             ownedListener = listener
             listener = null
@@ -525,7 +603,7 @@ internal class TvLinkReceiverRuntime(
             ownedAlarms = alarms
             alarms = null
         }
-        ownedSessions.forEach(dispatchGate::closeSession)
+        ownedSessions.forEach { live -> closeLiveSession(live) }
         ownedListener?.close()
         ownedSockets.forEach(::closeQuietly)
         ownedTransports.forEach(::closeQuietly)
@@ -542,7 +620,13 @@ internal class TvLinkReceiverRuntime(
         val peerId: String,
         val transport: NoiseTransport,
         val socket: TvLinkSocket,
-    )
+    ) {
+        val transportLock = Any()
+        @Volatile
+        var open: Boolean = true
+        @Volatile
+        var adapter: ReceiverSessionTransport? = null
+    }
 
     private companion object {
         const val DEFAULT_PORT = 46910

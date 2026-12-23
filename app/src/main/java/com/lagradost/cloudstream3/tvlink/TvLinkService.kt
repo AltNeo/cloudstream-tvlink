@@ -14,6 +14,8 @@ import androidx.core.app.NotificationCompat
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.lanlink.pairing.PairingWindow
 import java.io.IOException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 
 /** Coordinates the foreground service with the app's current receiver authorization. */
 internal object TvLinkReceiverBridge {
@@ -27,6 +29,15 @@ internal object TvLinkReceiverBridge {
     private var desired = false
     private var pairingScreenVisible = false
     private val pairingWindow = PairingWindow()
+    private val mutableConsentState = MutableStateFlow<ProfileBindingConsentUiState>(ProfileBindingConsentUiState.Idle)
+    val consentState: StateFlow<ProfileBindingConsentUiState> = mutableConsentState
+
+    @Volatile
+    var sessionPort: ReceiverSessionPort? = null
+
+    fun onConsentState(session: ReceiverSessionTransport, state: ProfileBindingConsentUiState) {
+        mutableConsentState.value = state
+    }
 
     @Volatile
     var lastError: IOException? = null
@@ -146,6 +157,7 @@ internal object TvLinkReceiverBridge {
             authorization = currentAuthorization,
             stopReceiver = stopReceiver,
             publishError = publishError,
+            sessionPort = sessionPort,
         )
         created.setPairingScreenVisible(pairingScreenVisible)
         serviceOwner = owner

@@ -12,7 +12,13 @@ import com.lagradost.cloudstream3.lanlink.pairing.PhonePairingExchange
 import com.lagradost.cloudstream3.lanlink.transport.TransportAlarm
 import com.lagradost.cloudstream3.lanlink.transport.TransportDeadlineScheduler
 import com.lagradost.cloudstream3.lanlink.wire.Bye
+import com.lagradost.cloudstream3.lanlink.wire.Handoff
+import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
 import com.lagradost.cloudstream3.lanlink.wire.Hello
+import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
+import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingOffer
+import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingQuote
+import com.lagradost.cloudstream3.lanlink.wire.WireEnvelope
 import com.lagradost.cloudstream3.lanlink.wire.WireCodec
 import com.lagradost.cloudstream3.lanlink.wire.WireFormatException
 import com.lagradost.cloudstream3.lanlink.wire.WireMessage
@@ -40,8 +46,12 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Owns phone pairing and pinned IK reconnect sessions. Ready is published only after the
@@ -55,9 +65,13 @@ internal class TvLinkPhoneRuntime(
     phoneStateSink: MutableStateFlow<TvLinkPhoneState> = MutableStateFlow(TvLinkPhoneState()),
     private val initialRetryMillis: Long = 1_000L,
     private val maxRetryMillis: Long = 30_000L,
-) : TvLinkPairingActions, TvLinkPhoneActions, AutoCloseable {
+) : TvLinkPairingActions, TvLinkPhoneActions, TvLinkPhoneLiveGateway, AutoCloseable {
     private val mutablePhoneState = phoneStateSink
     override val phoneState: StateFlow<TvLinkPhoneState> = mutablePhoneState
+    private val mutableTargets = MutableStateFlow<List<TvLinkPhoneTarget>>(emptyList())
+    override val targets: StateFlow<List<TvLinkPhoneTarget>> = mutableTargets
+    private val mutableIncoming = MutableSharedFlow<TvLinkPhoneInbound>(extraBufferCapacity = 64)
+    override val incoming: SharedFlow<TvLinkPhoneInbound> = mutableIncoming
 
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val workMutex = Mutex()
@@ -70,6 +84,7 @@ internal class TvLinkPhoneRuntime(
     private var reconnectJob: Job? = null
     private var activeAttempt: AttemptHandle? = null
     private var liveSession: LiveSession? = null
+    private var sessionSequence = 0L
     private val forgottenRegistration: AutoCloseable =
         state.addPeerForgottenListener { peerId -> onPeerForgotten(peerId) }
 
@@ -134,6 +149,7 @@ internal class TvLinkPhoneRuntime(
                 job = reconnectJob.also { reconnectJob = null }
                 attempt = activeAttempt.also { activeAttempt = null }
                 session = liveSession.also { liveSession = null }
+                if (session != null) publishTargetLocked(null)
                 mutablePhoneState.value = TvLinkPhoneState(
                     TvLinkPhoneStatus.UNAVAILABLE,
                     targetPeerId,
@@ -162,6 +178,7 @@ internal class TvLinkPhoneRuntime(
                 targetPeerId = null
                 job = reconnectJob.also { reconnectJob = null }
                 session = liveSession.also { liveSession = null }
+                if (session != null) publishTargetLocked(null)
                 if (!pairingActive) {
                     generation++
                     attempt = activeAttempt.also { activeAttempt = null }
@@ -190,6 +207,7 @@ internal class TvLinkPhoneRuntime(
             job = reconnectJob.also { reconnectJob = null }
             attempt = activeAttempt.also { activeAttempt = null }
             session = liveSession?.takeIf { it.peerId == peerId }?.also { liveSession = null }
+            if (session != null) publishTargetLocked(null)
             mutablePhoneState.value = TvLinkPhoneState(TvLinkPhoneStatus.UNAVAILABLE, null, null)
         }
         job?.cancel()
@@ -208,6 +226,7 @@ internal class TvLinkPhoneRuntime(
             job = reconnectJob.also { reconnectJob = null }
             attempt = activeAttempt.also { activeAttempt = null }
             session = liveSession.also { liveSession = null }
+            if (session != null) publishTargetLocked(null)
             mutablePhoneState.value = TvLinkPhoneState(TvLinkPhoneStatus.UNAVAILABLE, null, null)
         }
         job?.cancel()
@@ -215,6 +234,60 @@ internal class TvLinkPhoneRuntime(
         session?.close()
         closeQuietly(forgottenRegistration)
         scope.cancel()
+    }
+
+    override suspend fun sendHandoff(handoff: Handoff): Boolean =
+        withContext(ioDispatcher) { sendHandoffBlocking(handoff) }
+
+    override suspend fun sendOffer(offer: ProfileBindingOffer): Boolean =
+        withContext(ioDispatcher) { sendOfferBlocking(offer) }
+
+    override suspend fun sendQuote(quote: ProfileBindingQuote): Boolean =
+        withContext(ioDispatcher) { sendQuoteBlocking(quote) }
+
+    override suspend fun sendDecision(decision: ProfileBindingDecision): Boolean =
+        withContext(ioDispatcher) { sendDecisionBlocking(decision) }
+
+    override suspend fun sendStatus(status: HandoffStatus): Boolean =
+        withContext(ioDispatcher) { sendStatusBlocking(status) }
+
+    internal fun sendHandoffBlocking(handoff: Handoff): Boolean =
+        sendEnvelopeBlocking { sequence -> WireCodec.handoffEnvelope(handoff, sequence) }
+
+    internal fun sendOfferBlocking(offer: ProfileBindingOffer): Boolean =
+        sendEnvelopeBlocking { sequence -> WireCodec.profileBindingOfferEnvelope(offer, sequence) }
+
+    internal fun sendQuoteBlocking(quote: ProfileBindingQuote): Boolean =
+        sendEnvelopeBlocking { sequence -> WireCodec.profileBindingQuoteEnvelope(quote, sequence) }
+
+    internal fun sendDecisionBlocking(decision: ProfileBindingDecision): Boolean =
+        sendEnvelopeBlocking { sequence -> WireCodec.profileBindingDecisionEnvelope(decision, sequence) }
+
+    internal fun sendStatusBlocking(status: HandoffStatus): Boolean =
+        sendEnvelopeBlocking { sequence -> WireCodec.handoffStatusEnvelope(status, sequence) }
+
+    override fun disconnect() {
+        setForeground(false)
+    }
+
+    private fun sendEnvelopeBlocking(build: (Long) -> WireEnvelope): Boolean {
+        val session = synchronized(lock) { liveSession } ?: return false
+        return session.sendEnvelope(build(session.nextSequence()))
+    }
+
+    private fun publishTargetLocked(session: LiveSession?) {
+        mutableTargets.value = if (session == null) {
+            emptyList()
+        } else {
+            listOf(
+                TvLinkPhoneTarget(
+                    peerId = session.peerId,
+                    displayName = state.peer(session.peerId)?.name,
+                    sessionToken = session.sessionToken,
+                    sessionGeneration = session.sessionGeneration,
+                ),
+            )
+        }
     }
 
     private fun pairBlocking(
@@ -512,7 +585,17 @@ internal class TvLinkPhoneRuntime(
         handle: AttemptHandle,
         token: Long,
     ): LiveSession? {
-        val session = LiveSession(peerId, endpoint, socket, transport, readerThread, scheduler)
+        val sessionGeneration = synchronized(lock) { ++sessionSequence }
+        val session = LiveSession(
+            peerId,
+            endpoint,
+            socket,
+            transport,
+            readerThread,
+            scheduler,
+            "session-${sessionGeneration}-${UUID.randomUUID()}",
+            sessionGeneration,
+        )
         var previous: LiveSession? = null
         synchronized(lock) {
             if (closed || generation != token || activeAttempt !== handle) return null
@@ -527,6 +610,7 @@ internal class TvLinkPhoneRuntime(
                 peerId,
                 endpoint,
             )
+            publishTargetLocked(session)
         }
         previous?.close()
         session.startMonitor()
@@ -585,6 +669,7 @@ internal class TvLinkPhoneRuntime(
         synchronized(lock) {
             if (closed || liveSession !== session) return
             liveSession = null
+            publishTargetLocked(null)
             val peerId = targetPeerId
             if (peerId != null && state.peer(peerId) != null) {
                 mutablePhoneState.value = TvLinkPhoneState(
@@ -653,6 +738,7 @@ internal class TvLinkPhoneRuntime(
             if (liveSession?.peerId == peerId) {
                 oldSession = liveSession
                 liveSession = null
+                publishTargetLocked(null)
             }
             mutablePhoneState.value = TvLinkPhoneState(
                 TvLinkPhoneStatus.UNAVAILABLE,
@@ -803,12 +889,36 @@ internal class TvLinkPhoneRuntime(
         private val transport: NoiseTransport,
         private val readerThread: Thread,
         private val scheduler: RealtimePhonePairingScheduler,
+        val sessionToken: String,
+        val sessionGeneration: Long,
     ) : AutoCloseable {
         private val closed = AtomicBoolean(false)
         private val resourcesClosed = AtomicBoolean(false)
         private val transportLock = Any()
         private val monitorLock = Any()
+        private val sequence = AtomicLong(0L)
         private var monitorThread: Thread? = null
+
+        fun nextSequence(): Long = sequence.incrementAndGet()
+
+        fun sendEnvelope(envelope: WireEnvelope): Boolean {
+            if (closed.get()) return false
+            val encoded = try {
+                WireCodec.encode(envelope)
+            } catch (_: Exception) {
+                return false
+            }
+            return try {
+                synchronized(transportLock) {
+                    if (closed.get()) return false
+                    val ciphertext = transport.writeMessage(encoded.encodeToByteArray())
+                    socket.send(ciphertext)
+                }
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
 
         fun startMonitor() {
             synchronized(monitorLock) {
@@ -826,13 +936,30 @@ internal class TvLinkPhoneRuntime(
                 while (!closed.get()) {
                     val frame = socket.take() ?: break
                     val plaintext = synchronized(transportLock) {
-                        try {
-                            transport.readMessage(frame)
-                        } catch (_: Exception) {
+                        if (closed.get()) {
                             null
+                        } else {
+                            try {
+                                transport.readMessage(frame)
+                            } catch (_: Exception) {
+                                null
+                            }
                         }
                     } ?: break
-                    if (isTerminalMessage(plaintext)) break
+                    val message = try {
+                        WireCodec.decode(String(plaintext, Charsets.UTF_8))
+                    } catch (_: Exception) {
+                        break
+                    }
+                    when (message) {
+                        is WireMessage.Known -> {
+                            val payload = message.payload
+                            if (payload is Bye) break
+                            deliverInbound(payload)
+                        }
+                        is WireMessage.VersionMismatch -> break
+                        WireMessage.Ignore -> Unit
+                    }
                 }
             } finally {
                 val wasClosed = closed.getAndSet(true)
@@ -842,14 +969,15 @@ internal class TvLinkPhoneRuntime(
             }
         }
 
-        private fun isTerminalMessage(plaintext: ByteArray): Boolean = try {
-            when (val message = WireCodec.decode(String(plaintext, Charsets.UTF_8))) {
-                is WireMessage.Known -> message.payload is Bye
-                is WireMessage.VersionMismatch -> true
-                WireMessage.Ignore -> false
+        private fun deliverInbound(payload: Any) {
+            val inbound = when (payload) {
+                is HandoffStatus -> TvLinkPhoneInbound.Status(payload)
+                is ProfileBindingQuote -> TvLinkPhoneInbound.Quote(payload)
+                is ProfileBindingDecision -> TvLinkPhoneInbound.Decision(payload)
+                is ProfileBindingOffer -> TvLinkPhoneInbound.Offer(payload)
+                else -> null
             }
-        } catch (_: Exception) {
-            true
+            if (inbound != null) mutableIncoming.tryEmit(inbound)
         }
 
         private fun closeResources() {
