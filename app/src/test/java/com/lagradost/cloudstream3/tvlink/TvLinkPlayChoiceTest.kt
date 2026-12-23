@@ -167,6 +167,115 @@ class TvLinkPlayChoiceTest {
     }
 
     @Test
+    fun choice_callback_then_show_throw_returns_completed_true_without_double_action() {
+        val targets = listOf(target("peer-a"))
+        // Phone choice then show throws: already handled => intercept true, no second dispatch.
+        val phone = coordinator(targets = { targets }, phoneAction = { 77 })
+        var phoneShown = false
+        val phoneIntercepted = phone.first.intercept(
+            episode(), { phone.second.second += it }, { _, _ -> error("no resolve") },
+        ) { _, finish ->
+            phoneShown = true
+            finish(TvLinkPlayOutcome.Phone)
+            throw IllegalStateException("secret after phone choice")
+        }
+        assertTrue("completed chooser outcome must not run upstream path again", phoneIntercepted)
+        assertTrue(phoneShown)
+        assertEquals(listOf(77), phone.second.second)
+        assertEquals(listOf("play-choice-show:IllegalStateException"), phone.second.third)
+        assertTrue(phone.second.third.none { it.contains("secret") })
+
+        // Cancelled then show throws: still handled, no fallback.
+        val cancelled = coordinator(targets = { targets }, phoneAction = { 99 })
+        val cancelIntercepted = cancelled.first.intercept(
+            episode(), { cancelled.second.second += it }, { _, _ -> error("no resolve") },
+        ) { _, finish ->
+            finish(TvLinkPlayOutcome.Cancelled)
+            throw IllegalStateException("after cancel")
+        }
+        assertTrue(cancelIntercepted)
+        assertTrue(cancelled.second.first.isEmpty())
+        assertTrue(cancelled.second.second.isEmpty())
+
+        // TV then show throws: one TV send, never phone fallback/upstream duplicate.
+        val tv = coordinator(targets = { targets }, phoneAction = { 55 })
+        val tvIntercepted = tv.first.intercept(
+            episode(), { tv.second.second += it },
+            { peer, done -> done(peer, result()) },
+        ) { _, finish ->
+            finish(TvLinkPlayOutcome.Tv("peer-a", "Living Room TV"))
+            throw IllegalStateException("after tv choice")
+        }
+        assertTrue(tvIntercepted)
+        assertEquals(1, tv.second.first.size)
+        assertEquals("peer-a", tv.second.first.single().first)
+        assertTrue(tv.second.second.isEmpty())
+        assertEquals(listOf("play-choice-show:IllegalStateException"), tv.second.third)
+    }
+
+    @Test
+    fun duplicate_resolve_callback_sends_only_one_tv_request() {
+        val targets = listOf(target("peer-a"))
+        val (c, out) = coordinator(targets = { targets }, phoneAction = { 3 })
+        val intercepted = c.intercept(
+            episode(), { out.second += it },
+            { peer, done ->
+                done(peer, result())
+                done(peer, result())
+                done(peer, result())
+            },
+        ) { _, finish -> finish(TvLinkPlayOutcome.Tv("peer-a", "Living Room TV")) }
+        assertTrue(intercepted)
+        assertEquals(1, out.first.size)
+        assertEquals("peer-a", out.first.single().first)
+        assertTrue(out.second.isEmpty())
+        assertTrue(out.third.isEmpty())
+    }
+
+    @Test
+    fun resolve_callback_then_throw_keeps_tv_and_never_falls_back_phone() {
+        val targets = listOf(target("peer-a"))
+        val (c, out) = coordinator(targets = { targets }, phoneAction = { 8 })
+        val intercepted = c.intercept(
+            episode(), { out.second += it },
+            { peer, done ->
+                done(peer, result())
+                throw IllegalStateException("secret after resolve callback")
+            },
+        ) { _, finish -> finish(TvLinkPlayOutcome.Tv("peer-a", "Living Room TV")) }
+        assertTrue(intercepted)
+        assertEquals(1, out.first.size)
+        assertEquals("peer-a", out.first.single().first)
+        assertTrue("TV callback already settled; no phone fallback", out.second.isEmpty())
+        assertEquals(listOf("play-choice-resolve:IllegalStateException"), out.third)
+        assertTrue(out.third.none { it.contains("secret") })
+    }
+
+    @Test
+    fun resolve_throw_before_callback_falls_back_once_and_late_callback_is_ignored() {
+        val targets = listOf(target("peer-a"))
+        val (c, out) = coordinator(targets = { targets }, phoneAction = { 21 })
+        var lateDone: ((String, LinkLoadingResult) -> Unit)? = null
+        val intercepted = c.intercept(
+            episode(), { out.second += it },
+            { _, done ->
+                lateDone = done
+                throw IllegalStateException("secret before callback")
+            },
+        ) { _, finish -> finish(TvLinkPlayOutcome.Tv("peer-a", "Living Room TV")) }
+        assertTrue(intercepted)
+        assertTrue(out.first.isEmpty())
+        assertEquals(listOf(21), out.second)
+        assertEquals(listOf("play-choice-resolve:IllegalStateException"), out.third)
+        assertTrue(out.third.none { it.contains("secret") })
+        // Late callback after fallback is dropped once; no TV send appears.
+        lateDone!!("peer-a", result())
+        lateDone!!("peer-a", result())
+        assertTrue(out.first.isEmpty())
+        assertEquals(listOf(21), out.second)
+    }
+
+    @Test
     fun chooser_labels_are_sanitized_and_bounded_with_phone_row_last() {
         val raw = "Living\nRoom\u202ETV " + "x".repeat(200)
         val labels = tvLinkPlayChoiceLabels(listOf(target("peer-a", raw)))

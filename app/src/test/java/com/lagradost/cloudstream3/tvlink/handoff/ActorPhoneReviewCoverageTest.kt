@@ -101,6 +101,7 @@ class ActorPhoneReviewCoverageTest {
         effects: Executor = Executor { it.run() },
         val consentId: () -> String = { requestId },
         val handoffId: () -> String = { "handoff-1" },
+        val reconnect: (suspend (String) -> Boolean)? = null,
     ) {
         val store: ProfileBindingStore = ProfileBindingStore(storeDir)
         val backend = TvLinkPhoneHandoff(
@@ -115,7 +116,7 @@ class ActorPhoneReviewCoverageTest {
             ioDispatcher = Dispatchers.Unconfined,
             effects = effects,
             effectScope = scope,
-            reconnectSaved = { false },
+            reconnectSaved = reconnect ?: { false },
         ).also {
             it.updateTargets(listOf(TvTarget(peerId, "Living Room TV", ready = true, playGranted = true, paired = true)))
             cache.entries["2001"] = DownloadObjects.DownloadHeaderCached(
@@ -275,6 +276,155 @@ class ActorPhoneReviewCoverageTest {
             assertTrue(h.transport.offers.isEmpty())
             assertTrue(h.transport.decisions.isEmpty())
             assertTrue(h.transport.handoffs.isEmpty())
+        } finally {
+            releaseRead.countDown()
+            h.stop()
+        }
+    }
+
+    @Test
+    fun cancel_connecting_then_fresh_session_callback_never_offers_or_handoffs_and_new_op_starts() = runBlocking<Unit> {
+        val reconnectAttempt = java.util.concurrent.CountDownLatch(1)
+        val h = Harness(reconnect = { reconnectAttempt.countDown(); false })
+        try {
+            h.backend.updateTargets(listOf(TvTarget(peerId, "Living Room TV", ready = false, playGranted = true, paired = true)))
+            val req = request("op-connect-cancel")
+            val job = h.launchSend(req)
+            assertTrue("actor reached Connecting/reconnect effect", reconnectAttempt.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(req.operationId, h.backend.status.value.operationId)
+            h.backend.cancel(req.operationId)
+            val cancelDeadline = System.nanoTime() + 2_000_000_000L
+            while (h.backend.status.value.status is TvHandoffStatus.Sending && System.nanoTime() < cancelDeadline) delay(10)
+            assertFalse(h.backend.status.value.status is TvHandoffStatus.Sending)
+            job.cancel()
+            // Fresh session arrives after cancel: stale callback must not resume old connecting op.
+            val freshCtx = context(token = "token-late", generation = 2L)
+            h.sessionPort.session = freshCtx
+            h.backend.onSessionChanged(freshCtx)
+            h.backend.deliverMessage(
+                TvLinkPhoneInbound.Quote(ProfileBindingQuote("req-late", 2, "Phone Profile", "Living Room TV", "Pixel 9", bindingId)),
+                freshCtx,
+            )
+            delay(120)
+            assertTrue(h.transport.offers.isEmpty())
+            assertTrue(h.transport.handoffs.isEmpty())
+            // A fresh operation can start after cancellation.
+            h.backend.updateTargets(listOf(TvTarget(peerId, "Living Room TV", ready = true, playGranted = true, paired = true)))
+            val fresh = request("op-after-connect-cancel")
+            val freshJob = h.launchSend(fresh)
+            val offerDeadline = System.nanoTime() + 3_000_000_000L
+            while (h.transport.offers.isEmpty() && System.nanoTime() < offerDeadline) delay(10)
+            assertEquals(1, h.transport.offers.size)
+            assertEquals(fresh.operationId, h.backend.status.value.operationId)
+            freshJob.cancel()
+        } finally { h.stop() }
+    }
+
+    @Test
+    fun cancel_during_lookup_queued_behind_store_lock_and_send_cannot_emit_late_results() = runBlocking<Unit> {
+        // Hold ProfileBindingStore's lock from an unrelated peer write, keeping the actor Lookup effect queued.
+        val h = Harness()
+        val lockEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseLock = java.util.concurrent.CountDownLatch(1)
+        val otherBinding = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val lockHolder = Thread {
+            h.store.recordApprovedBinding(
+                authenticatedPeerId = "peer-other-lock",
+                requestId = "req-other-lock",
+                bindingId = otherBinding,
+                phoneProfile = ProfileSnapshot(2, "Phone Profile"),
+                tvProfile = ProfileSnapshot(4, "Living Room TV"),
+                phoneDecision = ProfileBindingDecision("req-other-lock", approved = true, bindingId = otherBinding),
+                tvDecision = ProfileBindingDecision("req-other-lock", approved = true, bindingId = otherBinding),
+                stillCurrent = { lockEntered.countDown(); releaseLock.await(3, java.util.concurrent.TimeUnit.SECONDS); true },
+            )
+        }.also { it.isDaemon = true; it.start() }
+        try {
+            assertTrue(lockEntered.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            val lookupReq = request("op-cancel-lookup")
+            val lookupJob = h.launchSend(lookupReq)
+            val started = System.nanoTime() + 2_000_000_000L
+            while (h.backend.status.value.operationId != lookupReq.operationId && System.nanoTime() < started) delay(10)
+            delay(80) // Lookup effect is queued/blocked on store lock.
+            h.backend.cancel(lookupReq.operationId)
+            releaseLock.countDown()
+            lockHolder.join(3_000L)
+            delay(150)
+            assertTrue("cancelled lookup never offers", h.transport.offers.isEmpty())
+            assertTrue("cancelled lookup never sends handoff", h.transport.handoffs.isEmpty())
+            lookupJob.cancel()
+
+            // Cancel while a send handoff effect is in-flight; late completion must not revive Playing.
+            seed(h.store)
+            val handoffEntered = java.util.concurrent.CountDownLatch(1)
+            val releaseHandoff = java.util.concurrent.CountDownLatch(1)
+            h.transport.onHandoff = {
+                handoffEntered.countDown()
+                releaseHandoff.await(3, java.util.concurrent.TimeUnit.SECONDS)
+            }
+            val sendReq = request("op-cancel-send")
+            val sendJob = h.launchSend(sendReq)
+            assertTrue(handoffEntered.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(1, h.transport.handoffs.size)
+            h.backend.cancel(sendReq.operationId)
+            releaseHandoff.countDown()
+            delay(180)
+            assertTrue(
+                "late send completion cannot turn cancelled op into Playing",
+                h.backend.status.value.operationId != sendReq.operationId ||
+                    h.backend.status.value.status !is TvHandoffStatus.Playing,
+            )
+            sendJob.cancel()
+            // Stale old cancel cannot touch the next operation.
+            h.transport.onHandoff = null
+            val nextReq = request("op-after-send-cancel")
+            val nextJob = h.launchSend(nextReq)
+            val nextDeadline = System.nanoTime() + 3_000_000_000L
+            while (h.transport.handoffs.size < 2 && System.nanoTime() < nextDeadline) delay(10)
+            assertEquals(2, h.transport.handoffs.size)
+            assertEquals(nextReq.operationId, h.backend.status.value.operationId)
+            h.backend.cancel(sendReq.operationId) // stale old id: no-op on current op
+            delay(100)
+            assertEquals(nextReq.operationId, h.backend.status.value.operationId)
+            assertTrue(h.backend.status.value.status is TvHandoffStatus.Sending)
+            nextJob.cancel()
+        } finally {
+            releaseLock.countDown()
+            h.stop()
+        }
+    }
+
+    @Test
+    fun cancel_preflight_and_late_cache_completion_never_resurrects_operation() = runBlocking<Unit> {
+        val readEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseRead = java.util.concurrent.CountDownLatch(1)
+        val cache = FakeCache().also { c ->
+            c.onRead = {
+                readEntered.countDown()
+                releaseRead.await(3, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        }
+        val h = Harness(cache = cache)
+        try {
+            val req = request("op-preflight-cancel")
+            val job = h.launchSend(req)
+            assertTrue(readEntered.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            h.backend.cancel(req.operationId)
+            releaseRead.countDown()
+            delay(180)
+            assertTrue("cancelled preflight must not offer", h.transport.offers.isEmpty())
+            assertTrue("cancelled preflight must not send handoff", h.transport.handoffs.isEmpty())
+            assertEquals(TvHandoffStatus.Idle, h.backend.status.value.status)
+            job.cancel()
+            // Fresh send after preflight cancellation works.
+            cache.onRead = null
+            val fresh = request("op-preflight-fresh")
+            val freshJob = h.launchSend(fresh)
+            val offerDeadline = System.nanoTime() + 3_000_000_000L
+            while (h.transport.offers.isEmpty() && System.nanoTime() < offerDeadline) delay(10)
+            assertEquals(1, h.transport.offers.size)
+            assertEquals(fresh.operationId, h.backend.status.value.operationId)
+            freshJob.cancel()
         } finally {
             releaseRead.countDown()
             h.stop()

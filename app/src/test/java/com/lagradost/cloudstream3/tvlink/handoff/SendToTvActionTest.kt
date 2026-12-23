@@ -157,6 +157,7 @@ class SendToTvActionTest {
         val retryOp = requireNotNull(backend.lastOp)
         assertTrue(retryOp != firstOp)
         assertEquals(listOf("peer-a", "peer-a"), backend.sent)
+        assertEquals("Retry cancels the old exact operation", listOf(firstOp), backend.cancelled)
         assertEquals("Living Room TV", controller.state.value.connecting)
         // Explicit Play here is user-only and consumes once while card is held.
         backend.status.value = TvHandoffUpdate(
@@ -168,7 +169,48 @@ class SendToTvActionTest {
         controller.playHere()
         assertEquals(1, localPlays.size)
         assertEquals(retryOp, localPlays.single().operationId)
+        // Explicit Play here consumes the held callback locally and must not cancel the actor request.
+        assertEquals(listOf(firstOp), backend.cancelled)
+        controller.playHere()
+        assertEquals(1, localPlays.size)
         assertFalse(controller.state.value.visible)
+    }
+
+    @Test
+    fun next_send_cancels_old_exact_operation_and_play_here_does_not() {
+        backend.targets.value = listOf(tvA)
+        val gateA = CompletableDeferred<Unit>()
+        backend.gates += gateA
+        click()
+        val opA = requireNotNull(backend.lastOp)
+        backend.status.value = TvHandoffUpdate(
+            opA,
+            TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.DISCONNECTED, canPlayHere = true),
+        )
+        // Explicit Play here consumes local callback only; backend.cancel must not be called for it.
+        controller.playHere()
+        assertEquals(1, localPlays.size)
+        assertTrue("playHere must not cancel actor operation", backend.cancelled.isEmpty())
+        controller.clear()
+        assertTrue(backend.cancelled.isEmpty())
+
+        // Next send from a terminal Playing card cancels old operation before starting new one.
+        backend.targets.value = listOf(tvA)
+        val gateB = CompletableDeferred<Unit>()
+        backend.gates += gateB
+        click()
+        val opB = requireNotNull(backend.lastOp)
+        backend.status.value = TvHandoffUpdate(opB, TvHandoffStatus.Playing("Living Room TV"))
+        assertEquals(TvHandoffStatus.Playing("Living Room TV"), controller.state.value.status)
+        backend.targets.value = listOf(tvA)
+        val gateC = CompletableDeferred<Unit>()
+        backend.gates += gateC
+        click()
+        val opC = requireNotNull(backend.lastOp)
+        assertTrue(opC != opB)
+        assertEquals(listOf(opB), backend.cancelled)
+        controller.clear()
+        assertEquals(listOf(opB, opC), backend.cancelled)
     }
 
     @Test
@@ -382,6 +424,34 @@ class SendToTvActionTest {
         assertFalse(controller.state.value.visible)
     }
 
+    @Test
+    fun controller_clear_cancels_exact_active_operation_and_stale_cancel_cannot_touch_next() {
+        backend.targets.value = listOf(tvA)
+        val gateA = CompletableDeferred<Unit>()
+        backend.gates += gateA
+        click()
+        val opA = requireNotNull(backend.lastOp)
+        assertTrue(backend.cancelled.isEmpty())
+        controller.clear()
+        assertEquals(listOf(opA), backend.cancelled)
+        assertFalse(controller.state.value.visible)
+
+        backend.targets.value = listOf(tvA)
+        val gateB = CompletableDeferred<Unit>()
+        backend.gates += gateB
+        click()
+        val opB = requireNotNull(backend.lastOp)
+        assertTrue(opB != opA)
+        assertEquals(listOf(opA), backend.cancelled)
+        // Actor ignores a stale old-id cancel; controller projection stays on the new op.
+        backend.cancel(opA)
+        backend.status.value = TvHandoffUpdate(opB, TvHandoffStatus.Sending("Living Room TV"))
+        assertTrue(controller.state.value.visible)
+        assertEquals(TvHandoffStatus.Sending("Living Room TV"), controller.state.value.status)
+        controller.clear()
+        assertEquals(listOf(opA, opB), backend.cancelled)
+    }
+
     private class FakeBackend : TvLinkHandoffBackend {
         override val targets = MutableStateFlow<List<TvTarget>>(emptyList())
         override val status = MutableStateFlow(TvHandoffUpdate(null, TvHandoffStatus.Idle))
@@ -389,9 +459,13 @@ class SendToTvActionTest {
         var failWith: Throwable? = null
         var ignoreCancel = false
         var lastOp: String? = null
+        val cancelled = mutableListOf<String>()
         val gates = ArrayDeque<CompletableDeferred<Unit>>()
         val sent = mutableListOf<String>()
         override fun isSendable(peerId: String) = sendable
+        override fun cancel(operationId: String) {
+            if (lastOp == operationId) cancelled += operationId
+        }
         override suspend fun send(peerId: String, request: SendToTvRequest) {
             lastOp = request.operationId
             sent += peerId
