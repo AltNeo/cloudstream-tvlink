@@ -37,6 +37,8 @@ internal object TvLink {
     private var initialized = false
     private var runtimeRole: TvLinkUiRole? = null
     private var mounted = false
+    @Volatile
+    private var receiverState: ObservedTvLinkState? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
@@ -96,6 +98,30 @@ internal object TvLink {
     /** Returns the shared state initialized by an eligible activity, without initializing it. */
     suspend fun awaitState(): ObservedTvLinkState = stateDeferred.await()
 
+    /** Minimal main-thread launch-host view over the existing activity lifecycle/auth snapshot. */
+    internal fun currentLaunchHost(): TvLinkHostAuthSnapshot? {
+        if (runtimeRole != TvLinkUiRole.TV) return null
+        val activity = activities.keys.firstOrNull {
+            val host = receiverHost(it)
+            (host == ReceiverHost.MAIN || host == ReceiverHost.SETTINGS) &&
+                it.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        } ?: return null
+        return TvLinkHostAuthSnapshot(
+            host = receiverHost(activity),
+            activity = activity,
+            authorization = receiverAuthorization.current(),
+        )
+    }
+
+    internal fun isPinnedPlayCaller(peerId: String): Boolean {
+        if (peerId.isBlank()) return false
+        return try {
+            receiverState?.peer(peerId)?.grants?.contains("play") == true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun isEligible(activity: ComponentActivity): Boolean =
         activity is MainActivity || activity is TvLinkSettingsActivity
 
@@ -117,6 +143,7 @@ internal object TvLink {
                 mainHandler.post { TvLinkReceiverBridge.configureFailed(appContext) }
                 return@launch
             }
+            receiverState = state
             stateDeferred.complete(state)
             mainHandler.post { mountRuntime(appContext, state, opened.noise) }
         }
