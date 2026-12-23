@@ -1,6 +1,6 @@
 # T01 · Phase 0 phone-to-TV pairing
 
-Status: gate PASS at `64d32f676` for the approved usable Phase 0 slice, with the deferred checks listed below. This does not claim all original Architecture exit checks are complete. The HOME-path blocker is resolved. Merged locally into `tvlink/t01-receiver-dispatch-auth` (see merge record below).
+Status: gate PASS at `64d32f676` for the approved usable Phase 0 slice, with the deferred checks listed below. This does not claim all original Architecture exit checks are complete. The HOME-path blocker is resolved. Merged locally into `tvlink/t01-receiver-dispatch-auth` at `dc91d0341` (not pushed).
 
 ## Current evidence (feature `64d32f676`)
 
