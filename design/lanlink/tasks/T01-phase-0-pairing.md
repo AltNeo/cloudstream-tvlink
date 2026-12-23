@@ -1,6 +1,15 @@
 # T01 · Phase 0 phone-to-TV pairing
 
-Status: in progress
+Status: in progress. Merge gate BLOCKED by final QA. Phase 0 is incomplete; no real-TV exit acceptance.
+
+## Current evidence (feature `b2ea9db0e`)
+
+- Build and unit tests: app 217 total, 0 failures (app 161 fresh; lanlink 56 from valid cached inputs). Normal and test APK `assemble` pass.
+- Phone (API 30 and API 23): manual Settings → TV Link entry and blank invite validation pass.
+- Instrumentation, open: `TvLinkPairingScreenTest` 0/3 pass (Sonnet escalation still failing). Control `SettingsEntryTest` 1/1 fails while the manual route works. Repro: run the two instrumentation classes by name on the emulator with bounded waits. Symptom: pairing screen elements not focusable or text not found.
+- TV ARM-only build (`armeabi-v7a`, from `intermediates/apk`, 60.9 MB, signing cert matches installed build): install failed with insufficient storage twice. Only our stale test package was removed. Main app data preserved. No further cleanup authorized.
+- Not run: real-TV pairing, DPAD focus, reboot, foreground and relaunch. Simulated endpoint change not run. Real LAN address change still manual.
+- API 23 idle Home footprint (full-process comparison, not isolated component measurement): Java heap 23,884 KB → 34,752 KB (+10,868 KB); PSS 103,206 KB → 138,589 KB (+35,383 KB). This exceeds the 3 MB target in the full-app comparison. It is not a proven lanlink allocation regression.
 
 Scope: `lanlink/**`, `app/src/main/java/com/lagradost/cloudstream3/tvlink/**`, `app/src/test/java/com/lagradost/cloudstream3/tvlink/**`, `app/src/androidTest/java/com/lagradost/cloudstream3/tvlink/**`, `settings.gradle.kts`, `app/build.gradle.kts`, `app/src/main/java/com/lagradost/cloudstream3/MainActivity.kt`, `app/src/main/java/com/lagradost/cloudstream3/ui/settings/SettingsFragmentScreen.kt`, `app/src/main/AndroidManifest.xml`
 
