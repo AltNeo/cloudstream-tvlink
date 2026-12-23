@@ -226,10 +226,16 @@ internal class TvLinkReceiverRuntime(
             val first = socket.take() ?: return
             val offer = synchronized(lock) { currentOffer?.copyOf() }
             var authenticatedPeerId: String? = null
+            var pairedPeerId: String? = null
             val negotiated = try {
                 when {
-                    first.size == XX_FIRST_MESSAGE_SIZE && offer != null ->
-                        acceptPairing(socket, first, offer, attempt) { authenticatedPeerId = it }
+                    first.size == XX_FIRST_MESSAGE_SIZE && offer != null -> {
+                        val accepted = acceptPairing(socket, first, offer, attempt) {
+                            authenticatedPeerId = it
+                        }
+                        if (accepted != null) pairedPeerId = authenticatedPeerId
+                        accepted
+                    }
                     first.size == IK_FIRST_MESSAGE_SIZE ->
                         acceptReconnect(socket, first, attempt) { authenticatedPeerId = it }
                     else -> null
@@ -263,6 +269,10 @@ internal class TvLinkReceiverRuntime(
                 }
             }
             if (!keep) return
+            pairedPeerId?.let { peerId ->
+                val name = state.peer(peerId)?.name?.takeIf { it.isNotBlank() } ?: "Phone"
+                state.notifyPairingSucceeded(peerId, name)
+            }
             runLiveSession(liveSession, live, socket)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()

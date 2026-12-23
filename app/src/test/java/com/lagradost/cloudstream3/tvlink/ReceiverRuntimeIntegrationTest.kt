@@ -5,6 +5,8 @@ import com.lagradost.cloudstream3.lanlink.noise.NoiseHandshake
 import com.lagradost.cloudstream3.lanlink.noise.NoiseRole
 import com.lagradost.cloudstream3.lanlink.noise.NoiseTransport
 import com.lagradost.cloudstream3.lanlink.noise.QualifiedIdentityPublicKey
+import com.lagradost.cloudstream3.lanlink.pairing.DefaultPhonePairingExchange
+import com.lagradost.cloudstream3.lanlink.pairing.PairingHandshakeSource
 import com.lagradost.cloudstream3.lanlink.pairing.PairingWindow
 import com.lagradost.cloudstream3.lanlink.session.PinnedIkReconnect
 import com.lagradost.cloudstream3.lanlink.transport.InboundEnd
@@ -15,8 +17,11 @@ import java.net.ConnectException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.security.MessageDigest
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
@@ -122,6 +127,28 @@ class ReceiverRuntimeIntegrationTest {
     }
 
     @Test
+    fun same_trusted_phone_re_pair_emits_pairing_success_without_count_change() {
+        Harness(folder.newFolder()).use { harness ->
+            val events = CopyOnWriteArrayList<Pair<String, String>>()
+            val paired = CountDownLatch(1)
+            val listener = harness.state.addPairingSuccessListener { peerId, name ->
+                events += peerId to name
+                paired.countDown()
+            }
+            try {
+                harness.startMain(Any())
+                harness.pairTrustedPhone()
+                assertTrue("Pairing success event missing", paired.await(3, TimeUnit.SECONDS))
+                assertEquals(listOf("phone-1" to "Phone"), events)
+                assertEquals(1, harness.state.peers().size)
+                assertEquals("phone-1", harness.state.peers().single().deviceId)
+            } finally {
+                listener.close()
+            }
+        }
+    }
+
+    @Test
     fun receiver_runtime_wiring_reaches_foreground_gate_and_stop() {
         // TvLink itself is Android-bound; assert the injected seams it uses
         // are the ones exercised above (gate callbacks + bridge stop/fence).
@@ -209,6 +236,35 @@ class ReceiverRuntimeIntegrationTest {
         }
 
         fun port(): Int = listenerPort.get(3, TimeUnit.SECONDS)
+
+        /** Runs an authenticated XXpsk3 pairing for the already-trusted phone static key. */
+        fun pairTrustedPhone() {
+            runtime.setPairingScreenVisible(true)
+            val offer = requireNotNull(runtime.issuePairingOffer())
+            val psk = offer.token
+            val kid = MessageDigest.getInstance("SHA-256")
+                .digest(QualifiedIdentityPublicKey.publicKey(tvKey))
+                .copyOf(16)
+            val phone = connectTvLinkSocket(loopback, port(), clock)
+            val reader = phoneExecutor.submit<InboundEnd> { phone.runReceiver() }
+            var exchange: DefaultPhonePairingExchange? = null
+            var transport: NoiseTransport? = null
+            try {
+                val client = DefaultPhonePairingExchange(pairingSource(phoneKey), psk, kid)
+                exchange = client
+                phone.send(client.firstMessage())
+                val step = client.finish(requireNotNull(phone.take()))
+                transport = step.transport
+                phone.send(step.finalMessage)
+                transport.readMessage(requireNotNull(phone.take()))
+                phone.completeHandshake()
+            } finally {
+                transport?.close()
+                exchange?.close()
+                phone.close()
+                reader.get(3, TimeUnit.SECONDS)
+            }
+        }
 
         /** One pinned-IK attempt; true only if an authenticated Hello arrives. */
         fun attemptPinnedIk(): Boolean {
@@ -317,6 +373,11 @@ class ReceiverRuntimeIntegrationTest {
         val phoneKey = ByteArray(32) { (it + 1).toByte() }
         val tvKey = ByteArray(32) { (it + 33).toByte() }
         val FIXTURE_PROLOGUE = "TV Link dispatch fixture".encodeToByteArray()
+        fun pairingSource(key: ByteArray) = PairingHandshakeSource { role, psk ->
+            requireNotNull(NoiseEngineFactory.create("Noise_XXpsk3_25519_ChaChaPoly_SHA256"))
+                .newHandshake(role, FIXTURE_PROLOGUE, key, preSharedKeys = listOf(psk))
+        }
+
         val noise = object : TvLinkReceiverNoise {
             override fun createHandshake(
                 protocolName: String,

@@ -40,7 +40,7 @@ class TvLinkUiControllerTest {
         c.dispatch(TvLinkUiEvent.IssueQr)
         val issued = c.until { it.qr != null }
         assertEquals("offer-1", issued.qr?.value)
-        val expired = c.until { it.qr == null && it.qrExpired }
+        val expired = c.until { it.qr == null && it.qrExpired && backend.invalidations == 1 }
         assertEquals(TvLinkUiStatus.IDLE, expired.status)
         assertEquals(1, backend.invalidations)
         assertTrue(tvLinkStatusText(expired).contains("expired"))
@@ -86,6 +86,24 @@ class TvLinkUiControllerTest {
         delay(50)
         assertNull(c.state.value.qr)
         assertEquals(TvLinkUiStatus.IDLE, c.state.value.status)
+    }
+
+    @Test
+    fun tv_pairing_success_event_updates_state_and_invalidates_offer() = runBlocking {
+        backend.peers = listOf(TvLinkUiPeer("tv-1", "Phone"))
+        val c = controller(TvLinkUiRole.TV)
+        c.start()
+        c.until { backend.pairingEmitter != null }
+        c.dispatch(TvLinkUiEvent.IssueQr)
+        c.until { it.qr != null }
+        backend.pairingEmitter?.invoke("tv-1", "Pixel 9")
+        val done = c.until { it.pairedPhoneName == "Pixel 9" && it.qr == null }
+        assertEquals(TvLinkUiStatus.READY, done.status)
+        assertEquals(listOf("tv-1"), done.peers.map { it.id })
+        assertEquals("Paired with Pixel 9", tvLinkStatusText(done))
+        assertEquals(1, backend.invalidations)
+        c.close()
+        withTimeout(3_000) { while (!backend.pairingCollectCancelled) delay(5) }
     }
 
     @Test
@@ -233,8 +251,10 @@ class TvLinkUiControllerTest {
         val forgotten = mutableListOf<String>()
         var invalidations = 0
         var peerCollectCancelled = false
+        var pairingCollectCancelled = false
         var phoneCollectCancelled = false
         var phoneEmitter: ((TvLinkPhoneStatus, String?) -> Unit)? = null
+        var pairingEmitter: ((String, String) -> Unit)? = null
 
         override suspend fun issueQr() = qrResult()
         override suspend fun pair(invite: PairingInvite): String? {
@@ -265,6 +285,14 @@ class TvLinkUiControllerTest {
                 kotlinx.coroutines.awaitCancellation()
             } finally {
                 peerCollectCancelled = true
+            }
+        }
+        override suspend fun collectPairingSuccess(onSuccess: (String, String) -> Unit) {
+            pairingEmitter = onSuccess
+            try {
+                kotlinx.coroutines.awaitCancellation()
+            } finally {
+                pairingCollectCancelled = true
             }
         }
         override suspend fun collectPhoneState(onState: (TvLinkPhoneStatus, String?) -> Unit) {

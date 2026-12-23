@@ -229,11 +229,30 @@ internal object TvLink {
 
     /** Account selection handed off in this process: authorize and start for started hosts. */
     private fun resumeAfterAccountSelection() {
-        receiverAuthorization.authorizeMain()
+        if (receiverAuthorization.current() == null) receiverAuthorization.authorizeMain()
         startedEligibleActivities().forEach { activity ->
             val host = receiverHost(activity)
             receiverGate.started(activity, host, receiverAuthorized(host))
         }
+    }
+
+    private fun selectionFromMainOrEditing(activity: Activity): Boolean {
+        val intent = activity.intent
+        return when (activity) {
+            is AccountSelectActivity2 ->
+                intent.getBooleanExtra(AccountSelectActivity2.IS_FROM_MAIN_ACTIVITY, false) ||
+                    intent.getBooleanExtra(AccountSelectActivity2.IS_EDITING_FROM_MAIN_ACTIVITY, false)
+            is AccountSelectActivity ->
+                intent.getBooleanExtra("isFromMainActivity", false) ||
+                    intent.getBooleanExtra("isEditingFromMainActivity", false)
+            else -> true
+        }
+    }
+
+    private fun selectionLoggedIn(activity: Activity): Boolean = when (activity) {
+        is AccountSelectActivity -> AccountSelectActivity.hasLoggedIn
+        is AccountSelectActivity2 -> AccountSelectActivity2.hasLoggedIn
+        else -> false
     }
 
     private fun fenceReceiverAuthorization() {
@@ -249,7 +268,11 @@ internal object TvLink {
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
                 if (activity is AccountSelectActivity || activity is AccountSelectActivity2) {
                     fenceReceiverAuthorization()
-                    accountResume.selectionCreated(activity)
+                    accountResume.selectionCreated(
+                        activity = activity,
+                        fromMainOrEditing = selectionFromMainOrEditing(activity),
+                        loggedInAtCreate = selectionLoggedIn(activity),
+                    )
                 }
             }
 
@@ -266,7 +289,11 @@ internal object TvLink {
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
             override fun onActivityDestroyed(activity: Activity) {
                 if (activity is AccountSelectActivity || activity is AccountSelectActivity2) {
-                    accountResume.selectionDestroyed(activity, activity.isFinishing)
+                    accountResume.selectionDestroyed(
+                        activity = activity,
+                        finishing = activity.isFinishing,
+                        loggedInAfter = selectionLoggedIn(activity),
+                    )
                 }
             }
         })

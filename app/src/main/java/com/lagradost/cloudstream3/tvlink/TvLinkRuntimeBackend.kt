@@ -3,6 +3,7 @@ package com.lagradost.cloudstream3.tvlink
 import com.lagradost.cloudstream3.lanlink.discovery.ManualEndpoint
 import com.lagradost.cloudstream3.lanlink.pairing.PairingInvite
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -54,6 +55,21 @@ internal class TvLinkRuntimeBackend(
         val state = withTimeoutOrNull(initTimeoutMillis) { TvLink.awaitState() }
             ?: throw IllegalStateException("TV Link state unavailable")
         state.pairedPeerCount.collect { onChange() }
+    }
+
+    override suspend fun collectPairingSuccess(onSuccess: (peerId: String, name: String) -> Unit) {
+        val state = withTimeoutOrNull(initTimeoutMillis) { TvLink.awaitState() }
+            ?: throw IllegalStateException("TV Link state unavailable")
+        val events = Channel<Pair<String, String>>(Channel.UNLIMITED)
+        val listener = state.addPairingSuccessListener { peerId, name ->
+            events.trySend(peerId to name)
+        }
+        try {
+            for ((peerId, name) in events) onSuccess(peerId, name)
+        } finally {
+            listener.close()
+            events.close()
+        }
     }
 
     override suspend fun collectPhoneState(onState: (TvLinkPhoneStatus, String?) -> Unit) {
