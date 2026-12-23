@@ -54,8 +54,10 @@ internal class TvLinkPlayChoiceCoordinator(
                 when (outcome) {
                     is TvLinkPlayOutcome.Tv -> {
                         val selectedPeer = outcome.peerId
+                        val resolved = AtomicBoolean(false)
                         try {
                             resolve(selectedPeer) { returnedPeer, links ->
+                                if (!resolved.compareAndSet(false, true)) return@resolve
                                 try {
                                     if (returnedPeer != selectedPeer) {
                                         log("play-choice-peer-mismatch", IllegalStateException())
@@ -71,7 +73,7 @@ internal class TvLinkPlayChoiceCoordinator(
                             }
                         } catch (error: Throwable) {
                             log("play-choice-resolve", error)
-                            fallbackPhone()
+                            if (resolved.compareAndSet(false, true)) fallbackPhone()
                         }
                     }
                     TvLinkPlayOutcome.Phone -> fallbackPhone()
@@ -87,7 +89,7 @@ internal class TvLinkPlayChoiceCoordinator(
             true
         } catch (error: Throwable) {
             log("play-choice-show", error)
-            false
+            completed.get()
         }
     }
 }
