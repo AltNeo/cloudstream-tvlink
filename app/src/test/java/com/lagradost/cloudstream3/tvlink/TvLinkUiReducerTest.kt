@@ -304,8 +304,15 @@ class TvLinkPairingModelTest {
     }
 
     @Test
-    fun scan_failures_classify_downloading_vs_unavailable() {
-        assertTrue(classifyScanFailure(RuntimeException("Waiting for the module to be downloaded")) is TvLinkScanResult.Downloading)
-        assertTrue(classifyScanFailure(RuntimeException("API not available")) is TvLinkScanResult.Unavailable)
+    fun scan_failures_use_documented_codes_not_message_text() {
+        assertTrue(classifyScanErrorCode(com.google.mlkit.common.MlKitException.CODE_SCANNER_CANCELLED) is TvLinkScanResult.Cancelled)
+        assertTrue(classifyScanErrorCode(com.google.mlkit.common.MlKitException.CANCELLED) is TvLinkScanResult.Cancelled)
+        assertTrue(classifyScanErrorCode(com.google.mlkit.common.MlKitException.UNAVAILABLE) is TvLinkScanResult.Downloading)
+        assertTrue(classifyScanErrorCode(com.google.mlkit.common.MlKitException.NETWORK_ISSUE) is TvLinkScanResult.Downloading)
+        assertTrue(classifyScanErrorCode(com.google.mlkit.common.MlKitException.CODE_SCANNER_UNAVAILABLE) is TvLinkScanResult.Unavailable)
+        assertTrue(classifyScanErrorCode(com.google.mlkit.common.MlKitException.CODE_SCANNER_GOOGLE_PLAY_SERVICES_VERSION_TOO_OLD) is TvLinkScanResult.Unavailable)
+        assertTrue(classifyScanErrorCode(null) is TvLinkScanResult.Unavailable)
+        // Message text that merely mentions downloading must not change the outcome.
+        assertTrue(classifyScanFailure(RuntimeException("module download")) is TvLinkScanResult.Unavailable)
     }
 }

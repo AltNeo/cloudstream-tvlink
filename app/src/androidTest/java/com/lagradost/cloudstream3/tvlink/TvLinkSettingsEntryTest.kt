@@ -24,8 +24,8 @@ class TvLinkSettingsEntryTest {
             assertNotNull("Settings must expose a TV Link row", row)
             assertTrue(row!!.performAction(AccessibilityNodeInfo.ACTION_CLICK))
 
-            val pairing = waitForText("Pair a phone", "Pair with TV") { it.isClickable }
-            assertNotNull("The TV Link row must open a screen with a pairing action", pairing)
+            val pairing = waitForText("Show QR code", "Scan QR code") { it.isClickable }
+            assertNotNull("The TV Link row must open a screen with the Show QR code (TV) or Scan QR code (phone) action", pairing)
         }
     }
 

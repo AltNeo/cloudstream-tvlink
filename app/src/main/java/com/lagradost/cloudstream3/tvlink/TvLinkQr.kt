@@ -31,11 +31,14 @@ internal object TvLinkQr {
         return out to side
     }
 
-    /** Renders at the largest whole-module scale that fits [targetPx]. Null if encoding fails. */
-    fun bitmap(value: String, targetPx: Int): Bitmap? = runCatching {
+    /** Whole pixels per module (quiet zone included) that fit a square of [availablePx]; at least 1. */
+    fun scaleFor(moduleCount: Int, availablePx: Int): Int =
+        (availablePx / (moduleCount + 2 * QUIET_MODULES)).coerceAtLeast(1)
+
+    /** A 1:1 pixel bitmap at the largest whole-module scale that fits. Null if encoding fails. */
+    fun bitmap(value: String, availablePx: Int): Bitmap? = runCatching {
         val modules = modules(value)
-        val scale = (targetPx / (modules.size + 2 * QUIET_MODULES)).coerceAtLeast(1)
-        val (pixels, side) = pixels(modules, scale)
+        val (pixels, side) = pixels(modules, scaleFor(modules.size, availablePx))
         Bitmap.createBitmap(pixels, side, side, Bitmap.Config.ARGB_8888)
     }.getOrNull()
 }
