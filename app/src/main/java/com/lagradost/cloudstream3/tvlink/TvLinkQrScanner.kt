@@ -1,6 +1,7 @@
 package com.lagradost.cloudstream3.tvlink
 
 import android.content.Context
+import com.google.mlkit.common.MlKitException
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
@@ -37,11 +38,13 @@ internal object GmsTvLinkQrScanner : TvLinkQrScanner {
     }
 }
 
+/** Uses the documented [MlKitException] codes; the message text is never inspected. */
 internal fun classifyScanFailure(error: Throwable): TvLinkScanResult =
-    if (error.message.orEmpty().contains("download", ignoreCase = true) ||
-        error.message.orEmpty().contains("module", ignoreCase = true)
-    ) {
-        TvLinkScanResult.Downloading
-    } else {
-        TvLinkScanResult.Unavailable
-    }
+    classifyScanErrorCode((error as? MlKitException)?.errorCode)
+
+internal fun classifyScanErrorCode(code: Int?): TvLinkScanResult = when (code) {
+    MlKitException.CANCELLED, MlKitException.CODE_SCANNER_CANCELLED -> TvLinkScanResult.Cancelled
+    // The scanner module is fetched on demand by Play services; it reports UNAVAILABLE until ready.
+    MlKitException.UNAVAILABLE, MlKitException.NETWORK_ISSUE -> TvLinkScanResult.Downloading
+    else -> TvLinkScanResult.Unavailable
+}

@@ -40,4 +40,15 @@ class TvLinkQrTest {
         assertTrue(modules[0][modules.size - 1])
         assertTrue(modules[modules.size - 1][0])
     }
+
+    @Test
+    fun scale_is_whole_pixels_that_fit_the_box_including_quiet_zone() {
+        val count = TvLinkQr.modules(invite).size
+        // 476dp box at 2x density is 952px.
+        val scale = TvLinkQr.scaleFor(count, 952)
+        val side = (count + 2 * TvLinkQr.QUIET_MODULES) * scale
+        assertTrue(side <= 952)
+        assertTrue(side + (count + 2 * TvLinkQr.QUIET_MODULES) > 952) // the next scale would not fit
+        assertEquals(1, TvLinkQr.scaleFor(count, 10))
+    }
 }

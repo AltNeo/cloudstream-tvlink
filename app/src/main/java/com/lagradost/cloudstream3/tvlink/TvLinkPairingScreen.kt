@@ -6,7 +6,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -123,40 +124,40 @@ private fun TvPairingContent(state: TvLinkUiState, dispatch: (TvLinkUiEvent) -> 
         horizontalArrangement = Arrangement.spacedBy(40.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxHeight()
-                .aspectRatio(1f),
+                .aspectRatio(1f)
+                .background(Color.White),
             contentAlignment = Alignment.Center,
         ) {
+            val density = LocalDensity.current
+            val availablePx = with(density) { minOf(maxWidth, maxHeight).roundToPx() }
             val qr = state.qr
-            if (qr != null) {
-                val target = with(LocalDensity.current) { 520.dp.roundToPx() }
-                val bitmap = remember(qr.value, target) { TvLinkQr.bitmap(qr.value, target) }
-                if (bitmap != null) {
-                    Image(
-                        bitmap = bitmap.asImageBitmap(),
-                        contentDescription = "Pairing QR code",
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Fit,
-                        filterQuality = FilterQuality.None,
-                    )
-                } else {
-                    Text("Could not draw the QR code.", color = MaterialTheme.colorScheme.error)
-                }
+            val bitmap = if (qr != null) {
+                remember(qr.value, availablePx) { TvLinkQr.bitmap(qr.value, availablePx) }
             } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.White),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        if (state.status == TvLinkUiStatus.CONNECTING) "Creating QR code..." else "QR code appears here",
-                        color = Color.Black,
-                        modifier = Modifier.padding(16.dp),
-                    )
-                }
+                null
+            }
+            if (bitmap != null) {
+                // 1:1 pixels at a whole-module scale: no resampling, so module widths stay even.
+                Image(
+                    bitmap = bitmap.asImageBitmap(),
+                    contentDescription = "Pairing QR code",
+                    modifier = Modifier.size(with(density) { bitmap.width.toDp() }),
+                    contentScale = ContentScale.None,
+                    filterQuality = FilterQuality.None,
+                )
+            } else {
+                Text(
+                    when {
+                        qr != null -> "Could not draw the QR code."
+                        state.status == TvLinkUiStatus.CONNECTING -> "Creating QR code..."
+                        else -> "QR code appears here"
+                    },
+                    color = Color.Black,
+                    modifier = Modifier.padding(16.dp),
+                )
             }
         }
         Column(
