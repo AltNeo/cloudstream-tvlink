@@ -1,0 +1,191 @@
+package com.lagradost.cloudstream3.tvlink
+
+import com.lagradost.cloudstream3.actions.VideoClickAction
+import com.lagradost.cloudstream3.tvlink.handoff.HandoffFailure
+import com.lagradost.cloudstream3.tvlink.handoff.HandoffUiState
+import com.lagradost.cloudstream3.tvlink.handoff.SendToTvAction
+import com.lagradost.cloudstream3.tvlink.handoff.SendToTvController
+import com.lagradost.cloudstream3.tvlink.handoff.TvHandoffStatus
+import com.lagradost.cloudstream3.tvlink.handoff.TvHandoffUpdate
+import com.lagradost.cloudstream3.tvlink.handoff.TvLinkHandoffBackend
+import com.lagradost.cloudstream3.tvlink.handoff.TvPicker
+import com.lagradost.cloudstream3.tvlink.handoff.TvTarget
+import com.lagradost.cloudstream3.tvlink.handoff.SendToTvRequest
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TvLinkHandoffHostTest {
+    private val tvPrompt = ProfileConsentPrompt("req-1", "Alex", "Living Room TV", "Family", ProfileConsentRole.TV)
+    private val phonePrompt = ProfileConsentPrompt("req-2", "Alex", "Living Room TV", "Family", ProfileConsentRole.PHONE)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+
+    @After
+    fun tearDown() = scope.cancel()
+
+    @Test
+    fun prompt_shows_only_for_own_role_when_resumed_and_eligible() {
+        val tv = ProfileBindingConsentUiState.Prompt(tvPrompt)
+        val shown = consentPromptToShow(tv, BindingConsentRole.TV, resumed = true, eligible = true)
+        assertEquals("Play as Alex on Living Room TV, profile Family?", shown!!.text)
+        assertEquals("req-1", shown.requestId)
+        // Background, account selector (not eligible) and wrong role never show.
+        assertNull(consentPromptToShow(tv, BindingConsentRole.TV, resumed = false, eligible = true))
+        assertNull(consentPromptToShow(tv, BindingConsentRole.TV, resumed = true, eligible = false))
+        assertNull(consentPromptToShow(tv, BindingConsentRole.PHONE, resumed = true, eligible = true))
+        val phone = ProfileBindingConsentUiState.Prompt(phonePrompt)
+        assertEquals("req-2", consentPromptToShow(phone, BindingConsentRole.PHONE, true, true)!!.requestId)
+        // Only a pending Prompt is modal.
+        for (other in listOf(
+            ProfileBindingConsentUiState.Idle,
+            ProfileBindingConsentUiState.WaitingForQuote("req-1"),
+            ProfileBindingConsentUiState.Sending("req-1", "Living Room TV"),
+            ProfileBindingConsentUiState.Status("Profile binding declined", "req-1"),
+        )) {
+            assertNull(consentPromptToShow(other, BindingConsentRole.TV, true, true))
+        }
+    }
+
+    @Test
+    fun rendered_is_reported_only_after_layout_and_resumed() {
+        assertNull(renderReport(laidOut = false, resumed = true))
+        assertNull(renderReport(laidOut = false, resumed = false))
+        assertEquals(true, renderReport(laidOut = true, resumed = true))
+        assertEquals(false, renderReport(laidOut = true, resumed = false))
+    }
+
+    @Test
+    fun consent_callbacks_run_on_the_io_owner_not_the_caller() {
+        val callerThread = Thread.currentThread()
+        val ran = CopyOnWriteArrayList<Pair<String, Thread>>()
+        val latch = CountDownLatch(3)
+        val executor = Executors.newSingleThreadExecutor { Thread(it, "test-io-owner") }
+        val port = ExecutorConsentPort(
+            state = MutableStateFlow(ProfileBindingConsentUiState.Prompt(tvPrompt)),
+            executor = executor,
+            onRendered = { id, resumed -> ran += "rendered:$id:$resumed" to Thread.currentThread(); latch.countDown() },
+            onAllow = { id -> ran += "allow:$id" to Thread.currentThread(); latch.countDown() },
+            onCancel = { id -> ran += "cancel:$id" to Thread.currentThread(); latch.countDown() },
+        )
+        port.promptRendered("req-1", true)
+        port.allow("req-1")
+        port.cancel("req-1")
+        assertTrue(latch.await(3, TimeUnit.SECONDS))
+        executor.shutdown()
+        assertEquals(listOf("rendered:req-1:true", "allow:req-1", "cancel:req-1"), ran.map { it.first })
+        assertTrue(ran.all { it.second !== callerThread && it.second.name == "test-io-owner" })
+    }
+
+    @Test
+    fun consent_port_swallows_runtime_failures_and_closed_executor() {
+        val closed = Executors.newSingleThreadExecutor().also { it.shutdown() }
+        val port = ExecutorConsentPort(
+            state = MutableStateFlow(ProfileBindingConsentUiState.Idle),
+            executor = closed,
+            onAllow = { error("boom") },
+            onCancel = { error("boom") },
+        )
+        port.allow("req-1") // must not throw
+        port.cancel("req-1")
+        val direct = ExecutorConsentPort(
+            state = MutableStateFlow(ProfileBindingConsentUiState.Idle),
+            executor = { it.run() },
+            onAllow = { error("boom") },
+            onCancel = { error("boom") },
+        )
+        direct.allow("req-1")
+    }
+
+    @Test
+    fun owned_prompt_mapping_never_prints_ids_or_names() {
+        val ui = tvPrompt.toUi()
+        assertFalse(ui.toString().contains("req-1"))
+        assertFalse(ui.toString().contains("Alex"))
+        assertEquals(BindingConsentRole.TV, ui.role)
+    }
+
+    @Test
+    fun registration_adds_one_send_to_tv_action_across_recreation() {
+        val backend = FakeBackend()
+        val first = SendToTvAction(SendToTvController(backend, scope) {})
+        val second = SendToTvAction(SendToTvController(backend, scope) {})
+        val actions = mutableListOf<VideoClickAction>()
+        assertTrue(registerOnce(actions, first))
+        assertFalse(registerOnce(actions, second))
+        assertEquals(1, actions.size)
+        assertTrue(actions[0] === first)
+        assertTrue(first.isPlayer && !first.oneSource)
+    }
+
+    @Test
+    fun session_end_clears_settled_cards_but_not_sending_or_offered_fallback() {
+        fun ui(status: TvHandoffStatus, picker: TvPicker? = null) = HandoffUiState(picker, status)
+        assertFalse(shouldClearOnSessionEnd(HandoffUiState())) // nothing to clear
+        assertTrue(shouldClearOnSessionEnd(ui(TvHandoffStatus.Playing("TV"))))
+        assertTrue(shouldClearOnSessionEnd(ui(TvHandoffStatus.Declined)))
+        assertTrue(shouldClearOnSessionEnd(ui(TvHandoffStatus.CantPlay("TV", HandoffFailure.BUSY))))
+        assertTrue(shouldClearOnSessionEnd(ui(TvHandoffStatus.Idle, TvPicker(emptyList()))))
+        // The backend resolves these into the explicit "play here?" offer.
+        assertFalse(shouldClearOnSessionEnd(ui(TvHandoffStatus.Sending("TV"))))
+        assertFalse(
+            shouldClearOnSessionEnd(
+                ui(TvHandoffStatus.CantPlay("TV", HandoffFailure.DISCONNECTED, canPlayHere = true)),
+            ),
+        )
+    }
+
+    @Test
+    fun session_end_clear_leaves_no_stale_overlay_and_late_status_cannot_revive_it() {
+        val backend = FakeBackend()
+        backend.targets.value = listOf(TvTarget("peer-a", "Living Room TV", ready = true, playGranted = true))
+        val controller = SendToTvController(backend, scope) {}
+        controller.begin(SendToTvRequest(episode = fixtureEpisode(), links = listOf(fixtureLink()), subtitles = emptyList()))
+        val op = backend.lastOp!!
+        backend.status.value = TvHandoffUpdate(op, TvHandoffStatus.Playing("Living Room TV"))
+        assertTrue(shouldClearOnSessionEnd(controller.state.value))
+        controller.clear()
+        assertFalse(controller.state.value.visible)
+        backend.status.value = TvHandoffUpdate(op, TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.BUSY))
+        assertFalse(controller.state.value.visible)
+        assertNotEquals(null, op)
+    }
+
+    private fun fixtureEpisode() = com.lagradost.cloudstream3.ui.result.ResultEpisode(
+        headerName = "Placeholder Show", name = "Placeholder Episode", poster = null, episode = 1,
+        seasonIndex = 0, season = 1, data = "https://media.example/episode/data", apiName = "PlaceholderProvider",
+        id = 6001, index = 0, position = 0L, duration = 0L, score = null, description = null, isFiller = null,
+        tvType = com.lagradost.cloudstream3.TvType.Movie, parentId = 2001,
+        videoWatchState = com.lagradost.cloudstream3.ui.result.VideoWatchState.None,
+        totalEpisodeIndex = null, airDate = null, runTime = null,
+    )
+
+    @Suppress("DEPRECATION")
+    private fun fixtureLink() = com.lagradost.cloudstream3.utils.ExtractorLink(
+        source = "PlaceholderSource", name = "Placeholder Direct", url = "https://media.example/video.mp4",
+        referer = "https://media.example/watch", quality = 720, headers = emptyMap(), extractorData = null,
+        type = com.lagradost.cloudstream3.utils.ExtractorLinkType.VIDEO, audioTracks = emptyList(),
+    )
+
+    private class FakeBackend : TvLinkHandoffBackend {
+        override val targets = MutableStateFlow<List<TvTarget>>(emptyList())
+        override val status = MutableStateFlow(TvHandoffUpdate(null, TvHandoffStatus.Idle))
+        var lastOp: String? = null
+        override fun isSendable(peerId: String) = true
+        override suspend fun send(peerId: String, request: SendToTvRequest) {
+            lastOp = request.operationId
+        }
+    }
+}

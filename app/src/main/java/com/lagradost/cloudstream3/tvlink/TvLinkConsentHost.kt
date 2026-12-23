@@ -226,6 +226,27 @@ internal class TvLinkReceiverSessionPort(
         }
     }
 
+    /** UI callbacks. Routed to the session whose host owns [requestId]; run on the IO owner. */
+    fun promptRendered(requestId: String, resumed: Boolean) =
+        routePrompt(requestId) { it.host.onPromptRendered(requestId, resumed) }
+
+    fun tvOk(requestId: String) = routePrompt(requestId) { it.host.onTvOk(requestId) }
+
+    fun tvCancel(requestId: String) = routePrompt(requestId) { it.host.onTvCancel(requestId) }
+
+    private fun routePrompt(requestId: String, action: (SessionState) -> Unit) {
+        val target = synchronized(lock) {
+            sessions.values.firstOrNull { it.host.currentPrompt()?.requestId == requestId }
+        } ?: return
+        ioExecutor.execute {
+            try {
+                action(target)
+            } catch (_: Exception) {
+                // Session may have closed.
+            }
+        }
+    }
+
     /** Test hook: drive pending consent deadlines deterministically on the IO owner. */
     fun checkTimeouts(nowMillis: Long) {
         val snapshot = synchronized(lock) { sessions.values.toList() }
