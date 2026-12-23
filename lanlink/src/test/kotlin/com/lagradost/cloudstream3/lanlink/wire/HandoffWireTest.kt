@@ -177,18 +177,19 @@ class HandoffWireTest {
             (WireCodec.decode(WireCodec.encode(offerEnvelope)) as WireMessage.Known).payload,
         )
 
+        val bindingId = "0123456789abcdef0123456789abcdef"
         val quote = ProfileBindingQuote(
             requestId = "request-1",
             tvAccountKeyIndex = 2,
             tvProfileName = "Living Room",
             tvName = "Living Room TV",
             phoneName = "Pixel 9",
-            bindingGen = 1,
+            bindingId = bindingId,
         )
         val quoteEnvelope = WireCodec.profileBindingQuoteEnvelope(quote, 21)
         assertEquals(
             setOf(
-                "requestId", "tvAccountKeyIndex", "tvProfileName", "tvName", "phoneName", "bindingGen",
+                "requestId", "tvAccountKeyIndex", "tvProfileName", "tvName", "phoneName", "bindingId",
             ),
             (quoteEnvelope.body as JsonObject).keys,
         )
@@ -197,14 +198,14 @@ class HandoffWireTest {
             (WireCodec.decode(WireCodec.encode(quoteEnvelope)) as WireMessage.Known).payload,
         )
 
-        val approved = ProfileBindingDecision(requestId = "request-1", approved = true, bindingGen = 1)
+        val approved = ProfileBindingDecision(requestId = "request-1", approved = true, bindingId = bindingId)
         val approvedEnvelope = WireCodec.profileBindingDecisionEnvelope(approved, 22)
         assertEquals(
             approved,
             (WireCodec.decode(WireCodec.encode(approvedEnvelope)) as WireMessage.Known).payload,
         )
 
-        val declined = ProfileBindingDecision(requestId = "request-1", approved = false, bindingGen = null)
+        val declined = ProfileBindingDecision(requestId = "request-1", approved = false, bindingId = null)
         val declinedEnvelope = WireCodec.profileBindingDecisionEnvelope(declined, 23)
         assertEquals(setOf("requestId", "approved"), (declinedEnvelope.body as JsonObject).keys)
         assertEquals(
@@ -249,7 +250,7 @@ class HandoffWireTest {
         // Invalid profile/decision/preferred-link contract fields.
         assertThrowsWireFormat {
             WireCodec.handoffEnvelope(
-                sampleHandoff().copy(profile = sampleHandoff().profile.copy(bindingGen = -1)),
+                sampleHandoff().copy(profile = sampleHandoff().profile.copy(bindingId = "NOT-A-BINDING-ID")),
                 31,
             )
         }
@@ -258,13 +259,13 @@ class HandoffWireTest {
         }
         assertThrowsWireFormat {
             WireCodec.profileBindingDecisionEnvelope(
-                ProfileBindingDecision(requestId = "request-1", approved = true, bindingGen = null),
+                ProfileBindingDecision(requestId = "request-1", approved = true, bindingId = null),
                 33,
             )
         }
         assertThrowsWireFormat {
             WireCodec.profileBindingDecisionEnvelope(
-                ProfileBindingDecision(requestId = "request-1", approved = false, bindingGen = 1),
+                ProfileBindingDecision(requestId = "request-1", approved = false, bindingId = "0123456789abcdef0123456789abcdef"),
                 34,
             )
         }
@@ -350,7 +351,7 @@ class HandoffWireTest {
             parentId = 7,
             videoWatchState = WireWatchState.Watched,
         )
-        val profile = ProfileBindingRef("peer-opaque", 1, 2, 1)
+        val profile = ProfileBindingRef("peer-opaque", 1, 2, "0123456789abcdef0123456789abcdef")
         val handoff = Handoff(
             id = "handoff-opaque",
             leaseGen = 0,
@@ -369,8 +370,8 @@ class HandoffWireTest {
             reasonDetail = secretDetail,
         )
         val offer = ProfileBindingOffer("request-opaque", 1, secretProfile, secretPhone)
-        val quote = ProfileBindingQuote("request-opaque", 2, secretProfile, secretTv, secretPhone, 1)
-        val decision = ProfileBindingDecision("request-opaque", approved = true, bindingGen = 1)
+        val quote = ProfileBindingQuote("request-opaque", 2, secretProfile, secretTv, secretPhone, "0123456789abcdef0123456789abcdef")
+        val decision = ProfileBindingDecision("request-opaque", approved = true, bindingId = "0123456789abcdef0123456789abcdef")
         val envelope = WireEnvelope(
             v = 1,
             seq = 1,
@@ -388,6 +389,7 @@ class HandoffWireTest {
             secretUrl, "secret-token-value", secretHeader, "secret-header-value", secretCookie,
             secretPoster, secretData, secretProfile, secretPhone, secretTv, secretDetail,
             "Secret Link Name", "Secret Source", "SecretApi",
+            "0123456789abcdef0123456789abcdef",
         )
         for (text in rendered) {
             for (secret in secrets) {
@@ -442,7 +444,7 @@ class HandoffWireTest {
             peerId = "peer-1",
             phoneAccountKeyIndex = 1,
             tvAccountKeyIndex = 2,
-            bindingGen = 3,
+            bindingId = "0123456789abcdef0123456789abcdef",
         ),
         header = WireHeader(
             apiName = "TestApi",

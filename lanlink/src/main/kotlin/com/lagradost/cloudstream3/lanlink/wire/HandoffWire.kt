@@ -154,12 +154,12 @@ data class ProfileBindingRef(
     val peerId: String,
     val phoneAccountKeyIndex: Int,
     val tvAccountKeyIndex: Int,
-    val bindingGen: Long,
+    val bindingId: String,
 ) {
     override fun toString(): String =
         "ProfileBindingRef(peerPresent=${peerId.isNotBlank()}, " +
             "phoneAccountKeyIndex=$phoneAccountKeyIndex, " +
-            "tvAccountKeyIndex=$tvAccountKeyIndex, bindingGen=$bindingGen)"
+            "tvAccountKeyIndex=$tvAccountKeyIndex, hasBindingId=${bindingId.isNotBlank()})"
 }
 
 @Serializable
@@ -211,11 +211,11 @@ data class ProfileBindingQuote(
     val tvProfileName: String,
     val tvName: String,
     val phoneName: String,
-    val bindingGen: Long,
+    val bindingId: String,
 ) {
     override fun toString(): String =
         "ProfileBindingQuote(requestId=$requestId, tvAccountKeyIndex=$tvAccountKeyIndex, " +
-            "bindingGen=$bindingGen, profileNameLength=${tvProfileName.length}, " +
+            "hasBindingId=${bindingId.isNotBlank()}, profileNameLength=${tvProfileName.length}, " +
             "tvNameLength=${tvName.length}, phoneNameLength=${phoneName.length})"
 }
 
@@ -223,11 +223,11 @@ data class ProfileBindingQuote(
 data class ProfileBindingDecision(
     val requestId: String,
     val approved: Boolean,
-    val bindingGen: Long? = null,
+    val bindingId: String? = null,
 ) {
     override fun toString(): String =
         "ProfileBindingDecision(requestId=$requestId, approved=$approved, " +
-            "hasBindingGen=${bindingGen != null})"
+            "hasBindingId=${bindingId != null})"
 }
 
 /**

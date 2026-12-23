@@ -15,6 +15,7 @@ object HandoffLimits {
     const val MAX_NAME_UTF8_BYTES = 256
     const val MAX_ID_UTF8_BYTES = 128
     const val MAX_PEER_ID_UTF8_BYTES = 256
+    const val BINDING_ID_HEX_CHARS = 32
     const val MAX_REASON_DETAIL_UTF8_BYTES = 64
     const val MAX_HANDOFF_BODY_UTF8_BYTES = 60_000
     const val MAX_ENVELOPE_PLAINTEXT_UTF8_BYTES = 65_519
@@ -115,19 +116,29 @@ object HandoffValidation {
         validateName("ProfileBindingQuote.tvProfileName", value.tvProfileName)
         validateName("ProfileBindingQuote.tvName", value.tvName)
         validateName("ProfileBindingQuote.phoneName", value.phoneName)
-        requirePositive(value.bindingGen, "ProfileBindingQuote.bindingGen")
+        validateBindingId("ProfileBindingQuote.bindingId", value.bindingId)
     }
 
     fun validateDecision(value: ProfileBindingDecision) {
         validateOpaqueId("ProfileBindingDecision.requestId", value.requestId)
-        val bindingGen = value.bindingGen
+        val bindingId = value.bindingId
         if (value.approved) {
-            if (bindingGen == null) {
-                throw WireFormatException("ProfileBindingDecision.bindingGen is required when approved")
+            if (bindingId == null) {
+                throw WireFormatException("ProfileBindingDecision.bindingId is required when approved")
             }
-            requirePositive(bindingGen, "ProfileBindingDecision.bindingGen")
-        } else if (bindingGen != null) {
-            throw WireFormatException("ProfileBindingDecision.bindingGen must be absent when declined")
+            validateBindingId("ProfileBindingDecision.bindingId", bindingId)
+        } else if (bindingId != null) {
+            throw WireFormatException("ProfileBindingDecision.bindingId must be absent when declined")
+        }
+    }
+
+    fun isValidBindingId(value: String): Boolean =
+        value.length == HandoffLimits.BINDING_ID_HEX_CHARS &&
+            value.all { it in '0'..'9' || it in 'a'..'f' }
+
+    fun validateBindingId(field: String, value: String) {
+        if (!isValidBindingId(value)) {
+            throw WireFormatException("$field must be a 32-character lowercase hex binding id")
         }
     }
 
@@ -195,7 +206,7 @@ object HandoffValidation {
         )
         requireNonNegative(value.phoneAccountKeyIndex, "ProfileBindingRef.phoneAccountKeyIndex")
         requireNonNegative(value.tvAccountKeyIndex, "ProfileBindingRef.tvAccountKeyIndex")
-        requirePositive(value.bindingGen, "ProfileBindingRef.bindingGen")
+        validateBindingId("ProfileBindingRef.bindingId", value.bindingId)
     }
 
     private fun validateHeader(value: WireHeader) {

@@ -484,7 +484,7 @@ class HandoffValidationTest {
             }
             assertThrowsWireFormat {
                 WireCodec.profileBindingQuoteEnvelope(
-                    ProfileBindingQuote(badId, 0, "TV Profile", "Living Room TV", "Pixel 9", 1),
+                    ProfileBindingQuote(badId, 0, "TV Profile", "Living Room TV", "Pixel 9", "0123456789abcdef0123456789abcdef"),
                     55,
                 )
             }
@@ -506,10 +506,19 @@ class HandoffValidationTest {
         assertFalse(peerText.profile.toString().contains("客厅"))
         assertFalse(peerText.profile.toString().contains("peer "))
 
-        // Binding generations are positive; account indices are non-negative.
-        assertAccepted(sample.copy(profile = sample.profile.copy(bindingGen = 1)))
-        assertRejected(sample.copy(profile = sample.profile.copy(bindingGen = 0)))
-        assertRejected(sample.copy(profile = sample.profile.copy(bindingGen = -1)))
+        // Binding ids are exactly 32 lowercase hex chars; account indices non-negative.
+        val validBindingId = "0123456789abcdef0123456789abcdef"
+        assertAccepted(sample.copy(profile = sample.profile.copy(bindingId = validBindingId)))
+        for (badBindingId in listOf(
+            "",
+            "0".repeat(31),
+            "0".repeat(33),
+            "A".repeat(32),
+            "g".repeat(32),
+            "0123456789abcdef0123456789abcdeF",
+        )) {
+            assertRejected(sample.copy(profile = sample.profile.copy(bindingId = badBindingId)))
+        }
         assertRejected(sample.copy(profile = sample.profile.copy(phoneAccountKeyIndex = -1)))
         assertAccepted(sample.copy(profile = sample.profile.copy(phoneAccountKeyIndex = 0)))
         assertRejected(sample.copy(profile = sample.profile.copy(tvAccountKeyIndex = -1)))
@@ -524,7 +533,7 @@ class HandoffValidationTest {
         assertRejected(sample.copy(siblings = List(65) { sample.episode }))
 
         val offer = ProfileBindingOffer("request-1", 0, "Phone Profile", "Pixel 9")
-        val quote = ProfileBindingQuote("request-1", 0, "TV Profile", "Living Room TV", "Pixel 9", 1)
+        val quote = ProfileBindingQuote("request-1", 0, "TV Profile", "Living Room TV", "Pixel 9", validBindingId)
         assertTrue(WireCodec.profileBindingOfferEnvelope(offer, 57).t == "ProfileBindingOffer")
         assertThrowsWireFormat {
             WireCodec.profileBindingOfferEnvelope(offer.copy(phoneAccountKeyIndex = -1), 58)
@@ -533,30 +542,32 @@ class HandoffValidationTest {
         assertThrowsWireFormat {
             WireCodec.profileBindingQuoteEnvelope(quote.copy(tvAccountKeyIndex = -1), 60)
         }
-        assertThrowsWireFormat {
-            WireCodec.profileBindingQuoteEnvelope(quote.copy(bindingGen = 0), 61)
+        for (badBindingId in listOf("", "0".repeat(31), "A".repeat(32), "g".repeat(32))) {
+            assertThrowsWireFormat {
+                WireCodec.profileBindingQuoteEnvelope(quote.copy(bindingId = badBindingId), 61)
+            }
         }
         assertThrowsWireFormat {
             WireCodec.profileBindingDecisionEnvelope(
-                ProfileBindingDecision("request-1", approved = true, bindingGen = 0),
+                ProfileBindingDecision("request-1", approved = true, bindingId = "not-32-hex"),
                 62,
             )
         }
         assertThrowsWireFormat {
             WireCodec.profileBindingDecisionEnvelope(
-                ProfileBindingDecision("request-1", approved = true, bindingGen = null),
+                ProfileBindingDecision("request-1", approved = true, bindingId = null),
                 63,
             )
         }
         assertThrowsWireFormat {
             WireCodec.profileBindingDecisionEnvelope(
-                ProfileBindingDecision("request-1", approved = false, bindingGen = 1),
+                ProfileBindingDecision("request-1", approved = false, bindingId = validBindingId),
                 64,
             )
         }
         assertTrue(
             WireCodec.profileBindingDecisionEnvelope(
-                ProfileBindingDecision("request-1", approved = true, bindingGen = 1),
+                ProfileBindingDecision("request-1", approved = true, bindingId = validBindingId),
                 65,
             ).t == "ProfileBindingDecision",
         )
@@ -688,7 +699,7 @@ class HandoffValidationTest {
             "a\u2028b", "a\u2029b",
         )
         val offer = ProfileBindingOffer("request-1", 0, "Phone Profile", "Pixel 9")
-        val quote = ProfileBindingQuote("request-1", 0, "TV Profile", "Living Room TV", "Pixel 9", 1)
+        val quote = ProfileBindingQuote("request-1", 0, "TV Profile", "Living Room TV", "Pixel 9", "0123456789abcdef0123456789abcdef")
         for (bad in invalidTexts) {
             assertThrowsWireFormat {
                 WireCodec.profileBindingOfferEnvelope(offer.copy(phoneProfileName = bad), 80)
@@ -1052,7 +1063,7 @@ class HandoffValidationTest {
             peerId = "peer-1",
             phoneAccountKeyIndex = 1,
             tvAccountKeyIndex = 2,
-            bindingGen = 1,
+            bindingId = "0123456789abcdef0123456789abcdef",
         ),
         header = WireHeader(
             apiName = "TestApi",
