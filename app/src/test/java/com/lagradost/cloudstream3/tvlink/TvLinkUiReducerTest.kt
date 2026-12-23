@@ -327,7 +327,8 @@ class TvLinkPairingModelTest {
         // Focus order exposes confirm + cancel while confirmation is open.
         val confirmControls = tvLinkControls(openedAgain)
         assertEquals(listOf("pair-phone", "confirm-forget:p-1", "cancel-forget"), confirmControls.map { it.id })
-        assertTrue(confirmControls.all { it.enabled })
+        // Modal confirmation disables background pairing control; confirm/cancel stay enabled.
+        assertEquals(listOf(false, true, true), confirmControls.map { it.enabled })
         // Explicit confirmation dispatches exact peer effect.
         val confirmed = DefaultTvLinkUiReducer.reduce(openedAgain, TvLinkUiEvent.ConfirmForget("p-1"))
         assertEquals(TvLinkUiPending.FORGET, confirmed.state.pending)
