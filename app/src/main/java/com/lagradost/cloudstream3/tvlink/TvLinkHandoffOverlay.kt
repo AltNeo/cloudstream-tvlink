@@ -1,0 +1,108 @@
+package com.lagradost.cloudstream3.tvlink
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import com.lagradost.cloudstream3.tvlink.handoff.HandoffText
+import com.lagradost.cloudstream3.tvlink.handoff.HandoffUiState
+import com.lagradost.cloudstream3.tvlink.handoff.TvHandoffStatus
+
+/** One status line the card shows. Pure so the exact words are unit-testable. */
+internal data class HandoffCardText(val lines: List<String>, val canPlayHere: Boolean)
+
+internal fun handoffCardText(status: TvHandoffStatus): HandoffCardText? = when (status) {
+    TvHandoffStatus.Idle -> null
+    is TvHandoffStatus.Sending -> HandoffCardText(
+        listOfNotNull(HandoffText.sending(status.tvName), HandoffText.dropNote(status.drops)), false,
+    )
+    is TvHandoffStatus.Playing -> HandoffCardText(
+        listOfNotNull(HandoffText.playing(status.tvName), HandoffText.dropNote(status.drops)), false,
+    )
+    is TvHandoffStatus.CantPlay -> HandoffCardText(
+        listOf(HandoffText.headline(status.tvName), HandoffText.reason(status.failure, status.detail)),
+        status.canPlayHere,
+    )
+    TvHandoffStatus.Declined -> HandoffCardText(listOf(BindingConsentText.DECLINED), false)
+}
+
+/**
+ * Nonblocking status and picker for the phone. Place it at the bottom of a host Box; it covers
+ * only its own card, so the screen underneath stays usable. Back and Dismiss both call [onClear].
+ * Nothing here approves a profile: consent is the backend's separate prompt.
+ */
+@Composable
+internal fun TvLinkHandoffOverlay(
+    state: HandoffUiState,
+    onChoose: (peerId: String) -> Unit,
+    onPlayHere: () -> Unit,
+    onClear: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (!state.visible) return
+    BackHandler(onBack = onClear)
+    Box(modifier = modifier.safeDrawingPadding().padding(12.dp), contentAlignment = Alignment.BottomCenter) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            tonalElevation = 6.dp,
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val picker = state.picker
+                if (picker != null) {
+                    Text(HandoffText.PICKER_TITLE, style = MaterialTheme.typography.titleMedium)
+                    picker.rows.forEach { row ->
+                        Button(
+                            onClick = { onChoose(row.peerId) },
+                            enabled = row.sendable,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(if (row.sendable) row.name else "${row.name}: ${HandoffText.UNAVAILABLE_ROW}")
+                        }
+                    }
+                    OutlinedButton(onClick = onClear, modifier = Modifier.fillMaxWidth()) {
+                        Text(BindingConsentText.CANCEL)
+                    }
+                } else {
+                    val card = handoffCardText(state.status)
+                    if (card != null) {
+                        Column(
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            card.lines.forEachIndexed { i, line ->
+                                Text(
+                                    line,
+                                    style = if (i == 0) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyMedium,
+                                )
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (card.canPlayHere) {
+                                Button(onClick = onPlayHere) { Text(HandoffText.PLAY_HERE) }
+                            }
+                            OutlinedButton(onClick = onClear) { Text(HandoffText.DISMISS) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
