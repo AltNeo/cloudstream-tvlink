@@ -34,7 +34,9 @@ internal data class TvLinkControlSpec(val id: String, val enabled: Boolean)
 internal fun tvLinkControls(state: TvLinkUiState): List<TvLinkControlSpec> {
     val usable = !state.runtimeFailed
     if (state.role == TvLinkUiRole.TV) {
-        return listOf(TvLinkControlSpec("pair-phone", usable))
+        val specs = mutableListOf(TvLinkControlSpec("pair-phone", usable))
+        if (state.qr != null) specs += TvLinkControlSpec("show-link", usable)
+        return specs
     }
     val idle = usable && state.pending == TvLinkUiPending.NONE
     val specs = mutableListOf<TvLinkControlSpec>()

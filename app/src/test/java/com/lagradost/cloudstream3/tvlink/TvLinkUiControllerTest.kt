@@ -89,6 +89,19 @@ class TvLinkUiControllerTest {
     }
 
     @Test
+    fun close_cancels_runtime_collectors() = runBlocking {
+        val c = controller(TvLinkUiRole.PHONE)
+        c.start()
+        c.until { backend.phoneEmitter != null }
+        c.close()
+        withTimeout(3_000) {
+            while (!backend.peerCollectCancelled || !backend.phoneCollectCancelled) delay(5)
+        }
+        assertTrue(backend.peerCollectCancelled)
+        assertTrue(backend.phoneCollectCancelled)
+    }
+
+    @Test
     fun close_invalidates_tv_offer_and_cancels_work() = runBlocking {
         val gate = CompletableDeferred<TvLinkQrPayload?>()
         backend.qrResult = { gate.await() }
@@ -219,6 +232,8 @@ class TvLinkUiControllerTest {
         val reconnected = mutableListOf<String>()
         val forgotten = mutableListOf<String>()
         var invalidations = 0
+        var peerCollectCancelled = false
+        var phoneCollectCancelled = false
         var phoneEmitter: ((TvLinkPhoneStatus, String?) -> Unit)? = null
 
         override suspend fun issueQr() = qrResult()
@@ -246,11 +261,19 @@ class TvLinkUiControllerTest {
         }
         override suspend fun collectPeerChanges(onChange: () -> Unit) {
             loadFailure?.let { throw it }
-            kotlinx.coroutines.awaitCancellation()
+            try {
+                kotlinx.coroutines.awaitCancellation()
+            } finally {
+                peerCollectCancelled = true
+            }
         }
         override suspend fun collectPhoneState(onState: (TvLinkPhoneStatus, String?) -> Unit) {
             phoneEmitter = onState
-            kotlinx.coroutines.awaitCancellation()
+            try {
+                kotlinx.coroutines.awaitCancellation()
+            } finally {
+                phoneCollectCancelled = true
+            }
         }
         override fun invalidateOffer() {
             invalidations++

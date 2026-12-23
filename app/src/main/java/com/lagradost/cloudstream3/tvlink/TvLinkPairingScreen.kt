@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
@@ -80,7 +81,8 @@ private fun FocusButton(
 @Composable
 private fun TvPairingContent(state: TvLinkUiState, dispatch: (TvLinkUiEvent) -> Unit) {
     val focusRequester = remember { FocusRequester() }
-    val enabled = tvLinkControls(state).first { it.id == "pair-phone" }.enabled
+    val controls = tvLinkControls(state).associate { it.id to it.enabled }
+    val enabled = controls["pair-phone"] == true
     LaunchedEffect(Unit) {
         runCatching { focusRequester.requestFocus() }
     }
@@ -102,7 +104,8 @@ private fun TvPairingContent(state: TvLinkUiState, dispatch: (TvLinkUiEvent) -> 
         val qr = state.qr
         if (qr != null) {
             Text(
-                "Open CloudStream on your phone, then Settings > TV Link, and scan this code.",
+                "Open CloudStream on your phone, then Settings > TV Link, and scan this code. " +
+                    "If the camera cannot scan it, show the pairing link below and enter it on the phone.",
                 style = MaterialTheme.typography.bodyLarge,
             )
             val bitmap = remember(qr.value) {
@@ -121,6 +124,26 @@ private fun TvPairingContent(state: TvLinkUiState, dispatch: (TvLinkUiEvent) -> 
                 )
             } else {
                 Text("Could not draw the QR code. Try Show new QR.", color = MaterialTheme.colorScheme.error)
+            }
+            FocusButton(
+                text = if (state.showInviteText) "Hide pairing link" else "Show pairing link",
+                onClick = { dispatch(TvLinkUiEvent.ToggleInviteText) },
+                enabled = controls["show-link"] == true,
+                outlined = true,
+            )
+            if (state.showInviteText) {
+                Text(
+                    "Only share this single-use link with your phone. Select and copy it, or type it " +
+                        "on the phone's TV Link screen.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                SelectionContainer {
+                    Text(
+                        text = qr.value,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
             Text("Single use. Expires after five minutes or when you leave this screen.")
         }
