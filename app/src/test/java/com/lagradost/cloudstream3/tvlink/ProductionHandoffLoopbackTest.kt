@@ -96,6 +96,7 @@ class ProductionHandoffLoopbackTest {
 
     private class FakeTvHost : TvLaunchHostPort {
         val navigations = java.util.concurrent.atomic.AtomicInteger()
+        var forcedOutcome: TvNavigationOutcome? = null
         private val snapshot = TvLaunchHostSnapshot(
             kind = TvLaunchHostKind.MAIN,
             instance = Any(),
@@ -126,6 +127,25 @@ class ProductionHandoffLoopbackTest {
             onAccepted()
             true
         } ?: false
+
+        override fun navigateOutcome(
+            mainSnapshot: TvLaunchHostSnapshot,
+            generator: RemoteLinkGenerator,
+            session: TvLaunchSession,
+            onAccepted: () -> Unit,
+        ): TvNavigationOutcome = when (forcedOutcome) {
+            // Proven NOT_RUN before dispatch: no navigation callback/counter increment.
+            TvNavigationOutcome.NOT_RUN -> TvNavigationOutcome.NOT_RUN
+            TvNavigationOutcome.UNKNOWN -> TvNavigationOutcome.UNKNOWN
+            TvNavigationOutcome.ACCEPTED -> {
+                if (navigateToPlayer(mainSnapshot, generator, session, onAccepted)) {
+                    TvNavigationOutcome.ACCEPTED
+                } else {
+                    TvNavigationOutcome.NOT_RUN
+                }
+            }
+            null -> super.navigateOutcome(mainSnapshot, generator, session, onAccepted)
+        }
     }
 
     private suspend fun awaitPhonePrompt(backend: TvLinkPhoneHandoff): com.lagradost.cloudstream3.tvlink.BindingConsentPrompt {
@@ -445,18 +465,32 @@ class ProductionHandoffLoopbackTest {
             assertTrue("TV must launch phone-first approved handoff", tvHost.navigations.get() == beforePhoneFirst + 1)
             phoneFirstJob.join()
 
-            // Terminal FAILURE card remains visible, then a second send AFTER FAILURE starts a new op.
-            val failureReq = SendToTvRequest(episode, emptyList(), emptyList(), operationId = "op-e2e-failure")
-            val failureJob = scope.launch { wiring.backend.send(tvDeviceId, failureReq) }
-            awaitStatus(wiring.backend, "op-e2e-failure") {
+            // Existing empty-link preflight failure remains covered.
+            val preflightFailureReq = SendToTvRequest(episode, emptyList(), emptyList(), operationId = "op-e2e-preflight-failure")
+            val preflightFailureJob = scope.launch { wiring.backend.send(tvDeviceId, preflightFailureReq) }
+            awaitStatus(wiring.backend, "op-e2e-preflight-failure") {
                 it is TvHandoffStatus.CantPlay && it.failure == HandoffFailure.NO_LINKS
             }
-            failureJob.join()
+            preflightFailureJob.join()
+
+            // Real TV refusal over the socket: proven NOT_RUN before navigation -> TV REJECTED not_ready.
+            val beforeTvRefusal = tvHost.navigations.get()
+            tvHost.forcedOutcome = TvNavigationOutcome.NOT_RUN
+            val refusalReq = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-e2e-tv-refusal")
+            val refusalJob = scope.launch { wiring.backend.send(tvDeviceId, refusalReq) }
+            awaitStatus(wiring.backend, "op-e2e-tv-refusal") {
+                it is TvHandoffStatus.CantPlay && it.failure == HandoffFailure.NOT_READY && it.detail == null
+            }
+            refusalJob.join()
+            assertEquals("TV refusal before navigation must not navigate", beforeTvRefusal, tvHost.navigations.get())
+
+            // Terminal TV-refusal card remains visible, then a second send AFTER FAILURE starts a new op.
+            tvHost.forcedOutcome = null
             val beforeAfterFailure = tvHost.navigations.get()
             val afterFailureReq = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-after-failure")
             val afterFailureJob = scope.launch { wiring.backend.send(tvDeviceId, afterFailureReq) }
             awaitStatus(wiring.backend, "op-after-failure") { it is TvHandoffStatus.Playing }
-            assertTrue("second send after failure must launch", tvHost.navigations.get() == beforeAfterFailure + 1)
+            assertTrue("second send after TV refusal must launch", tvHost.navigations.get() == beforeAfterFailure + 1)
             afterFailureJob.join()
 
 

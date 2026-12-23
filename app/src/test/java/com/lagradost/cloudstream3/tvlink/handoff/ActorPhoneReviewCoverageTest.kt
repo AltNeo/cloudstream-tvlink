@@ -43,8 +43,12 @@ class ActorPhoneReviewCoverageTest {
 
     private class FakeCache : HeaderCachePort {
         val entries = HashMap<String, DownloadObjects.DownloadHeaderCached>()
+        var onRead: (() -> Unit)? = null
         override fun write(id: String, header: DownloadObjects.DownloadHeaderCached) { entries[id] = header }
-        override fun read(id: String): DownloadObjects.DownloadHeaderCached? = entries[id]
+        override fun read(id: String): DownloadObjects.DownloadHeaderCached? {
+            onRead?.invoke()
+            return entries[id]
+        }
     }
 
     private class FakeTransport(
@@ -218,6 +222,62 @@ class ActorPhoneReviewCoverageTest {
             }
             val last = backend.status.value
             throw AssertionError("status not reached for $operationId; last=${last.operationId}:${last.status::class.simpleName}")
+        }
+    }
+
+    @Test
+    fun send_after_close_completes_cancellation_promptly_without_effects_or_status_change() = runBlocking<Unit> {
+        val h = Harness()
+        try {
+            h.backend.close()
+            val beforeStatus = h.backend.status.value
+            val beforeConsent = h.backend.consentState.value
+            var cancelled = false
+            kotlinx.coroutines.withTimeout(500L) {
+                try {
+                    h.backend.send(peerId, request("op-after-close"))
+                } catch (cancel: kotlinx.coroutines.CancellationException) {
+                    cancelled = true
+                }
+            }
+            assertTrue("send after close must complete with cancellation", cancelled)
+            assertEquals("status must not change", beforeStatus, h.backend.status.value)
+            assertEquals("consent state must not change", beforeConsent, h.backend.consentState.value)
+            assertTrue(h.transport.offers.isEmpty())
+            assertTrue(h.transport.decisions.isEmpty())
+            assertTrue(h.transport.handoffs.isEmpty())
+        } finally { h.stop() }
+    }
+
+    @Test
+    fun close_while_preflight_is_blocked_cancels_send_without_hanging() = runBlocking<Unit> {
+        val readEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseRead = java.util.concurrent.CountDownLatch(1)
+        val cache = FakeCache().also { c ->
+            c.onRead = {
+                readEntered.countDown()
+                releaseRead.await(3, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        }
+        val h = Harness(cache = cache)
+        try {
+            val job = h.scope.launch(Dispatchers.Default) {
+                try {
+                    h.backend.send(peerId, request("op-close-preflight"))
+                } catch (_: kotlinx.coroutines.CancellationException) {
+                    // Expected cancellation from close.
+                }
+            }
+            assertTrue("preflight entered", readEntered.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            h.backend.close()
+            kotlinx.coroutines.withTimeout(500L) { job.join() }
+            assertTrue("queued/preflight send joined/cancelled after close", job.isCompleted)
+            assertTrue(h.transport.offers.isEmpty())
+            assertTrue(h.transport.decisions.isEmpty())
+            assertTrue(h.transport.handoffs.isEmpty())
+        } finally {
+            releaseRead.countDown()
+            h.stop()
         }
     }
 
