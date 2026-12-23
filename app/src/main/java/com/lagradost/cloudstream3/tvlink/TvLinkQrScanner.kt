@@ -44,7 +44,8 @@ internal fun classifyScanFailure(error: Throwable): TvLinkScanResult =
 
 internal fun classifyScanErrorCode(code: Int?): TvLinkScanResult = when (code) {
     MlKitException.CANCELLED, MlKitException.CODE_SCANNER_CANCELLED -> TvLinkScanResult.Cancelled
-    // The scanner module is fetched on demand by Play services; it reports UNAVAILABLE until ready.
-    MlKitException.UNAVAILABLE, MlKitException.NETWORK_ISSUE -> TvLinkScanResult.Downloading
+    // Verified against scanner 16.1.0: with the module missing it requests the download, then
+    // throws CODE_SCANNER_UNAVAILABLE. Generic UNAVAILABLE and NETWORK_ISSUE are not shown to mean that.
+    MlKitException.CODE_SCANNER_UNAVAILABLE -> TvLinkScanResult.Downloading
     else -> TvLinkScanResult.Unavailable
 }
