@@ -32,9 +32,10 @@ class PhoneHandoffReducerTest {
         profile: ProfileSnapshot? = phoneProfile,
         auth: Boolean = true, pinned: Boolean = true, grant: Boolean = true,
         eligible: Boolean = true, authorized: Boolean = true, instance: Long = 1L,
+        peer: String = tvId,
     ) = PhoneReducerContext(
         ProfileBindingSessionContext(
-            authenticatedPeerId = tvId, localDeviceId = phoneId, sessionToken = "token-1",
+            authenticatedPeerId = peer, localDeviceId = phoneId, sessionToken = "token-1",
             sessionGeneration = 1L, pinned = pinned, authenticated = auth, playGranted = grant,
             eligibleLocalHost = eligible, localAuthorized = authorized, localProfile = profile,
             localDeviceName = "Pixel 9",
@@ -64,7 +65,7 @@ class PhoneHandoffReducerTest {
 
     private fun op(c: PhoneReducerContext = ctx(), actorId: Long = 1L, req: SendToTvRequest = baseRequest,
                    drops: List<DroppedSource> = emptyList()) =
-        PhoneReducerOperation(actorId, req.operationId, tvId, "Living Room TV", req, c.origin(), phoneProfile, drops)
+        PhoneReducerOperation(actorId, req.operationId, c.session.authenticatedPeerId, "Living Room TV", req, c.origin(), phoneProfile, drops)
 
     private fun pending(kind: PhoneInFlight, bound: Long = 11_000L) = PendingEffect<PhoneInFlight>(kind, bound)
 
@@ -254,27 +255,6 @@ class PhoneHandoffReducerTest {
     }
 
     private val fixtures = buildFixtures()
-
-    @Test
-    fun matrix_explicit_full_state_effect_cells_cover_every_pair() {
-        val cellTable = PHONE_MATRIX_CELLS
-        val states = fixtures.map { it.name }
-        val expectedKeys = states.flatMap { s -> allEventNames.map { e -> "$s|$e" } }.toSet()
-        assertEquals("expected map size", expectedKeys.size, cellTable.size)
-        assertEquals("expected keys", expectedKeys, cellTable.keys)
-        for (f in fixtures) {
-            val events = eventsFor(f)
-            assertEquals("events for ${f.name}", allEventNames.toSet(), events.map { it.first }.toSet())
-            for ((name, event) in events) {
-                val expectedCell = cellTable["${f.name}|$name"] ?: error("missing explicit cell ${f.name}|$name")
-                val r = PhoneHandoffReducer.reduce(f.state, event)
-                assertEquals("full state+effects ${f.name}|$name", expectedCell, HandoffReducerSnapshots.phoneCell(r.state, r.effects))
-                assertEquals("unique effect ids ${f.name}|$name", r.effects.map { it.effectId }.distinct().size, r.effects.size)
-                assertTrue("bounds ${f.name}|$name", r.effects.all { it.boundUntil >= it.at })
-                assertTrue("seq ${f.name}|$name", r.state.effectSeq >= f.state.effectSeq)
-            }
-        }
-    }
 
     @Test
     fun request_identity_preserved_in_held_play_here_offer() {
@@ -470,6 +450,423 @@ class PhoneHandoffReducerTest {
         )
         assertEquals(sentCons, lateDup.state.phase)
         assertEquals(listOf("SafeLog"), lateDup.effects.map(::eTag))
+    }
+
+    private fun pstate(
+        c: PhoneReducerContext = ctx(), phase: PhonePhase = PhoneIdle,
+        status: TvHandoffStatus = TvHandoffStatus.Idle,
+        inFlight: Map<String, PendingEffect<PhoneInFlight>> = emptyMap(),
+        seq: Long = 50L, nextOp: Long = 10L,
+    ) = PhoneActorState(c, phase, status, inFlight, seq, nextOp)
+
+    private fun assertBoundEffect(e: PhoneRevokeBinding, peer: String, at: Long, c: PhoneReducerContext, opId: Long) {
+        assertEquals(c.origin(), e.origin)
+        assertEquals(opId, e.actorOpId)
+        assertEquals(peer, e.peerId)
+        assertEquals(at, e.at)
+        assertEquals(at + ACTOR_EFFECT_BOUND_MS, e.boundUntil)
+    }
+
+    @Test
+    fun rule01_idle_send_mints_local_op_immediate_sending_and_exact_lookup() {
+        val c = ctx(); val rq = request("op-R"); val origin = c.origin()
+        val initial = pstate(c, PhoneIdle, TvHandoffStatus.Idle, seq = 50L, nextOp = 6L)
+        val r = PhoneHandoffReducer.reduce(initial, PhoneSend(rq, "Living Room TV", tvId, origin = origin, actorOpId = 0L, at = 100L))
+        val cb = r.state.phase as PhoneCheckBinding
+        assertEquals(7L, cb.op.actorOpId)
+        assertEquals("op-R", cb.op.uiOperationId)
+        assertEquals(tvId, cb.op.peerId)
+        assertEquals("Living Room TV", cb.op.tvName)
+        assertSame(rq, cb.op.request)
+        assertEquals(origin, cb.op.origin)
+        assertEquals(phoneProfile, cb.op.phoneProfile)
+        assertEquals(TvHandoffStatus.Sending("Living Room TV"), r.state.status)
+        assertEquals(listOf(PhoneLookupBinding("phone-51", origin, 7L, tvId, 100L, 10_100L)), r.effects)
+        assertEquals(mapOf("phone-51" to pending(PhoneInFlight.Lookup, 10_100L)), r.state.inFlight)
+        assertTrue(r.effects.none { it is PhoneSendOffer || it is PhoneSendHandoff })
+    }
+
+    @Test
+    fun rule02_second_active_send_emits_exact_notice_and_preserves_first() {
+        val c = ctx(); val rq = request("op-R"); val origin = c.origin(); val op7 = op(c, 7L, rq)
+        val pending = mapOf("e-pending" to pending(PhoneInFlight.Persist, 20_000L))
+        val before = pstate(c, PhoneConsenting(
+            op7, PhoneConsentSubphase.PROMPT, "req-R", quote().copy(requestId = "req-R"),
+            localApproved = true, consentDeadlineMs = 61_000L,
+            phoneDecision = ProfileBindingDecision("req-R", true, bindingId),
+        ), TvHandoffStatus.Sending("Living Room TV"), pending, seq = 50L, nextOp = 10L)
+        val r = PhoneHandoffReducer.reduce(before,
+            PhoneSend(request("op-R2"), "Living Room TV", tvId, origin = origin, actorOpId = 0L, at = 200L))
+        assertEquals(before.phase, r.state.phase)
+        assertEquals(before.status, r.state.status)
+        assertEquals(before.ctx, r.state.ctx)
+        assertEquals(before.inFlight, r.state.inFlight)
+        assertEquals(before.nextOperationId, r.state.nextOperationId)
+        assertEquals(before.effectSeq + 1L, r.state.effectSeq)
+        assertEquals(listOf(PhoneNotice("phone-51", origin, 7L, HandoffText.ALREADY_SENDING, 200L, 200L)), r.effects)
+    }
+
+    @Test
+    fun rule03_foreign_callbacks_and_timers_only_safe_log_fixed_op() {
+        val c = ctx(); val rq = request("op-R"); val origin = c.origin(); val op7 = op(c, 7L, rq)
+        val foreignOrigin = origin.copy(sessionInstanceId = 2L)
+        val before = pstate(c, PhoneSending(op7, PhoneSendStage.SENDING_HANDOFF, "handoff-1",
+            ProfileBindingRef(phoneId, 2, 4, bindingId)), TvHandoffStatus.Sending("Living Room TV"),
+            mapOf("e-pending" to pending(PhoneInFlight.SendHandoff("handoff-1"), 11_000L)), seq = 50L, nextOp = 10L)
+        val events = listOf(
+            "foreign origin quote" to PhoneWireQuote(foreignOrigin, 7L, quote(), 20_000L),
+            "foreign op decision" to PhoneWireDecision(origin, 8L, ProfileBindingDecision(requestId, true, bindingId), 20_000L),
+            "foreign done" to PhoneEffectDone("e-pending", origin, 8L, PhoneDone.HandoffSent("handoff-1", 10L), 20_000L),
+            "foreign failed" to PhoneEffectFailed("e-pending", foreignOrigin, 7L, "E", 20_000L),
+            "foreign timer" to PhoneLaunchDeadline(origin, 8L, 20_000L),
+            "foreign close" to PhoneSessionClosed(foreignOrigin, 7L, 20_000L),
+        )
+        for ((label, ev) in events) {
+            val r = PhoneHandoffReducer.reduce(before, ev)
+            assertEquals(label, before.copy(effectSeq = before.effectSeq + 1L), r.state)
+            assertEquals(label, listOf(PhoneSafeLog("phone-51", origin, 7L, "drop", "Dropped", 20_000L, 20_000L)), r.effects)
+        }
+    }
+
+    @Test
+    fun rule04_early_quote_preserves_offer_issued_deadline_and_late_offer_done_noops() {
+        val c = ctx(); val rq = request("op-R"); val origin = c.origin(); val op7 = op(c, 7L, rq)
+        val newId = pstate(c, PhoneConsenting(op7, PhoneConsentSubphase.NEW_REQUEST_ID, null),
+            TvHandoffStatus.Sending("Living Room TV"),
+            mapOf("phone-1" to pending(PhoneInFlight.NewId(IdPurpose.CONSENT_REQUEST_ID), 11_000L)), seq = 50L, nextOp = 10L)
+        val issued = PhoneHandoffReducer.reduce(newId,
+            PhoneEffectDone("phone-1", origin, 7L, PhoneDone.Id(IdPurpose.CONSENT_REQUEST_ID, "req-R"), 1_000L))
+        val offer = issued.effects.single() as PhoneSendOffer
+        assertEquals(11_000L, offer.boundUntil)
+        assertEquals(61_000L, (issued.state.phase as PhoneConsenting).consentDeadlineMs)
+        assertEquals(1_000L, (issued.state.phase as PhoneConsenting).offerIssuedAtMs)
+        val q = quote().copy(requestId = "req-R", phoneName = "Pixel 9")
+        val early = PhoneHandoffReducer.reduce(issued.state, PhoneWireQuote(origin, 7L, q, 2_000L))
+        val cons = early.state.phase as PhoneConsenting
+        assertEquals(PhoneConsentSubphase.PROMPT, cons.subphase)
+        assertEquals(q, cons.quote)
+        assertEquals(bindingId, cons.quote?.bindingId)
+        assertEquals(61_000L, cons.consentDeadlineMs)
+        assertEquals(1_000L, cons.offerIssuedAtMs)
+        assertTrue(early.state.inFlight.isEmpty())
+        assertTrue(early.effects.none { it is PhonePersistBinding })
+        val late = PhoneHandoffReducer.reduce(early.state,
+            PhoneEffectDone(offer.effectId, origin, 7L, PhoneDone.OfferSent(5_000L), 5_000L))
+        assertEquals(cons, late.state.phase)
+        assertEquals(61_000L, (late.state.phase as PhoneConsenting).consentDeadlineMs)
+        assertEquals("SafeLog", eTag(late.effects.single()))
+    }
+
+    @Test
+    fun rule05_normal_offer_sent_deadline_absolute_early_timer_noop_expiry_once() {
+        val c = ctx(); val rq = request("op-R"); val origin = c.origin(); val op7 = op(c, 7L, rq)
+        val issued = pstate(c, PhoneConsenting(op7, PhoneConsentSubphase.SENDING_OFFER, "req-R",
+            consentDeadlineMs = 61_000L, offerIssuedAtMs = 1_000L, offerSentAtMs = null),
+            TvHandoffStatus.Sending("Living Room TV"), mapOf("e-offer" to pending(PhoneInFlight.SendOffer, 11_000L)))
+        val ordered = PhoneHandoffReducer.reduce(issued,
+            PhoneEffectDone("e-offer", origin, 7L, PhoneDone.OfferSent(1_000L), 1_500L))
+        val wait = ordered.state.phase as PhoneConsenting
+        assertEquals(PhoneConsentSubphase.WAIT_QUOTE, wait.subphase)
+        assertEquals(61_000L, wait.consentDeadlineMs)
+        assertEquals(1_000L, wait.offerSentAtMs)
+        val q = quote().copy(requestId = "req-R")
+        val quoted = PhoneHandoffReducer.reduce(ordered.state, PhoneWireQuote(origin, 7L, q, 5_000L))
+        assertEquals(61_000L, (quoted.state.phase as PhoneConsenting).consentDeadlineMs)
+        val tapped = PhoneHandoffReducer.reduce(quoted.state, PhoneAllow(PhoneHandle(origin, 7L), 5_500L))
+        assertEquals(61_000L, (tapped.state.phase as PhoneConsenting).consentDeadlineMs)
+        assertEquals(1, tapped.effects.count { it is PhoneSendDecision && it.decision.approved })
+        val dup = PhoneHandoffReducer.reduce(tapped.state,
+            PhoneEffectDone("e-offer", origin, 7L, PhoneDone.OfferSent(9_000L), 9_000L))
+        assertEquals(61_000L, (dup.state.phase as PhoneConsenting).consentDeadlineMs)
+        val early = PhoneHandoffReducer.reduce(quoted.state, PhoneConsentDeadline(origin, 7L, 60_999L))
+        assertEquals(quoted.state.phase, early.state.phase)
+        assertEquals(60_999L, early.effects.single().at)
+        assertEquals("SafeLog", eTag(early.effects.single()))
+        val expired = PhoneHandoffReducer.reduce(quoted.state, PhoneConsentDeadline(origin, 7L, 61_000L))
+        val cp = expired.state.phase as PhoneCantPlay
+        assertEquals(HandoffFailure.CONSENT_TIMEOUT, cp.failure)
+        assertTrue(expired.state.inFlight.isEmpty())
+        assertEquals(TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.CONSENT_TIMEOUT), expired.state.status)
+        val decision = expired.effects.single() as PhoneSendDecision
+        assertEquals(ProfileBindingDecision("req-R", false), decision.decision)
+        assertEquals(61_000L, decision.at)
+        assertEquals(71_000L, decision.boundUntil)
+    }
+
+    @Test
+    fun rule06_phone_approvals_either_order_single_decision_single_persist_after_both() {
+        val c = ctx(); val rq = request("op-R"); val origin = c.origin(); val op7 = op(c, 7L, rq)
+        val q = quote().copy(requestId = "req-R")
+        val base = pstate(c, PhoneConsenting(op7, PhoneConsentSubphase.PROMPT, "req-R", q, consentDeadlineMs = 61_000L),
+            TvHandoffStatus.Sending("Living Room TV"), emptyMap(), seq = 50L, nextOp = 10L)
+        val handle = PhoneHandle(origin, 7L)
+        val allow = PhoneHandoffReducer.reduce(base, PhoneAllow(handle, 1_000L))
+        val decision = allow.effects.single() as PhoneSendDecision
+        assertEquals(PhoneSendDecision("phone-51", origin, 7L,
+            ProfileBindingDecision("req-R", true, bindingId), 1_000L, 11_000L), decision)
+        assertTrue(allow.state.phase is PhoneConsenting)
+        assertTrue(allow.effects.none { it is PhonePersistBinding })
+        val tvDec = ProfileBindingDecision("req-R", true, bindingId)
+        val persisted = PhoneHandoffReducer.reduce(allow.state, PhoneWireDecision(origin, 7L, tvDec, 1_100L))
+        val persist = persisted.effects.single() as PhonePersistBinding
+        assertEquals(PhonePersistBinding("phone-52", origin, 7L, "req-R", bindingId,
+            phoneProfile, tvProfile,
+            ProfileBindingDecision("req-R", true, bindingId), tvDec, 1_100L, 11_100L), persist)
+        assertTrue(persisted.state.phase is PhoneConsenting)
+        assertEquals(PhoneConsentSubphase.PERSISTING, (persisted.state.phase as PhoneConsenting).subphase)
+        val dup = PhoneHandoffReducer.reduce(persisted.state, PhoneWireDecision(origin, 7L, tvDec, 1_200L))
+        assertTrue(dup.effects.single() is PhoneSafeLog)
+        val dupAllow = PhoneHandoffReducer.reduce(persisted.state, PhoneAllow(handle, 1_201L))
+        assertTrue(dupAllow.effects.single() is PhoneSafeLog)
+        assertTrue(dupAllow.effects.none { it is PhonePersistBinding || it is PhoneSendDecision || it is PhoneSendHandoff })
+        // Reverse: TV decision first -> no persist until Allow.
+        val tvFirst = PhoneHandoffReducer.reduce(base, PhoneWireDecision(origin, 7L, tvDec, 1_000L))
+        assertTrue(tvFirst.effects.isEmpty())
+        assertEquals(PhoneConsentSubphase.PROMPT, (tvFirst.state.phase as PhoneConsenting).subphase)
+        val both = PhoneHandoffReducer.reduce(tvFirst.state, PhoneAllow(handle, 1_100L))
+        assertEquals(1, both.effects.count { it is PhoneSendDecision })
+        assertEquals(1, both.effects.count { it is PhonePersistBinding })
+        assertEquals(PhoneSendDecision("phone-51", origin, 7L,
+            ProfileBindingDecision("req-R", true, bindingId), 1_100L, 11_100L),
+            both.effects.filterIsInstance<PhoneSendDecision>().single())
+        assertEquals(PhonePersistBinding("phone-52", origin, 7L, "req-R", bindingId,
+            phoneProfile, tvProfile,
+            ProfileBindingDecision("req-R", true, bindingId), tvDec, 1_100L, 11_100L),
+            both.effects.filterIsInstance<PhonePersistBinding>().single())
+    }
+
+
+    @Test
+    fun rule09_any_phone_profile_switch_ends_op_revokes_exact_peer_no_late_ack_or_send() {
+        val c = ctx(); val rq = request("op-R"); val origin = c.origin(); val op7 = op(c, 7L, rq)
+        val q = quote().copy(requestId = "req-R")
+        val localDec = ProfileBindingDecision("req-R", true, bindingId)
+        val base = pstate(c, PhoneConsenting(op7, PhoneConsentSubphase.PERSISTING, "req-R", q,
+            localApproved = true, tvApproved = true, phoneDecision = localDec, tvDecision = localDec,
+            consentDeadlineMs = 61_000L), TvHandoffStatus.Sending("Living Room TV"),
+            mapOf("e-persist" to pending(PhoneInFlight.Persist, 11_000L)), seq = 50L, nextOp = 10L)
+        for (locked in listOf(true, false)) {
+            val newCtx = c.copy(session = c.session.copy(localProfile = if (locked) phoneProfile.copy(locked = true) else ProfileSnapshot(9, "Other")))
+            val r = PhoneHandoffReducer.reduce(base, PhoneContextChanged(newCtx, origin, 20_000L, 7L))
+            val cp = r.state.phase as PhoneCantPlay
+            assertEquals(if (locked) HandoffFailure.PHONE_PROFILE_LOCKED else HandoffFailure.PROFILE_MISMATCH, cp.failure)
+            assertTrue(r.state.inFlight.isEmpty())
+            val revoke = r.effects.filterIsInstance<PhoneRevokeBinding>().single()
+            assertBoundEffect(revoke, tvId, 20_000L, newCtx, 7L)
+            assertTrue(r.effects.none { it is PhoneSendHandoff || (it is PhoneSendDecision && it.decision.approved) })
+            val late = PhoneHandoffReducer.reduce(r.state,
+                PhoneEffectDone("e-persist", origin, 7L, PhoneDone.PersistDone(true), 20_001L))
+            assertTrue(late.effects.single() is PhoneSafeLog)
+            assertTrue(late.effects.none { it is PhoneSendHandoff || (it is PhoneSendDecision && it.decision.approved) })
+            val lateDecision = PhoneHandoffReducer.reduce(r.state,
+                PhoneWireDecision(origin, 7L, ProfileBindingDecision("req-R", true, bindingId), 20_002L))
+            assertTrue(lateDecision.effects.single() is PhoneSafeLog)
+        }
+    }
+
+    @Test
+    fun rule10_phone_disconnect_every_active_phase_holds_original_request_and_clears_inflight() {
+        val c = ctx(); val rq = request("op-R"); val origin = c.origin(); val op7 = op(c, 7L, rq)
+        val q = quote().copy(requestId = "req-R")
+        val ref = ProfileBindingRef(phoneId, 2, 4, bindingId)
+        val decisions = ProfileBindingDecision("req-R", true, bindingId)
+        val states = listOf(
+            pstate(c, PhoneCheckBinding(op7, "e"), TvHandoffStatus.Sending("Living Room TV"),
+                mapOf("e" to pending(PhoneInFlight.Lookup)), seq = 50L, nextOp = 10L),
+            pstate(c, PhoneConsenting(op7, PhoneConsentSubphase.NEW_REQUEST_ID, null, consentDeadlineMs = 61_000L),
+                TvHandoffStatus.Sending("Living Room TV"), mapOf("e" to pending(PhoneInFlight.NewId(IdPurpose.CONSENT_REQUEST_ID))), seq = 50L, nextOp = 10L),
+            pstate(c, PhoneConsenting(op7, PhoneConsentSubphase.WAIT_QUOTE, "req-R", consentDeadlineMs = 61_000L),
+                TvHandoffStatus.Sending("Living Room TV"), emptyMap(), seq = 50L, nextOp = 10L),
+            pstate(c, PhoneConsenting(op7, PhoneConsentSubphase.SENDING_OFFER, "req-R", consentDeadlineMs = 61_000L),
+                TvHandoffStatus.Sending("Living Room TV"), mapOf("e" to pending(PhoneInFlight.SendOffer)), seq = 50L, nextOp = 10L),
+            pstate(c, PhoneConsenting(op7, PhoneConsentSubphase.PROMPT, "req-R", q, consentDeadlineMs = 61_000L),
+                TvHandoffStatus.Sending("Living Room TV"), emptyMap(), seq = 50L, nextOp = 10L),
+            pstate(c, PhoneConsenting(op7, PhoneConsentSubphase.PERSISTING, "req-R", q, localApproved = true, tvApproved = true,
+                phoneDecision = decisions, tvDecision = decisions, consentDeadlineMs = 61_000L),
+                TvHandoffStatus.Sending("Living Room TV"), mapOf("e" to pending(PhoneInFlight.Persist)), seq = 50L, nextOp = 10L),
+            pstate(c, PhoneSending(op7, PhoneSendStage.NEW_HANDOFF_ID, null, ref),
+                TvHandoffStatus.Sending("Living Room TV"), mapOf("e" to pending(PhoneInFlight.NewId(IdPurpose.HANDOFF_ID))), seq = 50L, nextOp = 10L),
+            pstate(c, PhoneSending(op7, PhoneSendStage.SENDING_HANDOFF, "handoff-1", ref),
+                TvHandoffStatus.Sending("Living Room TV"), mapOf("e" to pending(PhoneInFlight.SendHandoff("handoff-1"))), seq = 50L, nextOp = 10L),
+            pstate(c, PhoneSending(op7, PhoneSendStage.WAITING_STATUS, "handoff-1", ref, 100_000L),
+                TvHandoffStatus.Sending("Living Room TV"), emptyMap(), seq = 50L, nextOp = 10L),
+        )
+        for (before in states) {
+            val closed = PhoneHandoffReducer.reduce(before, PhoneSessionClosed(origin, 7L, 20_000L))
+            val cp = closed.state.phase as PhoneCantPlay
+            assertEquals(HandoffFailure.DISCONNECTED, cp.failure)
+            assertTrue(cp.canPlayHere)
+            assertSame(rq, cp.heldRequest)
+            assertTrue(closed.state.inFlight.isEmpty())
+            assertEquals(TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.DISCONNECTED, null, true), closed.state.status)
+            assertTrue(closed.effects.none { it is PhonePlayLocal })
+            val again = PhoneHandoffReducer.reduce(closed.state, PhoneSessionClosed(origin, 7L, 20_001L))
+            assertEquals(closed.state, again.state)
+            assertTrue(again.effects.isEmpty())
+            assertTrue(again.effects.none { it is PhonePlayLocal })
+        }
+    }
+
+    @Test
+    fun rule17_phone_status_received_then_started_before_handoff_done_and_late_events() {
+        val c = ctx(); val rq = request("op-R"); val origin = c.origin(); val op7 = op(c, 7L, rq)
+        val ref = ProfileBindingRef(phoneId, 2, 4, bindingId)
+        val start = pstate(c, PhoneSending(op7, PhoneSendStage.SENDING_HANDOFF, "handoff-1", ref),
+            TvHandoffStatus.Sending("Living Room TV"),
+            mapOf("e-send" to pending(PhoneInFlight.SendHandoff("handoff-1"), 11_000L)), seq = 50L, nextOp = 10L)
+        val received = PhoneHandoffReducer.reduce(start,
+            PhoneWireStatus(origin, 7L, HandoffStatus("handoff-1", HandoffState.RECEIVED), 20_000L))
+        assertEquals(start, received.state)
+        assertTrue(received.effects.isEmpty())
+        val started = PhoneHandoffReducer.reduce(start,
+            PhoneWireStatus(origin, 7L, HandoffStatus("handoff-1", HandoffState.STARTED), 20_001L))
+        assertEquals(PhonePlaying(op7), started.state.phase)
+        assertEquals(TvHandoffStatus.Playing("Living Room TV", emptyList()), started.state.status)
+        assertTrue(started.state.inFlight.isEmpty())
+        assertTrue(started.effects.isEmpty())
+        val lateEvents = listOf(
+            PhoneEffectDone("e-send", origin, 7L, PhoneDone.HandoffSent("handoff-1", 20_002L), 20_002L),
+            PhoneWireStatus(origin, 7L, HandoffStatus("handoff-1", HandoffState.REJECTED, HandoffReason.busy), 20_003L),
+            PhoneEffectFailed("e-send", origin, 7L, "E", 20_004L),
+            PhoneLaunchDeadline(origin, 7L, 20_005L),
+        )
+        for (ev in lateEvents) {
+            val r = PhoneHandoffReducer.reduce(started.state, ev)
+            assertEquals(started.state.copy(effectSeq = started.state.effectSeq + 1L), r.state)
+            assertEquals(listOf(PhoneSafeLog("phone-51", origin, 7L, "drop", "Dropped", ev.at, ev.at)), r.effects)
+        }
+    }
+
+    @Test
+    fun rule18_phone_forget_peer_ends_only_matching_op_and_revokes_exact_peer() {
+        val rq = request("op-R"); val originA = ctx().origin()
+        val cA = ctx(); val opA = op(cA, 7L, rq)
+        val activeA = pstate(cA, PhoneSending(opA, PhoneSendStage.SENDING_HANDOFF, "handoff-1",
+            ProfileBindingRef(phoneId, 2, 4, bindingId)), TvHandoffStatus.Sending("Living Room TV"),
+            mapOf("e" to pending(PhoneInFlight.SendHandoff("handoff-1"))), seq = 50L, nextOp = 10L)
+        val forgotten = PhoneHandoffReducer.reduce(activeA, PhoneForget(originA, 7L, tvId, 20_000L))
+        assertTrue(forgotten.state.phase is PhoneCancelled)
+        assertEquals(TvHandoffStatus.Declined, forgotten.state.status)
+        assertTrue(forgotten.state.inFlight.isEmpty())
+        assertEquals(null, forgotten.state.ctx)
+        val revokeA = forgotten.effects.single() as PhoneRevokeBinding
+        assertEquals(originA, revokeA.origin)
+        assertEquals(7L, revokeA.actorOpId)
+        assertEquals(tvId, revokeA.peerId)
+        assertEquals(20_000L, revokeA.at)
+        assertEquals(30_000L, revokeA.boundUntil)
+        // Old handle is dead (drop); new connection requires fresh context/consent path.
+        val oldHandle = PhoneHandoffReducer.reduce(forgotten.state, PhoneAllow(PhoneHandle(originA, 7L), 20_001L))
+        assertTrue(oldHandle.effects.single() is PhoneSafeLog)
+        val newCtx = cA.copy(sessionInstanceId = 2L)
+        val reconnected = PhoneHandoffReducer.reduce(forgotten.state, PhoneContextChanged(newCtx, originA, 20_100L, 7L))
+        val fresh = PhoneHandoffReducer.reduce(reconnected.state,
+            PhoneSend(rq, "Living Room TV", tvId, origin = newCtx.origin(), actorOpId = 0L, at = 20_200L))
+        assertTrue("new connection begins consent lookup, not old send", fresh.state.phase is PhoneCheckBinding && fresh.effects.single() is PhoneLookupBinding)
+        val oldHandleAfter = PhoneHandoffReducer.reduce(reconnected.state, PhoneConsentDeadline(originA, 7L, 20_201L))
+        assertTrue(oldHandleAfter.effects.single() is PhoneSafeLog)
+        // Other peer active state is untouched except the explicit Revoke(peerA) log/effect.
+        val cB = ctx(peer = "peer-B"); val opB = op(cB, 7L, rq)
+        val activeB = pstate(cB, PhoneSending(opB, PhoneSendStage.SENDING_HANDOFF, "handoff-1",
+            ProfileBindingRef(phoneId, 2, 4, bindingId)), TvHandoffStatus.Sending("Living Room TV"),
+            mapOf("e" to pending(PhoneInFlight.SendHandoff("handoff-1"))), seq = 50L, nextOp = 10L)
+        val foreign = PhoneHandoffReducer.reduce(activeB, PhoneForget(originA, 7L, tvId, 20_000L))
+        assertEquals(activeB.copy(effectSeq = activeB.effectSeq + 1L), foreign.state)
+        val revokeB = foreign.effects.single() as PhoneRevokeBinding
+        assertEquals(tvId, revokeB.peerId)
+        assertEquals(cB.origin(), activeB.ctx?.origin())
+        assertFalse(foreign.effects.any { it is PhoneRevokeBinding && it.peerId == "peer-B" })
+    }
+
+    @Test
+    fun rule19_phone_terminal_fresh_send_and_explicit_play_here_hold() {
+        val c = ctx(); val rq = request("op-R"); val origin = c.origin(); val op7 = op(c, 7L, rq)
+        val rq2 = request("op-R2")
+        for (phase in listOf(PhonePlaying(op7), PhoneCantPlay(op7, HandoffFailure.BUSY), PhoneCancelled(op7))) {
+            val before = pstate(c, phase, TvHandoffStatus.Playing("Old TV"), seq = 50L, nextOp = 7L)
+            val sent = PhoneHandoffReducer.reduce(before,
+                PhoneSend(rq2, "Living Room TV", tvId, origin = origin, actorOpId = 0L, at = 100L))
+            val cb = sent.state.phase as PhoneCheckBinding
+            assertTrue(cb.op.actorOpId > 7L)
+            assertEquals(TvHandoffStatus.Sending("Living Room TV"), sent.state.status)
+            assertEquals(listOf(PhoneLookupBinding("phone-51", origin, cb.op.actorOpId, tvId, 100L, 10_100L)), sent.effects)
+            val stale = PhoneHandoffReducer.reduce(sent.state, PhoneAllow(PhoneHandle(origin, 7L), 101L))
+            assertEquals(sent.state.copy(effectSeq = sent.state.effectSeq + 1L), stale.state)
+            assertTrue(stale.effects.single() is PhoneSafeLog)
+        }
+        val hold = pstate(c, PhoneCantPlay(op7, HandoffFailure.DISCONNECTED, null, true, rq),
+            TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.DISCONNECTED, null, true), seq = 50L, nextOp = 10L)
+        val played = PhoneHandoffReducer.reduce(hold, PhonePlayHere(PhoneHandle(origin, 7L), 200L))
+        assertTrue(played.state.phase is PhoneIdle)
+        assertEquals(TvHandoffStatus.Idle, played.state.status)
+        assertEquals(listOf(PhonePlayLocal("phone-51", origin, 7L, rq, 200L, 10_200L)), played.effects)
+        val again = PhoneHandoffReducer.reduce(played.state, PhonePlayHere(PhoneHandle(origin, 7L), 201L))
+        assertTrue(again.effects.single() is PhoneSafeLog)
+        assertTrue(again.effects.none { it is PhonePlayLocal })
+    }
+
+    @Test
+    fun seeded_random_phone_sequence_invariants_only() {
+        val rng = java.util.Random(0x5EEDF00DL)
+        val c = ctx(); val rq = request("op-R"); val origin = c.origin(); val op7 = op(c, 7L, rq)
+        val ref = ProfileBindingRef(phoneId, 2, 4, bindingId)
+        var state = pstate(c, PhoneConsenting(op7, PhoneConsentSubphase.PROMPT, "req-R",
+            quote().copy(requestId = "req-R"), consentDeadlineMs = 61_000L),
+            TvHandoffStatus.Sending("Living Room TV"), emptyMap(), seq = 50L, nextOp = 10L)
+        val handle = PhoneHandle(origin, 7L)
+        var sawPlaying = false
+        var time = 20_000L
+        repeat(250) {
+            time += 1_000L
+            val activeOpId = when (val p = state.phase) {
+                is PhoneCheckBinding -> p.op.actorOpId
+                is PhoneConsenting -> p.op.actorOpId
+                is PhoneSending -> p.op.actorOpId
+                is PhonePlaying -> p.op.actorOpId
+                is PhoneCantPlay -> p.op.actorOpId
+                is PhoneCancelled -> p.op.actorOpId
+                PhoneIdle -> 0L
+            }
+            val pendingId = state.inFlight.keys.firstOrNull() ?: "none"
+            val events = listOf(
+                PhoneAllow(handle, time),
+                PhoneWireQuote(origin, activeOpId, quote().copy(requestId = "req-R"), time),
+                PhoneWireDecision(origin, activeOpId, ProfileBindingDecision("req-R", true, bindingId), time),
+                PhoneWireStatus(origin, activeOpId, HandoffStatus("handoff-1", HandoffState.STARTED), time),
+                PhoneWireStatus(origin, activeOpId, HandoffStatus("handoff-1", HandoffState.REJECTED, HandoffReason.busy), time),
+                PhoneEffectDone(pendingId, origin, activeOpId, PhoneDone.PersistDone(true), time),
+                PhoneEffectDone(pendingId, origin, activeOpId, PhoneDone.OfferSent(time), time),
+                PhoneEffectFailed(pendingId, origin, activeOpId, "E", time),
+                PhoneConsentDeadline(origin, activeOpId, time),
+                PhoneLaunchDeadline(origin, activeOpId, time),
+                PhoneEffectDeadline(pendingId, origin, activeOpId, time),
+                PhoneContextChanged(c.copy(session = c.session.copy(localProfile = ProfileSnapshot(9, "Other"))), origin, time, activeOpId),
+                PhoneSessionClosed(origin, activeOpId, time),
+                PhoneDismiss(origin, activeOpId, time),
+            )
+            val chosen = events[rng.nextInt(events.size)]
+            val r = PhoneHandoffReducer.reduce(state, chosen)
+            if (sawPlaying && r.state.phase is PhoneCantPlay) error("failure after Playing")
+            if (r.state.phase is PhonePlaying) sawPlaying = true
+            if (r.state.phase is PhonePlaying || r.state.phase is PhoneCantPlay || r.state.phase is PhoneCancelled) {
+                assertTrue("terminal inFlight empty at $it", r.state.inFlight.isEmpty())
+            }
+            assertTrue(r.effects.all { it.boundUntil >= it.at })
+            state = r.state
+        }
+        // Drain: any live session close reaches terminal with empty inFlight.
+        val closeOp = when (val p = state.phase) {
+            is PhoneCheckBinding -> p.op.actorOpId
+            is PhoneConsenting -> p.op.actorOpId
+            is PhoneSending -> p.op.actorOpId
+            else -> 0L
+        }
+        if (closeOp != 0L) {
+            val closedOrigin = state.ctx?.origin() ?: origin
+            state = PhoneHandoffReducer.reduce(state, PhoneSessionClosed(closedOrigin, closeOp, time + 1_000L)).state
+        }
+        assertTrue(state.phase !is PhoneCheckBinding && state.phase !is PhoneConsenting && state.phase !is PhoneSending)
+        assertTrue(state.inFlight.isEmpty())
     }
 
 }

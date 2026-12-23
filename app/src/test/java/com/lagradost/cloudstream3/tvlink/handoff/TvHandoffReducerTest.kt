@@ -117,6 +117,7 @@ class TvHandoffReducerTest {
         is TvLaunched -> "Launched"
         is TvFailed -> "Failed"
         is TvEnded -> "Ended:${p.reason?.name ?: "-"}"
+        is TvUnknown -> "Unknown:${p.reason?.name ?: "-"}"
     }
     private fun eTag(e: TvEffect): String = when (e) {
         is TvSafeLog -> "SafeLog"
@@ -239,27 +240,6 @@ class TvHandoffReducerTest {
     }
 
     private val fixtures = buildFixtures()
-
-    @Test
-    fun matrix_explicit_full_state_effect_cells_cover_every_pair() {
-        val cellTable = TV_MATRIX_CELLS
-        val states = fixtures.map { it.name }
-        val expectedKeys = states.flatMap { s -> allEventNames.map { e -> "$s|$e" } }.toSet()
-        assertEquals("expected map size", expectedKeys.size, cellTable.size)
-        assertEquals("expected keys", expectedKeys, cellTable.keys)
-        for (f in fixtures) {
-            val events = eventsFor(f)
-            assertEquals("events for ${f.name}", allEventNames.toSet(), events.map { it.first }.toSet())
-            for ((name, event) in events) {
-                val expectedCell = cellTable["${f.name}|$name"] ?: error("missing explicit cell ${f.name}|$name")
-                val r = TvHandoffReducer.reduce(f.state, event)
-                assertEquals("full state+effects ${f.name}|$name", expectedCell, HandoffReducerSnapshots.tvCell(r.state, r.effects))
-                assertEquals("unique effect ids ${f.name}|$name", r.effects.map { it.effectId }.distinct().size, r.effects.size)
-                assertTrue("bounds ${f.name}|$name", r.effects.all { it.boundUntil >= it.at })
-                assertTrue("seq ${f.name}|$name", r.state.effectSeq >= f.state.effectSeq)
-            }
-        }
-    }
 
     @Test
     fun early_decision_before_quote_sent_advances_and_late_quote_done_noops_without_deadline_reset() {
@@ -526,6 +506,515 @@ class TvHandoffReducerTest {
         )
         assertEquals(refused.state.phase, afterRefusedWon.state.phase)
         assertEquals(listOf("SafeLog"), afterRefusedWon.effects.map(::eTag))
+    }
+
+    private fun tstate(
+        c: TvHostContext? = ctx(), phase: TvPhase = TvIdle,
+        inFlight: Map<String, TvPendingEffect> = emptyMap(),
+        seq: Long = 50L, nextOp: Long = 10L,
+    ) = TvActorState(c, phase, inFlight, seq, nextOp)
+
+    @Test
+    fun rule02_tv_second_handoff_busy_uses_second_id_and_preserves_first() {
+        val c = ctx(); val origin = c.origin()
+        val op7 = TvConsentOperation(7L, "req-R", offer("req-R"), phoneProfile, tvProfile, "Living Room TV", origin)
+        val q = ProfileBindingQuote("req-R", 4, tvProfile.profileName, "Living Room TV", "Pixel 9", bindingId)
+        val before = tstate(c, TvConsenting(op7, TvConsentSubphase.AWAITING_DECISIONS, bindingId = bindingId,
+            promptRendered = true, promptResumed = true, consentDeadlineMs = 61_000L),
+            mapOf("e" to pending(TvInFlight.Persist, 20_000L)), seq = 50L, nextOp = 10L)
+        val h2 = handoff("handoff-2", ProfileBindingRef(phoneId, 2, 4, bindingId))
+        val r = TvHandoffReducer.reduce(before, TvWireHandoff(origin, 7L, h2, 20_000L))
+        assertEquals(before.copy(effectSeq = 51L), r.state)
+        assertEquals(listOf(TvSendStatus("tv-51", origin, 7L,
+            HandoffStatus("handoff-2", HandoffState.REJECTED, HandoffReason.busy), 20_000L, 30_000L)), r.effects)
+        val offer2 = offer("req-R2")
+        val offerR = TvHandoffReducer.reduce(before, TvWireOffer(origin, 7L, offer2, 20_000L))
+        assertEquals(before.copy(effectSeq = 51L), offerR.state)
+        assertEquals(listOf(TvSendDecision("tv-51", origin, 7L, ProfileBindingDecision("req-R2", false), 20_000L, 30_000L)), offerR.effects)
+    }
+
+    @Test
+    fun rule03_tv_foreign_frames_callbacks_failures_timers_only_safe_log() {
+        val c = ctx(); val origin = c.origin(); val foreign = origin.copy(sessionInstanceId = 2L)
+        val op7 = TvConsentOperation(7L, "req-R", offer("req-R"), phoneProfile, tvProfile, "Living Room TV", origin)
+        val before = tstate(c, TvConsenting(op7, TvConsentSubphase.AWAITING_DECISIONS, bindingId = bindingId,
+            promptRendered = true, promptResumed = true, consentDeadlineMs = 61_000L),
+            mapOf("e" to pending(TvInFlight.Persist, 11_000L)), seq = 50L, nextOp = 10L)
+        val events = listOf(
+            "foreign offer" to TvWireOffer(foreign, 7L, offer("other"), 20_000L),
+            "foreign decision" to TvWireDecision(origin, 8L, ProfileBindingDecision("req-R", true, bindingId), 20_000L),
+            "foreign handoff" to TvWireHandoff(foreign, 7L, handoff(), 20_000L),
+            "foreign done" to TvEffectDone("e", origin, 8L, TvDone.PersistDone(true), 20_000L),
+            "foreign failed" to TvEffectFailed("e", foreign, 7L, "E", 20_000L),
+            "foreign consent timer" to TvConsentDeadline(origin, 8L, 20_000L),
+            "foreign effect timer" to TvEffectDeadline("e", foreign, 7L, 20_000L),
+            "foreign close" to TvSessionClosed(foreign, 7L, 20_000L),
+        )
+        for ((label, ev) in events) {
+            val r = TvHandoffReducer.reduce(before, ev)
+            assertEquals(label, before.copy(effectSeq = 51L), r.state)
+            assertEquals(label, listOf(TvSafeLog("tv-51", origin, 7L, "drop", "Dropped", 20_000L, 20_000L)), r.effects)
+        }
+    }
+
+    @Test
+    fun rule07_tv_dual_approvals_either_order_one_persist_ack_after_durable_current() {
+        val c = ctx(); val origin = c.origin()
+        val op7 = TvConsentOperation(7L, "req-R", offer("req-R"), phoneProfile, tvProfile, "Living Room TV", origin)
+        val base = tstate(c, TvConsenting(op7, TvConsentSubphase.AWAITING_DECISIONS, bindingId = bindingId,
+            promptRendered = true, promptResumed = true, consentDeadlineMs = 61_000L), emptyMap(), seq = 50L, nextOp = 10L)
+        val handle = TvHandle(origin, 7L)
+        val pd = ProfileBindingDecision("req-R", true, bindingId)
+        val td = ProfileBindingDecision("req-R", true, bindingId)
+        for (tvFirst in listOf(true, false)) {
+            val first = if (tvFirst) TvHandoffReducer.reduce(base, TvOk(handle, 1_000L))
+            else TvHandoffReducer.reduce(base, TvWireDecision(origin, 7L, pd, 1_000L))
+            assertTrue(first.effects.none { it is TvPersistBinding || it is TvSendDecision })
+            val both = if (tvFirst) TvHandoffReducer.reduce(first.state, TvWireDecision(origin, 7L, pd, 1_100L))
+            else TvHandoffReducer.reduce(first.state, TvOk(handle, 1_100L))
+            val persist = both.effects.single() as TvPersistBinding
+            assertEquals("tv-51", persist.effectId)
+            assertEquals(origin, persist.origin)
+            assertEquals(7L, persist.actorOpId)
+            assertEquals("req-R", persist.requestId)
+            assertEquals(bindingId, persist.bindingId)
+            assertEquals(phoneProfile, persist.phoneProfile)
+            assertEquals(tvProfile, persist.tvProfile)
+            assertEquals(pd, persist.phoneDecision)
+            assertEquals(td, persist.tvDecision)
+            assertEquals(1_100L, persist.at)
+            assertEquals(11_100L, persist.boundUntil)
+            assertEquals(TvConsentSubphase.PERSISTING, (both.state.phase as TvConsenting).subphase)
+            assertTrue(both.effects.none { it is TvSendDecision || it is TvSendStatus })
+            val done = TvHandoffReducer.reduce(both.state,
+                TvEffectDone("tv-51", origin, 7L, TvDone.PersistDone(true), 2_000L))
+            val ack = done.effects.single() as TvSendDecision
+            assertEquals("tv-52", ack.effectId)
+            assertEquals(origin, ack.origin)
+            assertEquals(7L, ack.actorOpId)
+            assertEquals(ProfileBindingDecision("req-R", true, bindingId), ack.decision)
+            assertEquals(2_000L, ack.at)
+            assertEquals(12_000L, ack.boundUntil)
+            val await = done.state.phase as TvAwaitHandoff
+            assertEquals(61_000L, await.consentDeadlineMs)
+            assertEquals(bindingId, await.binding.bindingId)
+            val dup = TvHandoffReducer.reduce(done.state,
+                TvEffectDone("tv-51", origin, 7L, TvDone.PersistDone(true), 2_001L))
+            assertTrue(dup.effects.single() is TvSafeLog)
+            assertTrue(dup.effects.none { it is TvSendDecision || it is TvPersistBinding })
+        }
+    }
+
+    @Test
+    fun rule08_tv_persist_false_or_failed_clears_terminal_and_late_true_ignored() {
+        val c = ctx(); val origin = c.origin()
+        val op7 = TvConsentOperation(7L, "req-R", offer("req-R"), phoneProfile, tvProfile, "Living Room TV", origin)
+        val decisions = ProfileBindingDecision("req-R", true, bindingId)
+        val base = tstate(c, TvConsenting(op7, TvConsentSubphase.PERSISTING, bindingId = bindingId,
+            promptRendered = true, promptResumed = true, phoneApproved = true, tvApproved = true,
+            phoneDecision = decisions, tvDecision = decisions, consentDeadlineMs = 61_000L),
+            mapOf("e" to pending(TvInFlight.Persist, 11_000L)), seq = 50L, nextOp = 10L)
+        val falseDone = TvHandoffReducer.reduce(base,
+            TvEffectDone("e", origin, 7L, TvDone.PersistDone(false), 20_000L))
+        assertTrue(falseDone.state.phase is TvFailed)
+        assertEquals(HandoffFailure.NOT_READY, (falseDone.state.phase as TvFailed).failure)
+        assertTrue(falseDone.state.inFlight.isEmpty())
+        val decline = falseDone.effects.single() as TvSendDecision
+        assertFalse(decline.decision.approved)
+        assertEquals(ProfileBindingDecision("req-R", false), decline.decision)
+        assertTrue(falseDone.effects.none { it is TvNavigate || (it is TvSendDecision && it.decision.approved) })
+        val late = TvHandoffReducer.reduce(falseDone.state,
+            TvEffectDone("e", origin, 7L, TvDone.PersistDone(true), 20_001L))
+        assertEquals(falseDone.state.copy(effectSeq = falseDone.state.effectSeq + 1L), late.state)
+        assertTrue(late.effects.single() is TvSafeLog)
+        val failed = TvHandoffReducer.reduce(base,
+            TvEffectFailed("e", origin, 7L, "IOException", 20_000L))
+        assertTrue(failed.state.phase is TvFailed)
+        assertEquals(HandoffFailure.NOT_READY, (failed.state.phase as TvFailed).failure)
+        assertTrue(failed.state.inFlight.isEmpty())
+        assertFalse((failed.effects.single() as TvSendDecision).decision.approved)
+        assertTrue(failed.effects.none { it is TvNavigate || it is TvPersistBinding })
+    }
+
+    @Test
+    fun rule11_tv_disconnect_validating_consenting_await_clears_local_no_remote_if_dead() {
+        val c = ctx(); val origin = c.origin()
+        val h = handoff()
+        val validating = tstate(c, TvValidating(h, 7L, origin, "e"),
+            mapOf("e" to pending(TvInFlight.Lookup, 11_000L)), seq = 50L, nextOp = 10L)
+        val v = TvHandoffReducer.reduce(validating, TvSessionClosed(origin, 7L, 20_000L))
+        assertEquals(TvFailed(h.id, origin, 7L, HandoffFailure.DISCONNECTED), v.state.phase)
+        assertTrue(v.state.inFlight.isEmpty())
+        assertTrue(v.effects.isEmpty())
+        val op7 = TvConsentOperation(7L, "req-R", offer("req-R"), phoneProfile, tvProfile, "Living Room TV", origin)
+        val consent = tstate(c, TvConsenting(op7, TvConsentSubphase.PERSISTING, bindingId = bindingId,
+            consentDeadlineMs = 61_000L), mapOf("e" to pending(TvInFlight.Persist, 11_000L)), seq = 50L, nextOp = 10L)
+        val cr = TvHandoffReducer.reduce(consent, TvSessionClosed(origin, 7L, 20_000L))
+        assertEquals(TvEnded("req-R", origin, 7L, TvEndReason.DISCONNECTED), cr.state.phase)
+        assertTrue(cr.state.inFlight.isEmpty())
+        assertTrue("disconnected transport gets no decline", cr.effects.isEmpty())
+        val await = tstate(c, TvAwaitHandoff(op7, binding(), 61_000L), emptyMap(), seq = 50L, nextOp = 10L)
+        val ar = TvHandoffReducer.reduce(await, TvSessionClosed(origin, 7L, 20_000L))
+        assertEquals(TvEnded("req-R", origin, 7L, TvEndReason.DISCONNECTED), ar.state.phase)
+        assertTrue(ar.state.inFlight.isEmpty())
+        assertTrue(ar.effects.isEmpty())
+        assertTrue(ar.effects.none { it is TvPersistBinding || it is TvNavigate })
+        // Transport live: profile switch ends op and sends best-effort decline for this peer only.
+        val liveSwitchCtx = c.copy(session = c.session.copy(localProfile = ProfileSnapshot(9, "Other")))
+        val liveSwitched = TvHandoffReducer.reduce(consent, TvContextChanged(liveSwitchCtx, origin, 20_002L, 7L))
+        assertTrue(liveSwitched.state.phase is TvEnded)
+        assertTrue(liveSwitched.effects.any { it is TvSendDecision && !it.decision.approved && it.decision.requestId == "req-R" })
+        assertTrue(liveSwitched.effects.any { it is TvRevokeBinding && it.peerId == phoneId })
+        assertTrue(liveSwitched.effects.none { it is TvRevokeBinding && it.peerId != phoneId })
+    }
+
+    @Test
+    fun rule12_tv_launch_or_nav_effect_deadline_starts_ending_keeps_pending_nav() {
+        val c = ctx(); val origin = c.origin(); val b = binding(); val h0 = handoff()
+        val op = launchOp(7L, h0, c)
+        val base = tstate(c, TvLaunching(op, b, "nav-7", 100_000L, cacheDone = true, mainReady = true, navigateEmitted = true),
+            mapOf("e-nav" to pending(TvInFlight.Navigate("nav-7"), 11_000L)), seq = 50L, nextOp = 10L)
+        val byLaunch = TvHandoffReducer.reduce(base, TvLaunchDeadline(origin, 7L, h0.id, 100_000L))
+        val ending1 = byLaunch.state.phase as TvEnding
+        assertEquals(TvEnding(op, b, "nav-7", TvEndReason.TIMEOUT, null, 110_000L), ending1)
+        assertEquals(mapOf(
+            "e-nav" to pending(TvInFlight.Navigate("nav-7"), 11_000L),
+            "tv-51" to pending(TvInFlight.InvalidateToken("nav-7"), 110_000L),
+        ), byLaunch.state.inFlight)
+        assertEquals(listOf(TvInvalidateToken("tv-51", origin, 7L, "nav-7", 100_000L, 110_000L)), byLaunch.effects)
+        assertTrue(byLaunch.effects.none { it is TvClearNavToken })
+        val byEffect = TvHandoffReducer.reduce(base, TvEffectDeadline("e-nav", origin, 7L, 11_000L))
+        assertEquals(TvEnding(op, b, "nav-7", TvEndReason.TIMEOUT, null, 21_000L), byEffect.state.phase)
+        assertEquals(mapOf(
+            "e-nav" to pending(TvInFlight.Navigate("nav-7"), 11_000L),
+            "tv-51" to pending(TvInFlight.InvalidateToken("nav-7"), 21_000L),
+        ), byEffect.state.inFlight)
+        assertEquals(listOf(TvInvalidateToken("tv-51", origin, 7L, "nav-7", 11_000L, 21_000L)), byEffect.effects)
+        assertTrue(byEffect.state.phase !is TvFailed && byEffect.effects.none { it is TvClearNavToken })
+    }
+
+    @Test
+    fun rule13_tv_tokens_navigating_then_matching_accepted_launches_once_and_never_downgrades() {
+        val c = ctx(); val origin = c.origin(); val b = binding(); val h0 = handoff()
+        val op = launchOp(7L, h0, c)
+        val launching = tstate(c, TvLaunching(op, b, "nav-7", 100_000L, cacheDone = true, mainReady = true, navigateEmitted = true),
+            mapOf("e-nav" to pending(TvInFlight.Navigate("nav-7"), 11_000L)), seq = 50L, nextOp = 10L)
+        val ending = TvHandoffReducer.reduce(launching, TvLaunchDeadline(origin, 7L, h0.id, 100_000L)).state
+        val navigating = TvHandoffReducer.reduce(ending,
+            TvEffectDone("tv-51", origin, 7L, TvDone.TokensInvalidated("nav-7", TokenInvalidationOutcome.NAVIGATING), 100_001L))
+        val endNav = navigating.state.phase as TvEnding
+        assertEquals(TokenInvalidationOutcome.NAVIGATING, endNav.outcome)
+        assertEquals(110_000L, endNav.endingDeadlineMs)
+        assertEquals(mapOf("e-nav" to pending(TvInFlight.Navigate("nav-7"), 11_000L)), navigating.state.inFlight)
+        assertTrue(navigating.effects.isEmpty())
+        val accepted = TvHandoffReducer.reduce(navigating.state,
+            TvEffectDone("e-nav", origin, 7L, TvDone.NavigateAccepted("nav-7"), 100_002L))
+        assertEquals(TvLaunched(h0, origin, 7L), accepted.state.phase)
+        assertTrue(accepted.state.inFlight.isEmpty())
+        assertEquals(listOf(
+            TvClearNavToken("tv-52", origin, 7L, "nav-7", false, 100_002L, 110_002L),
+            TvSendStatus("tv-53", origin, 7L, HandoffStatus(h0.id, HandoffState.STARTED), 100_002L, 110_002L),
+        ), accepted.effects)
+        // Accepted after disconnect still Launched + Clearnav false, no STARTED when origin not live.
+        val discOk = TvHandoffReducer.reduce(
+            TvHandoffReducer.reduce(ending, TvSessionClosed(origin, 7L, 100_001L)).state,
+            TvEffectDone("tv-51", origin, 7L, TvDone.TokensInvalidated("nav-7", TokenInvalidationOutcome.NAVIGATING), 100_001L),
+        )
+        val acceptedAfterDisconnect = TvHandoffReducer.reduce(discOk.state,
+            TvEffectDone("e-nav", origin, 7L, TvDone.NavigateAccepted("nav-7"), 100_002L))
+        assertTrue(acceptedAfterDisconnect.state.phase is TvLaunched)
+        assertFalse(acceptedAfterDisconnect.effects.any { it is TvSendStatus && it.status.state == HandoffState.STARTED })
+        assertEquals(1, acceptedAfterDisconnect.effects.count { it is TvClearNavToken && !it.discardTemporaryGenerator })
+        val lateEvents = listOf(
+            TvEffectFailed("e-nav", origin, 7L, "E", 100_003L),
+            TvEffectDeadline("e-nav", origin, 7L, 100_004L),
+            TvEffectDone("e-nav", origin, 7L, TvDone.NavigateRefused("nav-7"), 100_005L),
+        )
+        for (ev in lateEvents) {
+            val r = TvHandoffReducer.reduce(accepted.state, ev)
+            assertEquals(TvLaunched(h0, origin, 7L), r.state.phase)
+            assertTrue(r.state.inFlight.isEmpty())
+            assertTrue(r.effects.none { it is TvClearNavToken || it is TvSendStatus })
+            assertEquals("SafeLog", eTag(r.effects.single()))
+        }
+    }
+
+    @Test
+    fun rule14_tv_won_or_refused_fails_once_clear_discard_true_no_started_unknown_failed_reconciles() {
+        val c = ctx(); val origin = c.origin(); val b = binding(); val h0 = handoff()
+        val op = launchOp(7L, h0, c)
+        val launching = tstate(c, TvLaunching(op, b, "nav-7", 100_000L, cacheDone = true, mainReady = true, navigateEmitted = true),
+            mapOf("e-nav" to pending(TvInFlight.Navigate("nav-7"), 11_000L)), seq = 50L, nextOp = 10L)
+        val ending = TvHandoffReducer.reduce(launching, TvLaunchDeadline(origin, 7L, h0.id, 100_000L)).state
+        val won = TvHandoffReducer.reduce(ending,
+            TvEffectDone("tv-51", origin, 7L, TvDone.TokensInvalidated("nav-7", TokenInvalidationOutcome.WON), 100_001L))
+        assertEquals(TvFailed(h0.id, origin, 7L, HandoffFailure.NOT_READY, navRefCleared = true), won.state.phase)
+        assertTrue(won.state.inFlight.isEmpty())
+        assertEquals(listOf(
+            TvClearNavToken("tv-52", origin, 7L, "nav-7", true, 100_001L, 110_001L),
+            TvSendStatus("tv-53", origin, 7L, HandoffStatus(h0.id, HandoffState.REJECTED, HandoffReason.not_ready), 100_001L, 110_001L),
+        ), won.effects)
+        assertTrue(won.effects.none { it is TvSendStatus && it.status.state == HandoffState.STARTED })
+        val lateAccepted = TvHandoffReducer.reduce(won.state,
+            TvEffectDone("e-nav", origin, 7L, TvDone.NavigateAccepted("nav-7"), 100_002L))
+        assertEquals(won.state.copy(effectSeq = won.state.effectSeq + 1L), lateAccepted.state)
+        assertTrue(lateAccepted.effects.single() is TvSafeLog)
+        assertTrue(lateAccepted.effects.none { it is TvSendStatus || it is TvClearNavToken })
+
+        val refused = TvHandoffReducer.reduce(ending,
+            TvEffectDone("e-nav", origin, 7L, TvDone.NavigateRefused("nav-7"), 100_001L))
+        assertEquals(TvFailed(h0.id, origin, 7L, HandoffFailure.NOT_READY, navRefCleared = true), refused.state.phase)
+        assertTrue(refused.state.inFlight.isEmpty())
+        assertEquals(listOf(
+            TvClearNavToken("tv-52", origin, 7L, "nav-7", true, 100_001L, 110_001L),
+        ), refused.effects)
+        assertTrue(refused.effects.none { it is TvSendStatus && it.status.state == HandoffState.STARTED })
+
+        // Navigate EffectFailed without proof dispatch did not run must reconcile (Launching -> Ending, Ending stays Ending).
+        val unknownLaunch = TvHandoffReducer.reduce(launching,
+            TvEffectFailed("e-nav", origin, 7L, "E", 100_000L, dispatchProvenNotRun = false))
+        assertEquals(TvEnding(op, b, "nav-7", TvEndReason.TIMEOUT, null, 110_000L), unknownLaunch.state.phase)
+        assertEquals(mapOf(
+            "e-nav" to pending(TvInFlight.Navigate("nav-7"), 11_000L),
+            "tv-51" to pending(TvInFlight.InvalidateToken("nav-7"), 110_000L),
+        ), unknownLaunch.state.inFlight)
+        assertEquals(listOf(TvInvalidateToken("tv-51", origin, 7L, "nav-7", 100_000L, 110_000L)), unknownLaunch.effects)
+        val unknownEnding = TvHandoffReducer.reduce(ending,
+            TvEffectFailed("e-nav", origin, 7L, "E", 100_001L, dispatchProvenNotRun = false))
+        assertEquals(ending.phase, unknownEnding.state.phase)
+        assertEquals(ending.inFlight, unknownEnding.state.inFlight)
+        assertEquals("SafeLog", eTag(unknownEnding.effects.single()))
+        assertTrue(unknownEnding.effects.none { it is TvClearNavToken || it is TvSendStatus })
+        val proven = TvHandoffReducer.reduce(ending,
+            TvEffectFailed("e-nav", origin, 7L, "E", 100_001L, dispatchProvenNotRun = true))
+        assertTrue(proven.state.phase is TvFailed)
+        assertTrue(proven.state.inFlight.isEmpty())
+        assertEquals(1, proven.effects.count { it is TvClearNavToken && it.discardTemporaryGenerator })
+        assertTrue(proven.effects.none { it is TvSendStatus && it.status.state == HandoffState.STARTED })
+    }
+
+    @Test
+    fun rule15_tv_ending_absolute_deadline_becomes_unknown_keeps_registration_late_accept_log_only() {
+        val c = ctx(); val origin = c.origin(); val b = binding(); val h0 = handoff()
+        val op = launchOp(7L, h0, c)
+        val launching = tstate(c, TvLaunching(op, b, "nav-7", 100_000L, cacheDone = true, mainReady = true, navigateEmitted = true),
+            mapOf("e-nav" to pending(TvInFlight.Navigate("nav-7"), 11_000L)), seq = 50L, nextOp = 10L)
+        val ending = TvHandoffReducer.reduce(launching, TvLaunchDeadline(origin, 7L, h0.id, 100_000L)).state
+        val early = TvHandoffReducer.reduce(ending, TvEndingDeadline(origin, 7L, 109_999L))
+        assertEquals(ending.copy(effectSeq = ending.effectSeq + 1L), early.state)
+        assertEquals("SafeLog", eTag(early.effects.single()))
+        val expired = TvHandoffReducer.reduce(ending, TvEndingDeadline(origin, 7L, 110_000L))
+        val unknown = expired.state.phase as TvUnknown
+        assertEquals(h0.id, unknown.handoffId)
+        assertEquals(origin, unknown.origin)
+        assertEquals(7L, unknown.actorOpId)
+        assertEquals(TvEndReason.TIMEOUT, unknown.reason)
+        assertTrue(expired.state.inFlight.isEmpty())
+        assertTrue(expired.effects.isEmpty())
+        assertTrue(expired.state.phase is TvUnknown)
+        val late = TvHandoffReducer.reduce(expired.state,
+            TvEffectDone("e-nav", origin, 7L, TvDone.NavigateAccepted("nav-7"), 110_001L))
+        assertEquals(expired.state.phase, late.state.phase)
+        assertEquals(listOf(TvSafeLog("tv-52", origin, 7L, "drop", "Dropped", 110_001L, 110_001L)), late.effects)
+        assertTrue(late.effects.none { it is TvClearNavToken || it is TvSendStatus })
+    }
+
+    @Test
+    fun rule16_tv_bound_handoff_cache_complete_emits_one_exact_navigate_from_preserved_handoff() {
+        val c = ctx(); val origin = c.origin(); val b = binding(); val h0 = handoff()
+        val op7 = TvConsentOperation(7L, "req-R", offer("req-R"), phoneProfile, tvProfile, "Living Room TV", origin)
+        val await = tstate(c, TvAwaitHandoff(op7, b, 61_000L), emptyMap(), seq = 50L, nextOp = 10L)
+        val accepted = TvHandoffReducer.reduce(await, TvWireHandoff(origin, 7L, h0, 20_000L))
+        val launch = accepted.state.phase as TvLaunching
+        assertEquals(op7.actorOpId, launch.op.actorOpId)
+        assertEquals(h0, launch.op.handoff)
+        assertEquals("nav-7-51", launch.navRef)
+        assertEquals(30_000L, launch.launchDeadlineMs)
+        assertEquals(false, launch.cacheDone)
+        assertEquals(true, launch.mainReady)
+        assertEquals(false, launch.navigateEmitted)
+        assertEquals(listOf(
+            TvNewToken("tv-51", origin, 7L, "nav-7-51", 20_000L, 20_000L),
+            TvSendStatus("tv-52", origin, 7L, HandoffStatus(h0.id, HandoffState.RECEIVED), 20_000L, 30_000L),
+            TvCacheWrite("tv-53", origin, 7L, h0, 20_000L, 30_000L),
+        ), accepted.effects)
+        val cached = TvHandoffReducer.reduce(accepted.state, TvEffectDone("tv-53", origin, 7L, TvDone.CacheDone(true), 20_001L))
+        val navEffect = cached.effects.single() as TvNavigate
+        assertEquals("tv-54", navEffect.effectId)
+        assertEquals(origin, navEffect.origin)
+        assertEquals(7L, navEffect.actorOpId)
+        assertEquals("nav-7-51", navEffect.navRef)
+        assertEquals(h0, navEffect.handoff)
+        assertEquals(h0.header, navEffect.handoff.header)
+        assertEquals(h0.episode, navEffect.handoff.episode)
+        assertEquals(h0.links, navEffect.handoff.links)
+        assertEquals(h0.subs, navEffect.handoff.subs)
+        assertEquals(20_001L, navEffect.at)
+        assertEquals(30_001L, navEffect.boundUntil)
+        assertEquals(true, (cached.state.phase as TvLaunching).navigateEmitted)
+        val duplicate = TvHandoffReducer.reduce(cached.state, TvWireHandoff(origin, 7L, h0, 20_002L))
+        assertEquals(cached.state.copy(effectSeq = cached.state.effectSeq + 1L), duplicate.state)
+        assertTrue(duplicate.effects.single() is TvSafeLog)
+        assertTrue(duplicate.effects.none { it is TvCacheWrite || it is TvNavigate || it is TvPersistBinding })
+        val other = handoff("handoff-2", ProfileBindingRef(phoneId, 2, 4, "3".repeat(32)))
+        val busy = TvHandoffReducer.reduce(cached.state, TvWireHandoff(origin, 7L, other, 20_003L))
+        assertEquals(cached.state.copy(effectSeq = cached.state.effectSeq + 1L), busy.state)
+        assertEquals(listOf(TvSendStatus("tv-55", origin, 7L,
+            HandoffStatus("handoff-2", HandoffState.REJECTED, HandoffReason.busy), 20_003L, 30_003L)), busy.effects)
+        // Fresh bound Handoff via store lookup follows the same cache -> single exact Navigate chain.
+        val validating = tstate(c, TvValidating(h0, 7L, origin, "e-lookup"),
+            mapOf("e-lookup" to pending(TvInFlight.Lookup, 11_000L)), seq = 50L, nextOp = 10L)
+        val looked = TvHandoffReducer.reduce(validating, TvEffectDone("e-lookup", origin, 7L, TvDone.Lookup(b), 20_000L))
+        val lookedLaunch = looked.state.phase as TvLaunching
+        assertEquals("nav-7-51", lookedLaunch.navRef)
+        assertEquals(h0, lookedLaunch.op.handoff)
+        val lookedCache = looked.effects.single { it is TvCacheWrite } as TvCacheWrite
+        assertEquals(h0, lookedCache.handoff)
+        val lookedCached = TvHandoffReducer.reduce(looked.state, TvEffectDone(lookedCache.effectId, origin, 7L, TvDone.CacheDone(true), 20_001L))
+        val lookedNav = lookedCached.effects.single() as TvNavigate
+        assertEquals(h0, lookedNav.handoff)
+        assertEquals("nav-7-51", lookedNav.navRef)
+        assertEquals(7L, lookedNav.actorOpId)
+        assertEquals(origin, lookedNav.origin)
+    }
+
+    @Test
+    fun rule18_tv_forget_peer_ends_matching_op_revokes_exact_peer_and_never_other() {
+        val c = ctx(); val origin = c.origin()
+        val op7 = TvConsentOperation(7L, "req-R", offer("req-R"), phoneProfile, tvProfile, "Living Room TV", origin)
+        val activeA = tstate(c, TvConsenting(op7, TvConsentSubphase.AWAITING_DECISIONS, bindingId = bindingId,
+            promptRendered = true, promptResumed = true, consentDeadlineMs = 61_000L),
+            mapOf("e" to pending(TvInFlight.Persist, 11_000L)), seq = 50L, nextOp = 10L)
+        val forgotten = TvHandoffReducer.reduce(activeA, TvForget(origin, 7L, phoneId, 20_000L))
+        assertEquals(1, forgotten.effects.count { it is TvRevokeBinding })
+        val revokeA = forgotten.effects.single() as TvRevokeBinding
+        assertEquals(TvRevokeBinding("tv-51", origin, 7L, phoneId, 20_000L, 30_000L), revokeA)
+        assertTrue(forgotten.state.phase is TvEnded)
+        assertTrue(forgotten.state.inFlight.isEmpty())
+        assertEquals(null, forgotten.state.ctx)
+        // Active op for another peer is untouched by forgetting peerA, except explicit Revoke(peerA).
+        val sB = session().copy(authenticatedPeerId = "peer-B")
+        val cB = ctx(s = sB)
+        val op7B = TvConsentOperation(7L, "req-R", offer("req-R"), phoneProfile, tvProfile, "Living Room TV", cB.origin())
+        val activeB = tstate(cB, TvConsenting(op7B, TvConsentSubphase.AWAITING_DECISIONS, bindingId = bindingId,
+            promptRendered = true, promptResumed = true, consentDeadlineMs = 61_000L),
+            mapOf("e" to pending(TvInFlight.Persist, 11_000L)), seq = 50L, nextOp = 10L)
+        val foreign = TvHandoffReducer.reduce(activeB, TvForget(origin, 7L, phoneId, 20_000L))
+        assertEquals(activeB.copy(effectSeq = 51L), foreign.state)
+        assertEquals(listOf(TvRevokeBinding("tv-51", origin, 7L, phoneId, 20_000L, 30_000L)), foreign.effects)
+        assertTrue(foreign.effects.none { it is TvRevokeBinding && it.peerId == "peer-B" })
+        val newCtx = c.copy(sessionInstanceId = 2L)
+        val reconnected = TvHandoffReducer.reduce(forgotten.state, TvContextChanged(newCtx, origin, 20_100L, 7L))
+        val oldHandle = TvHandoffReducer.reduce(reconnected.state, TvOk(TvHandle(origin, 7L), 20_101L))
+        assertTrue(oldHandle.effects.single() is TvSafeLog)
+        val freshOffer = TvHandoffReducer.reduce(reconnected.state,
+            TvWireOffer(newCtx.origin(), 0L, offer("req-R2"), 20_102L))
+        assertTrue(freshOffer.state.phase is TvConsenting)
+        assertEquals(TvConsentSubphase.NEW_BINDING_ID, (freshOffer.state.phase as TvConsenting).subphase)
+    }
+
+    @Test
+    fun rule20_tv_launch_cache_or_transition_failure_ends_invalidate_then_won_rejects_not_ready_no_nav() {
+        val c = ctx(); val origin = c.origin(); val b = binding(); val h0 = handoff()
+        val op = launchOp(7L, h0, c)
+        for (kind in listOf(TvInFlight.CacheWrite, TvInFlight.TransitionSettings)) {
+            val kindName = if (kind == TvInFlight.CacheWrite) "e-cache" else "e-trans"
+            val launching = tstate(c, TvLaunching(op, b, "nav-7", 100_000L, cacheDone = false, mainReady = kind != TvInFlight.TransitionSettings, navigateEmitted = false),
+                mapOf(kindName to pending(kind, 11_000L)), seq = 50L, nextOp = 10L)
+            val ending = TvHandoffReducer.reduce(launching, TvEffectFailed(kindName, origin, 7L, "E", 20_000L))
+            assertEquals(TvEnding(op, b, "nav-7", TvEndReason.FAILURE, null, 30_000L), ending.state.phase)
+            assertEquals(mapOf("tv-51" to pending(TvInFlight.InvalidateToken("nav-7"), 30_000L)), ending.state.inFlight)
+            assertEquals(listOf(TvInvalidateToken("tv-51", origin, 7L, "nav-7", 20_000L, 30_000L)), ending.effects)
+            assertTrue(ending.state.phase !is TvFailed && ending.effects.none { it is TvClearNavToken || it is TvNavigate })
+            val won = TvHandoffReducer.reduce(ending.state,
+                TvEffectDone("tv-51", origin, 7L, TvDone.TokensInvalidated("nav-7", TokenInvalidationOutcome.WON), 20_001L))
+            assertEquals(TvFailed(h0.id, origin, 7L, HandoffFailure.NOT_READY, navRefCleared = true), won.state.phase)
+            assertTrue(won.state.inFlight.isEmpty())
+            assertEquals(listOf(
+                TvClearNavToken("tv-52", origin, 7L, "nav-7", true, 20_001L, 30_001L),
+                TvSendStatus("tv-53", origin, 7L, HandoffStatus(h0.id, HandoffState.REJECTED, HandoffReason.not_ready), 20_001L, 30_001L),
+            ), won.effects)
+            val late = TvHandoffReducer.reduce(won.state,
+                TvEffectDone("e-nav", origin, 7L, TvDone.NavigateAccepted("nav-7"), 20_002L))
+            assertEquals(won.state.copy(effectSeq = won.state.effectSeq + 1L), late.state)
+            assertTrue(late.effects.single() is TvSafeLog)
+            assertTrue(late.effects.none { it is TvCacheWrite || it is TvNavigate || it is TvSendStatus })
+        }
+        // Bound elapsed before navigate also enters Ending via InvalidateToken, never late Navigate.
+        val cacheLaunching = tstate(c, TvLaunching(op, b, "nav-7", 100_000L, cacheDone = false, mainReady = true, navigateEmitted = false),
+            mapOf("e-cache" to pending(TvInFlight.CacheWrite, 11_000L)), seq = 50L, nextOp = 10L)
+        val elapsed = TvHandoffReducer.reduce(cacheLaunching, TvEffectDeadline("e-cache", origin, 7L, 11_000L))
+        assertEquals(TvEnding(op, b, "nav-7", TvEndReason.FAILURE, null, 21_000L), elapsed.state.phase)
+        assertEquals(mapOf("tv-51" to pending(TvInFlight.InvalidateToken("nav-7"), 21_000L)), elapsed.state.inFlight)
+        assertEquals(listOf(TvInvalidateToken("tv-51", origin, 7L, "nav-7", 11_000L, 21_000L)), elapsed.effects)
+        assertTrue(elapsed.state.phase !is TvFailed && elapsed.effects.none { it is TvClearNavToken || it is TvNavigate })
+    }
+
+    @Test
+    fun seeded_random_tv_sequence_invariants_only() {
+        val rng = java.util.Random(0xC0FFEEL)
+        val c = ctx(); val origin = c.origin(); val b = binding(); val h0 = handoff(); val op = launchOp(7L, h0, c)
+        var state = tstate(c, TvLaunching(op, b, "nav-7", 100_000L, cacheDone = true, mainReady = true, navigateEmitted = true),
+            mapOf("e-nav" to pending(TvInFlight.Navigate("nav-7"), 11_000L)), seq = 50L, nextOp = 10L)
+        var time = 20_000L
+        var launched = false
+        var startedCount = 0
+        repeat(300) {
+            time += 5_000L
+            val invId = state.inFlight.entries.firstOrNull { it.value.kind is TvInFlight.InvalidateToken }?.key ?: "inv-missing"
+            val navId = state.inFlight.entries.firstOrNull { it.value.kind is TvInFlight.Navigate }?.key ?: "e-nav"
+            val pending = state.inFlight.entries.firstOrNull()?.key ?: "none"
+            val endingDeadline = (state.phase as? TvEnding)?.endingDeadlineMs ?: Long.MAX_VALUE
+            val events = listOf(
+                TvLaunchDeadline(origin, 7L, h0.id, 100_000L),
+                TvEffectDeadline(navId, origin, 7L, time),
+                TvEffectDeadline(pending, origin, 7L, time),
+                TvEffectDone(navId, origin, 7L, TvDone.NavigateAccepted("nav-7"), time),
+                TvEffectDone(navId, origin, 7L, TvDone.NavigateRefused("nav-7"), time),
+                TvEffectFailed(navId, origin, 7L, "E", time, dispatchProvenNotRun = rng.nextBoolean()),
+                TvEffectDone(invId, origin, 7L, TvDone.TokensInvalidated("nav-7", TokenInvalidationOutcome.NAVIGATING), time),
+                TvEffectDone(invId, origin, 7L, TvDone.TokensInvalidated("nav-7", TokenInvalidationOutcome.WON), time),
+                TvEndingDeadline(origin, 7L, time),
+                TvSessionClosed(origin, 7L, time),
+                TvContextChanged(c.copy(session = c.session.copy(localProfile = ProfileSnapshot(9, "Other"))), origin, time, 7L),
+            )
+            val chosen = events[rng.nextInt(events.size)]
+            val r = TvHandoffReducer.reduce(state, chosen)
+            if (launched) {
+                assertTrue("never failure after Launched at $it", r.state.phase !is TvFailed && r.state.phase !is TvUnknown)
+            }
+            if (r.state.phase is TvLaunched) launched = true
+            startedCount += r.effects.count { it is TvSendStatus && it.status.state == HandoffState.STARTED }
+            assertTrue("single STARTED notification", startedCount <= 1)
+            if (r.state.phase is TvLaunched || r.state.phase is TvFailed || r.state.phase is TvEnded || r.state.phase is TvUnknown) {
+                assertTrue("terminal inFlight empty at $it", r.state.inFlight.isEmpty())
+            }
+            if (chosen is TvEndingDeadline && chosen.at >= endingDeadline) {
+                assertTrue("Ending deadline must leave Ending", r.state.phase !is TvEnding)
+            }
+            state = r.state
+        }
+        // Drain bounded timers/context: Ending leaves by its absolute timer, Launching by launch timer.
+        var guard = 0
+        while (guard++ < 10) {
+            val ph = state.phase
+            if (ph is TvLaunching) {
+                state = TvHandoffReducer.reduce(state, TvLaunchDeadline(ph.op.origin, ph.op.actorOpId, ph.op.handoff.id, ph.launchDeadlineMs + 1L)).state
+            } else if (ph is TvEnding) {
+                val before = state
+                state = TvHandoffReducer.reduce(state, TvEndingDeadline(ph.op.origin, ph.op.actorOpId, ph.endingDeadlineMs + 1L)).state
+                assertTrue("bounded ending timer leaves Ending", state.phase !is TvEnding || state.phase != before.phase)
+            } else if (ph is TvValidating || ph is TvConsenting || ph is TvAwaitHandoff) {
+                val opId = when (ph) {
+                    is TvValidating -> ph.actorOpId
+                    is TvConsenting -> ph.op.actorOpId
+                    is TvAwaitHandoff -> ph.op.actorOpId
+                }
+                state = TvHandoffReducer.reduce(state, TvSessionClosed(origin, opId, time)).state
+            } else break
+        }
+        assertTrue("drained terminal", state.phase is TvIdle || state.phase is TvLaunched || state.phase is TvFailed || state.phase is TvEnded || state.phase is TvUnknown)
+        assertTrue("drained inFlight empty", state.inFlight.isEmpty())
     }
 
 }

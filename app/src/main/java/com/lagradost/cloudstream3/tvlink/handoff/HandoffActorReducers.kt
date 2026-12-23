@@ -231,6 +231,10 @@ internal data class PhoneContextChanged(
 internal data class PhoneSessionClosed(
     override val origin: ActorOrigin, override val actorOpId: Long, override val at: Long,
 ) : PhoneEvent
+internal data class PhoneForget(
+    override val origin: ActorOrigin, override val actorOpId: Long,
+    val peerId: String, override val at: Long,
+) : PhoneEvent
 
 internal data class PhoneReduction(val state: PhoneActorState, val effects: List<PhoneEffect>)
 
@@ -253,7 +257,7 @@ private class PhoneRun(initial: PhoneActorState) {
     private fun drop(label: String, at: Long): PhoneRun {
         val o = st.ctx?.origin() ?: ActorOrigin(0, "")
         val eid = id()
-        effects += PhoneSafeLog(eid, o, activeOpId(), label, "Dropped", at, at)
+        effects += PhoneSafeLog(eid, o, activeOpId(), "drop", "Dropped", at, at)
         return this
     }
     fun finish() = PhoneReduction(st.copy(effectSeq = seq), effects)
@@ -599,6 +603,16 @@ private class PhoneRun(initial: PhoneActorState) {
     fun apply(event: PhoneEvent): PhoneRun {
         when (event) {
             is PhoneContextChanged -> { contextChanged(event); return this }
+            is PhoneForget -> {
+                val eid = id()
+                effects += PhoneRevokeBinding(eid, event.origin, event.actorOpId, event.peerId, event.at, event.at + ACTOR_EFFECT_BOUND_MS)
+                val op = activeOp()
+                if (op != null && op.peerId == event.peerId) {
+                    st = st.copy(phase = PhoneCancelled(op), status = TvHandoffStatus.Declined, inFlight = emptyMap())
+                }
+                if (st.ctx?.origin()?.peerId == event.peerId) st = st.copy(ctx = null)
+                return this
+            }
             is PhoneSessionClosed -> {
                 val ctx = st.ctx
                 if (ctx == null || event.origin != ctx.origin()) return drop("phone-foreign-close", event.at)
@@ -837,6 +851,10 @@ internal data class TvEnding(
     val navRef: String,
     val reason: TvEndReason,
     val outcome: TokenInvalidationOutcome? = null,
+    val endingDeadlineMs: Long = Long.MAX_VALUE,
+) : TvPhase
+internal data class TvUnknown(
+    val handoffId: String?, val origin: ActorOrigin?, val actorOpId: Long, val reason: TvEndReason? = null,
 ) : TvPhase
 internal data class TvLaunched(val handoff: Handoff, val origin: ActorOrigin, val actorOpId: Long) : TvPhase
 internal data class TvFailed(
@@ -975,6 +993,7 @@ internal data class TvEffectDone(
 internal data class TvEffectFailed(
     val effectId: String, override val origin: ActorOrigin, override val actorOpId: Long,
     val errorClass: String, override val at: Long,
+    val dispatchProvenNotRun: Boolean = false,
 ) : TvEvent
 internal data class TvConsentDeadline(
     override val origin: ActorOrigin, override val actorOpId: Long, override val at: Long,
@@ -995,6 +1014,13 @@ internal data class TvContextChanged(
 }
 internal data class TvSessionClosed(
     override val origin: ActorOrigin, override val actorOpId: Long, override val at: Long,
+) : TvEvent
+internal data class TvEndingDeadline(
+    override val origin: ActorOrigin, override val actorOpId: Long, override val at: Long,
+) : TvEvent
+internal data class TvForget(
+    override val origin: ActorOrigin, override val actorOpId: Long,
+    val peerId: String, override val at: Long,
 ) : TvEvent
 
 internal data class TvReduction(val state: TvActorState, val effects: List<TvEffect>)
@@ -1025,11 +1051,15 @@ private class TvRun(initial: TvActorState) {
         is TvEnding -> OpRef(p.op.origin, p.op.actorOpId, p)
         else -> null
     }
-    private fun currentOpId(): Long = activeOp()?.actorOpId ?: 0L
+    private fun currentOpId(): Long = activeOp()?.actorOpId
+        ?: (st.phase as? TvUnknown)?.actorOpId
+        ?: (st.phase as? TvFailed)?.actorOpId
+        ?: (st.phase as? TvEnded)?.actorOpId
+        ?: 0L
     private fun drop(label: String, at: Long): TvRun {
         val o = st.ctx?.origin() ?: ActorOrigin(0, "")
         val eid = id()
-        effects += TvSafeLog(eid, o, currentOpId(), label, "Dropped", at, at)
+        effects += TvSafeLog(eid, o, currentOpId(), "drop", "Dropped", at, at)
         return this
     }
     private fun declineString(op: TvConsentOperation, at: Long, origin: ActorOrigin = op.origin, actorOpId: Long = op.actorOpId) {
@@ -1089,7 +1119,10 @@ private class TvRun(initial: TvActorState) {
     private fun startEnding(reason: TvEndReason, at: Long, revokePeer: String? = null) {
         val p = st.phase as? TvLaunching ?: return
         val keepNav = st.inFlight.filterValues { it.kind is TvInFlight.Navigate }
-        st = st.copy(phase = TvEnding(p.op, p.binding, p.navRef, reason), inFlight = keepNav)
+        st = st.copy(
+            phase = TvEnding(p.op, p.binding, p.navRef, reason, endingDeadlineMs = at + ACTOR_EFFECT_BOUND_MS),
+            inFlight = keepNav,
+        )
         val eid = id()
         add(
             TvInvalidateToken(eid, p.op.origin, p.op.actorOpId, p.navRef, at, at + ACTOR_EFFECT_BOUND_MS),
@@ -1097,12 +1130,19 @@ private class TvRun(initial: TvActorState) {
         )
         if (revokePeer != null) revoke(p.op.origin, p.op.actorOpId, revokePeer, at)
     }
+    private fun rejectUnlaunchedIfLive(op: TvReducerLaunchOperation, at: Long) {
+        val ctx = st.ctx
+        if (ctx != null && ctx.origin() == op.origin && isLiveEligible(ctx.session)) {
+            reject(op.origin, op.actorOpId, op.handoff.id, HandoffReason.not_ready, null, at)
+        }
+    }
     private fun failEnding(p: TvEnding, at: Long, failure: HandoffFailure = HandoffFailure.NOT_READY) {
         clearNav(p.op.origin, p.op.actorOpId, p.navRef, discardTemp = true, at = at)
         st = st.copy(
             phase = TvFailed(p.op.handoff.id, p.op.origin, p.op.actorOpId, failure, navRefCleared = true),
             inFlight = emptyMap(),
         )
+        rejectUnlaunchedIfLive(p.op, at)
     }
     private fun endEnding(p: TvEnding, at: Long) {
         clearNav(p.op.origin, p.op.actorOpId, p.navRef, discardTemp = true, at = at)
@@ -1112,6 +1152,7 @@ private class TvRun(initial: TvActorState) {
         } else {
             st.copy(phase = TvEnded(p.op.handoff.id, p.op.origin, p.op.actorOpId, p.reason), inFlight = emptyMap())
         }
+        if (failed) rejectUnlaunchedIfLive(p.op, at)
     }
     private fun endPreLaunch(requestId: String?, opOrigin: ActorOrigin, actorOpId: Long, reason: TvEndReason, at: Long) {
         st = st.copy(
@@ -1207,9 +1248,9 @@ private class TvRun(initial: TvActorState) {
             if (event.actorOpId != active.actorOpId) { drop("tv-offer-op", event.at); return }
             val req = event.offer.requestId
             if (phase is TvConsenting && req == phase.op.requestId) { drop("tv-offer-dup", event.at); return }
-            val op = TvConsentOperation(0, req, event.offer,
+            val op = TvConsentOperation(active.actorOpId, req, event.offer,
                 ProfileSnapshot(event.offer.phoneAccountKeyIndex, event.offer.phoneProfileName),
-                ctx.session.localProfile ?: ProfileSnapshot(0, "TV"), ctx.session.localDeviceName, event.origin)
+                ctx.session.localProfile ?: ProfileSnapshot(0, "TV"), ctx.session.localDeviceName, active.origin)
             declineString(op, event.at)
             return
         }
@@ -1282,7 +1323,9 @@ private class TvRun(initial: TvActorState) {
                 }
                 if (fail != null) {
                     val reason = endReasonFor(fail)
-                    declineString(phase.op, at)
+                    val live = newCtx != null && newCtx.origin() == phase.op.origin &&
+                        newCtx.session.pinned && newCtx.session.authenticated
+                    if (live) declineString(phase.op, at)
                     st = st.copy(phase = TvEnded(phase.op.requestId, phase.op.origin, phase.op.actorOpId, reason), inFlight = emptyMap())
                     if ((fail == HandoffFailure.PROFILE_LOCKED || fail == HandoffFailure.PROFILE_MISMATCH) && !profileChanged) {
                         val o = newCtx?.origin() ?: oldOrigin
@@ -1355,7 +1398,7 @@ private class TvRun(initial: TvActorState) {
                     !isLiveEligible(newCtx.session) || newProfile != oldProfile
                 if (invalid) st = st.copy(phase = TvIdle, inFlight = emptyMap())
             }
-            is TvFailed, is TvEnded -> {
+            is TvFailed, is TvEnded, is TvUnknown -> {
                 if (newCtx == null || !newCtx.session.pinned || !newCtx.session.authenticated || !isLiveEligible(newCtx.session) || profileChanged) {
                     st = st.copy(phase = TvIdle, inFlight = emptyMap())
                 }
@@ -1525,18 +1568,23 @@ private class TvRun(initial: TvActorState) {
         if (event.origin != op.origin || event.actorOpId != op.actorOpId) return drop("tv-foreign-fail", event.at)
         if (phase is TvEnding) {
             val k = pending.kind
-            if (k is TvInFlight.Navigate) {
-                // Navigation effect failure before acceptance is a proven refusal; token invalidation failure is not WON.
+            if (k is TvInFlight.Navigate && event.dispatchProvenNotRun) {
                 failEnding(phase, event.at)
             } else {
+                // Unknown navigation exception or token-invalidation exception reconciles; never assume Throwable = refusal.
                 drop("tv-ending-fail-deferred", event.at)
             }
             return this
         }
         if (phase is TvLaunching && pending.kind is TvInFlight.Navigate) {
             val p = phase
-            clearNav(p.op.origin, p.op.actorOpId, p.navRef, discardTemp = true, at = event.at)
-            st = st.copy(phase = TvFailed(p.op.handoff.id, p.op.origin, p.op.actorOpId, HandoffFailure.NOT_READY, navRefCleared = true), inFlight = emptyMap())
+            if (event.dispatchProvenNotRun) {
+                clearNav(p.op.origin, p.op.actorOpId, p.navRef, discardTemp = true, at = event.at)
+                st = st.copy(phase = TvFailed(p.op.handoff.id, p.op.origin, p.op.actorOpId, HandoffFailure.NOT_READY, navRefCleared = true), inFlight = emptyMap())
+                rejectUnlaunchedIfLive(p.op, event.at)
+            } else {
+                startEnding(TvEndReason.TIMEOUT, event.at)
+            }
             return this
         }
         when (phase) {
@@ -1569,6 +1617,13 @@ private class TvRun(initial: TvActorState) {
             // Committed/ending navigation reconciles only on token WON or proven refusal; effect timers never fail it.
             return drop("tv-ending-effect-deadline", event.at)
         }
+        if (event is TvEndingDeadline) {
+            val p = st.phase as? TvEnding ?: return drop("tv-stale-timer", event.at)
+            if (event.origin != p.op.origin || event.actorOpId != p.op.actorOpId) return drop("tv-foreign-timer", event.at)
+            if (event.at < p.endingDeadlineMs) return drop("tv-early-timer", event.at)
+            st = st.copy(phase = TvUnknown(p.op.handoff.id, p.op.origin, p.op.actorOpId, p.reason), inFlight = emptyMap())
+            return this
+        }
         when (event) {
             is TvConsentDeadline -> {
                 if (event.origin != op.origin || event.actorOpId != op.actorOpId) return drop("tv-foreign-timer", event.at)
@@ -1596,6 +1651,10 @@ private class TvRun(initial: TvActorState) {
                 val pending = st.inFlight[event.effectId] ?: return drop("tv-stale-timer", event.at)
                 if (event.origin != op.origin || event.actorOpId != op.actorOpId) return drop("tv-foreign-timer", event.at)
                 if (event.at < pending.boundUntil) return drop("tv-early-timer", event.at)
+                if (st.phase is TvLaunching && pending.kind is TvInFlight.Navigate) {
+                    startEnding(TvEndReason.TIMEOUT, event.at)
+                    return this
+                }
                 return handleFailed(TvEffectFailed(event.effectId, event.origin, event.actorOpId, "EffectBound", event.at))
             }
             else -> return drop("tv-stale-timer", event.at)
@@ -1703,6 +1762,21 @@ private class TvRun(initial: TvActorState) {
                 applyContext(newCtx, ctx.origin(), event.at)
                 return this
             }
+            is TvForget -> {
+                revoke(event.origin, event.actorOpId, event.peerId, event.at)
+                val active = activeOp()
+                if (active != null && active.origin.peerId == event.peerId) {
+                    val handoffId = when (val ph = st.phase) {
+                        is TvValidating -> ph.handoff.id
+                        is TvLaunching -> ph.op.handoff.id
+                        is TvEnding -> ph.op.handoff.id
+                        else -> null
+                    }
+                    st = st.copy(phase = TvEnded(handoffId, active.origin, active.actorOpId, TvEndReason.DISCONNECTED), inFlight = emptyMap())
+                }
+                if (st.ctx?.origin()?.peerId == event.peerId) st = st.copy(ctx = null)
+                return this
+            }
             is TvWireOffer -> { handleOffer(event); return this }
             is TvWireDecision -> { handleDecision(event); return this }
             is TvWireHandoff -> { handleWireHandoff(event); return this }
@@ -1740,7 +1814,7 @@ private class TvRun(initial: TvActorState) {
             }
             is TvEffectDone -> return handleDone(event)
             is TvEffectFailed -> return handleFailed(event)
-            is TvConsentDeadline, is TvLaunchDeadline, is TvEffectDeadline -> return handleDeadline(event)
+            is TvConsentDeadline, is TvLaunchDeadline, is TvEffectDeadline, is TvEndingDeadline -> return handleDeadline(event)
         }
     }
     private fun eventOwnsHandle(event: TvEvent): Boolean {
