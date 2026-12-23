@@ -323,26 +323,38 @@ internal class TvLinkReceiverSessionPort(
         }
     }
 
-    /** UI callbacks. Routed to the session whose host owns [requestId]; run on the IO owner. */
-    fun promptRendered(requestId: String, resumed: Boolean) =
-        routePrompt(requestId) { it.host.onPromptRendered(requestId, resumed) }
+    /**
+     * UI callbacks. Bound to the exact [TvLinkOwnedPrompt] (request + session token + generation) the
+     * UI rendered; a different session's prompt with the same request id is never touched. Returns
+     * false when no live session still owns exactly that prompt, or the IO owner rejected the work.
+     */
+    fun promptRendered(owner: TvLinkOwnedPrompt, resumed: Boolean): Boolean =
+        routePrompt(owner, "promptRendered") { it.host.onPromptRendered(owner.requestId, resumed) }
 
-    fun tvOk(requestId: String) = routePrompt(requestId) { it.host.onTvOk(requestId) }
+    fun tvOk(owner: TvLinkOwnedPrompt): Boolean =
+        routePrompt(owner, "tvOk") { it.host.onTvOk(owner.requestId) }
 
-    fun tvCancel(requestId: String) = routePrompt(requestId) { it.host.onTvCancel(requestId) }
+    fun tvCancel(owner: TvLinkOwnedPrompt): Boolean =
+        routePrompt(owner, "tvCancel") { it.host.onTvCancel(owner.requestId) }
 
-    private fun routePrompt(requestId: String, action: (SessionState) -> Unit) {
+    private fun routePrompt(owner: TvLinkOwnedPrompt, operation: String, action: (SessionState) -> Unit): Boolean {
         val target = synchronized(lock) {
-            sessions.values.firstOrNull { it.host.currentPrompt()?.requestId == requestId }
-        } ?: return
+            sessions.values.firstOrNull { it.host.prompt.value.isSameOwner(owner) }
+        } ?: return false
+        // Re-check on the IO owner so a prompt replaced meanwhile is not acted on.
         ioExecutor.execute {
             try {
-                action(target)
-            } catch (_: Exception) {
-                // Session may have closed.
+                if (target.host.prompt.value.isSameOwner(owner)) action(target)
+            } catch (error: Exception) {
+                logHostFailure(operation, error)
             }
         }
+        return true
     }
+
+    private fun TvLinkOwnedPrompt?.isSameOwner(owner: TvLinkOwnedPrompt): Boolean =
+        this != null && requestId == owner.requestId &&
+            sessionToken == owner.sessionToken && sessionGeneration == owner.sessionGeneration
 
     /** Test hook: drive pending consent deadlines deterministically on the IO owner. */
     fun checkTimeouts(nowMillis: Long) {

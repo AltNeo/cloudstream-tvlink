@@ -73,9 +73,10 @@ class TvLinkHandoffHostTest {
         val ran = CopyOnWriteArrayList<Pair<String, Thread>>()
         val latch = CountDownLatch(3)
         val executor = Executors.newSingleThreadExecutor { Thread(it, "test-io-owner") }
-        val port = ExecutorConsentPort(
+        val port = ExecutorConsentPort<String>(
             state = MutableStateFlow(ProfileBindingConsentUiState.Prompt(tvPrompt)),
             executor = executor,
+            ownerOf = { it },
             onRendered = { id, resumed -> ran += "rendered:$id:$resumed" to Thread.currentThread(); latch.countDown() },
             onAllow = { id -> ran += "allow:$id" to Thread.currentThread(); latch.countDown() },
             onCancel = { id -> ran += "cancel:$id" to Thread.currentThread(); latch.countDown() },
@@ -89,24 +90,89 @@ class TvLinkHandoffHostTest {
         assertTrue(ran.all { it.second !== callerThread && it.second.name == "test-io-owner" })
     }
 
+    private fun <T> withLog(block: (MutableList<String>) -> T): T {
+        val lines = CopyOnWriteArrayList<String>()
+        val old = TvLinkLog.sink
+        TvLinkLog.sink = { lines += it }
+        try { return block(lines) } finally { TvLinkLog.sink = old }
+    }
+
+    private val promptState = MutableStateFlow<ProfileBindingConsentUiState>(ProfileBindingConsentUiState.Prompt(tvPrompt))
+
     @Test
-    fun consent_port_swallows_runtime_failures_and_closed_executor() {
+    fun executor_rejection_logs_safely_dismisses_and_cleans_up_exact_owner() = withLog { log ->
         val closed = Executors.newSingleThreadExecutor().also { it.shutdown() }
-        val port = ExecutorConsentPort(
-            state = MutableStateFlow(ProfileBindingConsentUiState.Idle),
-            executor = closed,
-            onAllow = { error("boom") },
-            onCancel = { error("boom") },
+        val cleaned = CopyOnWriteArrayList<String>()
+        val port = ExecutorConsentPort<String>(
+            state = promptState, executor = closed, ownerOf = { it },
+            onAllow = { }, onCancel = { },
+            onFailed = { owner, op -> cleaned += "$owner:$op" },
         )
+        assertTrue(port.visible(promptState.value) is ProfileBindingConsentUiState.Prompt)
         port.allow("req-1") // must not throw
-        port.cancel("req-1")
-        val direct = ExecutorConsentPort(
-            state = MutableStateFlow(ProfileBindingConsentUiState.Idle),
-            executor = { it.run() },
-            onAllow = { error("boom") },
-            onCancel = { error("boom") },
+        assertEquals(listOf("req-1:allow"), cleaned)
+        assertEquals(ProfileBindingConsentUiState.Idle, port.visible(promptState.value))
+        assertEquals(1, port.revision.value)
+        assertEquals(listOf("consent-host op=allow error=RejectedExecutionException"), log)
+        assertTrue(log.none { it.contains("req-1") })
+    }
+
+    @Test
+    fun runtime_failure_logs_class_only_no_message_and_dismisses() = withLog { log ->
+        val port = ExecutorConsentPort<String>(
+            state = promptState, executor = { it.run() }, ownerOf = { it },
+            onAllow = { throw IllegalStateException("secret-payload req-1") }, onCancel = { },
         )
-        direct.allow("req-1")
+        port.allow("req-1")
+        assertEquals(ProfileBindingConsentUiState.Idle, port.visible(promptState.value))
+        assertEquals(listOf("consent-host op=allow error=IllegalStateException"), log)
+        assertTrue(log.none { it.contains("secret") || it.contains("req-1") })
+    }
+
+    @Test
+    fun failing_cleanup_is_logged_and_never_throws() = withLog { log ->
+        val port = ExecutorConsentPort<String>(
+            state = promptState, executor = { it.run() }, ownerOf = { it },
+            onAllow = { error("x") }, onCancel = { },
+            onFailed = { _, _ -> throw UnsupportedOperationException("nope") },
+        )
+        port.allow("req-1")
+        assertEquals(
+            listOf("consent-host op=allow error=IllegalStateException", "consent-host op=allow-cleanup error=UnsupportedOperationException"),
+            log,
+        )
+    }
+
+    @Test
+    fun prompt_collision_same_request_id_other_owner_is_not_dismissed_or_acted_on() = withLog { _ ->
+        data class Owner(val token: String, val generation: Long)
+        var current = Owner("tokA", 1)
+        val acted = CopyOnWriteArrayList<Owner>()
+        val port = ExecutorConsentPort<Owner>(
+            state = promptState, executor = { it.run() }, ownerOf = { current },
+            onAllow = { acted += it; error("boom") }, onCancel = { acted += it },
+        )
+        port.allow("req-1") // session A fails -> A dismissed
+        assertEquals(ProfileBindingConsentUiState.Idle, port.visible(promptState.value))
+        current = Owner("tokB", 2) // a different session shows the same request id
+        assertTrue(port.visible(promptState.value) is ProfileBindingConsentUiState.Prompt)
+        port.cancel("req-1")
+        assertEquals(listOf(Owner("tokA", 1), Owner("tokB", 2)), acted)
+        current = Owner("tokA", 3) // same token, new generation is also a distinct owner
+        assertTrue(port.visible(promptState.value) is ProfileBindingConsentUiState.Prompt)
+    }
+
+    @Test
+    fun stale_callback_without_current_owner_is_dropped_silently() = withLog { log ->
+        val acted = CopyOnWriteArrayList<String>()
+        val port = ExecutorConsentPort<String>(
+            state = promptState, executor = { it.run() }, ownerOf = { null },
+            onAllow = { acted += it }, onCancel = { acted += it },
+        )
+        port.allow("req-1"); port.cancel("req-1"); port.promptRendered("req-1", true)
+        assertTrue(acted.isEmpty())
+        assertTrue(log.isEmpty())
+        assertEquals(0, port.revision.value)
     }
 
     @Test

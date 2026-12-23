@@ -48,38 +48,89 @@ import kotlinx.coroutines.launch
 
 /* ---------- Pure, unit-tested rules ---------- */
 
+/** Safe diagnostic for a swallowed runtime/executor failure: operation name and exception class only. */
+internal fun logHostFailure(operation: String, error: Throwable) {
+    TvLinkLog.log("consent-host op=$operation error=${error.javaClass.simpleName}")
+}
+
 /** What the consent layer talks to. Calls may arrive on main; implementations never block it. */
 internal interface ConsentUiPort {
     val state: StateFlow<ProfileBindingConsentUiState>
+
+    /** Bumps whenever a prompt was terminally dismissed locally after a failure. */
+    val revision: StateFlow<Int>
+
+    /** [state] with locally failed (dismissed) prompts replaced by Idle. */
+    fun visible(raw: ProfileBindingConsentUiState): ProfileBindingConsentUiState
     fun promptRendered(requestId: String, resumed: Boolean)
     fun allow(requestId: String)
     fun cancel(requestId: String)
 }
 
-/** Queues every callback on [executor] (the runtime IO owner), so no disk or socket work runs on main. */
-internal class ExecutorConsentPort(
+/**
+ * Queues every callback on [executor] (the runtime IO owner), so no disk or socket work runs on main.
+ *
+ * Each callback is bound to the exact owner [O] captured by [ownerOf] when the user acted (for TV this is
+ * the whole [TvLinkOwnedPrompt]: request + session token + generation). A request id with no current owner
+ * is stale and dropped. An executor rejection or runtime exception is logged safely (operation + class),
+ * the exact owner is dismissed locally so no prompt stays pending, and [onFailed] runs for runtime cleanup.
+ */
+internal class ExecutorConsentPort<O : Any>(
     override val state: StateFlow<ProfileBindingConsentUiState>,
     private val executor: Executor,
-    private val onRendered: (requestId: String, resumed: Boolean) -> Unit = { _, _ -> },
-    private val onAllow: (requestId: String) -> Unit,
-    private val onCancel: (requestId: String) -> Unit,
+    private val ownerOf: (requestId: String) -> O?,
+    private val onRendered: (owner: O, resumed: Boolean) -> Unit = { _, _ -> },
+    private val onAllow: (owner: O) -> Unit,
+    private val onCancel: (owner: O) -> Unit,
+    private val onFailed: (owner: O, operation: String) -> Unit = { _, _ -> },
 ) : ConsentUiPort {
-    override fun promptRendered(requestId: String, resumed: Boolean) = queue { onRendered(requestId, resumed) }
-    override fun allow(requestId: String) = queue { onAllow(requestId) }
-    override fun cancel(requestId: String) = queue { onCancel(requestId) }
+    private val dismissed = java.util.Collections.synchronizedSet(LinkedHashSet<O>())
+    private val mutableRevision = MutableStateFlow(0)
+    override val revision: StateFlow<Int> = mutableRevision
 
-    private fun queue(action: () -> Unit) {
+    override fun visible(raw: ProfileBindingConsentUiState): ProfileBindingConsentUiState {
+        val prompt = (raw as? ProfileBindingConsentUiState.Prompt)?.prompt ?: return raw
+        val owner = ownerOf(prompt.requestId) ?: return raw
+        return if (dismissed.contains(owner)) ProfileBindingConsentUiState.Idle else raw
+    }
+
+    override fun promptRendered(requestId: String, resumed: Boolean) =
+        queue("promptRendered", requestId) { onRendered(it, resumed) }
+
+    override fun allow(requestId: String) = queue("allow", requestId) { onAllow(it) }
+    override fun cancel(requestId: String) = queue("cancel", requestId) { onCancel(it) }
+
+    private fun queue(operation: String, requestId: String, action: (O) -> Unit) {
+        val owner = ownerOf(requestId) ?: return // stale: prompt already replaced or gone
         try {
             executor.execute {
                 try {
-                    action()
-                } catch (_: Throwable) {
-                    // A closed session must not crash the owner thread.
+                    action(owner)
+                } catch (error: Throwable) {
+                    fail(owner, operation, error)
                 }
             }
-        } catch (_: Throwable) {
-            // Executor shut down with the runtime.
+        } catch (error: Throwable) {
+            fail(owner, operation, error)
         }
+    }
+
+    private fun fail(owner: O, operation: String, error: Throwable) {
+        logHostFailure(operation, error)
+        synchronized(dismissed) {
+            dismissed.add(owner)
+            while (dismissed.size > MAX_DISMISSED) dismissed.remove(dismissed.first())
+        }
+        mutableRevision.value = mutableRevision.value + 1
+        try {
+            onFailed(owner, operation)
+        } catch (cleanup: Throwable) {
+            logHostFailure("$operation-cleanup", cleanup)
+        }
+    }
+
+    private companion object {
+        const val MAX_DISMISSED = 8
     }
 }
 
@@ -155,7 +206,9 @@ internal fun TvLinkHandoffHostContent(
         onDispose { activity.lifecycle.removeObserver(observer) }
     }
     val port = if (role == TvLinkUiRole.TV) tvConsent else phone?.consent
-    val consentState by (port?.state ?: IDLE_STATE).collectAsState()
+    val rawState by (port?.state ?: IDLE_STATE).collectAsState()
+    val revision by (port?.revision ?: IDLE_REVISION).collectAsState()
+    val consentState = remember(rawState, revision, port) { port?.visible(rawState) ?: rawState }
     val uiRole = if (role == TvLinkUiRole.TV) BindingConsentRole.TV else BindingConsentRole.PHONE
     val eligible = if (role == TvLinkUiRole.TV) TvLink.consentUiEligible(activity) else resumed
     val prompt = consentPromptToShow(consentState, uiRole, resumed, eligible)
@@ -197,6 +250,7 @@ private fun ConsentLayer(prompt: BindingConsentPrompt, port: ConsentUiPort, resu
 
 private val IDLE_STATE: StateFlow<ProfileBindingConsentUiState> =
     MutableStateFlow(ProfileBindingConsentUiState.Idle)
+private val IDLE_REVISION: StateFlow<Int> = MutableStateFlow(0)
 
 /* ---------- Attach / lifecycle ---------- */
 
@@ -220,9 +274,15 @@ internal object TvLinkHandoffHost {
             state = TvLinkReceiverBridge.consentState,
             // The receiver session port queues these on its own IO owner; this hop is a no-op.
             executor = Executor { it.run() },
-            onRendered = { id, resumed -> TvLink.tvConsentActions()?.promptRendered(id, resumed) },
-            onAllow = { id -> TvLink.tvConsentActions()?.tvOk(id) },
-            onCancel = { id -> TvLink.tvConsentActions()?.tvCancel(id) },
+            // Exact identity: request + session token + generation of the prompt on screen.
+            ownerOf = { id -> TvLink.receiverConsentPrompt?.value?.takeIf { it.requestId == id } },
+            onRendered = { owner, resumed -> TvLink.tvConsentActions()?.promptRendered(owner, resumed) },
+            onAllow = { owner -> TvLink.tvConsentActions()?.tvOk(owner) },
+            onCancel = { owner -> TvLink.tvConsentActions()?.tvCancel(owner) },
+            // Allow/Cancel could not run: best-effort cancel of the exact owner so the runtime does not wait.
+            onFailed = { owner, op ->
+                if (op != "cancel") TvLink.tvConsentActions()?.tvCancel(owner)
+            },
         )
     }
 
@@ -286,7 +346,8 @@ internal object TvLinkHandoffHost {
         appScope.launch {
             val backend = try {
                 TvLink.awaitHandoffBackend()
-            } catch (_: Throwable) {
+            } catch (error: Throwable) {
+                logHostFailure("awaitHandoffBackend", error)
                 return@launch // runtime failed to initialize: no Send to TV
             }
             val controller = SendToTvController(backend, appScope, ::playHereLocally)
@@ -296,8 +357,14 @@ internal object TvLinkHandoffHost {
                 ExecutorConsentPort(
                     state = b.consentState,
                     executor = consentExecutor,
+                    ownerOf = { id -> id.takeIf { b.consentState.value.pendingRequestId() == it } },
                     onAllow = { id -> b.onPhoneAllow(id) },
                     onCancel = { id -> b.onPhoneCancel(id) },
+                    // Consent could not complete: cancel it on the IO scope and clear any Sending card.
+                    onFailed = { id, op ->
+                        if (op != "cancel") TvLink.queuePhoneConsentCancel(id)
+                        appScope.launch { controller.clear() }
+                    },
                 )
             }
             phonePartsFlow.value = PhoneHandoffParts(controller, consent)
@@ -326,8 +393,12 @@ internal object TvLinkHandoffHost {
                 ),
                 NavOptions.Builder().setPopUpTo(R.id.navigation_player, inclusive = true, saveState = false).build(),
             )
-        } catch (_: Exception) {
-            // Navigation can fail if the host is going away; the user can tap Send to TV again.
+        } catch (error: Exception) {
+            logHostFailure("playHere", error) // host going away; the user can tap Send to TV again
         }
     }
 }
+
+/** Request id of the pending Prompt, if any. */
+internal fun ProfileBindingConsentUiState.pendingRequestId(): String? =
+    (this as? ProfileBindingConsentUiState.Prompt)?.prompt?.requestId
