@@ -1,18 +1,21 @@
 # T01 · Phase 0 phone-to-TV pairing
 
-Status: in progress. Merge gate BLOCKED at `885c2b071` after two targeted-QA attempts (HOME-path bug, Director escalation). Phase 0 is incomplete; no real-TV exit acceptance.
+Status: in progress. Merge gate BLOCKED at `7b98e2b6e`: the final HOME-path escalation FAILED and the Director's last attempt is exhausted. Feature not merged into any integration target and not pushed. Phase 0 is incomplete; no real-TV exit acceptance.
 
-## Current evidence (feature `885c2b071`, targeted QA)
+## Current evidence (feature `7b98e2b6e`, final HOME QA)
 
-- Build and tests: 233 unit tests pass (app 177, lanlink 56). Normal and ARM-only (`armeabi-v7a`) `assemble` pass.
-- Device: correct artifacts installed; app data preserved.
-- Pass on TV: re-pair with the same phone and pair a new phone both succeed. Paired phone appears in the list as primary, and another phone is visible. DPAD focus passes.
-- Pass on phone: relaunch and forget.
-- Pass on cold selector: service absent, fence passes. selectDefault auto-ready passes.
-- **Open bug (Director escalation):** remote HOME path. Steps: from TV Link, press HOME, reopen the CloudStream tile. Existing Settings resumes directly. The selector is never visible, no TvLinkService runs, and the phone is not Ready after 7 s. One extra BACK → Main Settings starts the service and reconnects. Timebox: 2 attempts exhausted. Parked.
-- Not run: PIN profile device check (no profiles altered).
-- Parked: real LAN address change, instrumentation (`TvLinkPairingScreenTest`, `SettingsEntryTest`), API 23 component heap.
-- Reboot PASS from earlier stands. No second reboot. Storage and identity unchanged.
+- Build and tests: 238 unit tests pass (app 182 fresh; lanlink 56 unchanged, pass). Normal and ARM-only (`armeabi-v7a`) `assemble` pass. Installed hashes verified. App data, identity and trust unchanged.
+- Pass on TV: cold selector, fence, and quick pair. TV paired with phone, visible in list as primary, DPAD focus passes.
+- **FAIL (required): TV Link → HOME → CloudStream tile.** Existing Settings resumes directly. The selector is not visible and no TvLinkService runs. The phone stays Connecting after about 15 s.
+- Not run: main and normal Settings matrix, stopped after the required failure.
+- Prior PASS, retained: reboot (no second reboot) and simulated endpoint change at `b2ea9db0e`.
+- Parked: real LAN address change, instrumentation (`TvLinkPairingScreenTest`, `SettingsEntryTest`), API 23 component heap, PIN profile device check (not run).
+
+## Superseded evidence (`885c2b071`, historical)
+
+- 233 unit tests (app 177, lanlink 56) passed; normal and ARM `assemble` passed.
+- TV re-pair, new pair, list, and DPAD focus passed. Phone relaunch and forget passed. Cold selector and selectDefault auto-ready passed.
+- HOME path bug open after 2 attempts. Superseded by the `7b98e2b6e` FAIL above.
 
 ## Superseded evidence (`b2ea9db0e`, historical)
 
