@@ -143,6 +143,8 @@ class TvLinkProfileConsent(
         onApproved: (String) -> Unit,
     ): Boolean = synchronized(lock) {
         if (role != ProfileConsentRole.PHONE) return false
+        // A second start while an operation is active is rejected; first op state stays intact.
+        if (phonePending != null) return false
         if (phoneProfile.locked || session.localProfile?.locked == true) {
             mutableState.value = ProfileBindingConsentUiState.Status(BindingConsentText.PIN_LOCKED, requestId)
             return false

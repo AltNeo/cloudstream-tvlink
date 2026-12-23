@@ -14,7 +14,6 @@ import com.lagradost.cloudstream3.lanlink.wire.WireLinkType
 import com.lagradost.cloudstream3.lanlink.wire.WireMediaType
 import com.lagradost.cloudstream3.lanlink.wire.WireSub
 import com.lagradost.cloudstream3.lanlink.wire.WireWatchState
-import com.lagradost.cloudstream3.tvlink.ReceiverHandoffSession
 import com.lagradost.cloudstream3.tvlink.TvLaunchCaller
 import com.lagradost.cloudstream3.tvlink.TvLaunchHostKind
 import com.lagradost.cloudstream3.tvlink.TvLaunchHostPort

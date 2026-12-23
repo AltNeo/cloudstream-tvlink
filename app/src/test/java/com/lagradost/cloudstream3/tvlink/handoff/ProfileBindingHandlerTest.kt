@@ -163,7 +163,23 @@ class ProfileBindingHandlerTest {
         assertTrue(fx.handler.onTvOk("request-1", context))
         assertNull(fx.store.bindingFor("phone-1"))
 
-        // Next quote always uses a fresh generated id and invalidates the old prompt/request.
+        // A second Offer while request-1 is still active is rejected explicitly for its own id
+        // and never replaces the active request/prompt or consumes a fresh binding id.
+        assertFalse(fx.handler.onOffer(offer("request-2"), context))
+        assertEquals(listOf(id1), fx.transport.quotes.map { it.bindingId })
+        assertEquals(listOf(ProfileBindingDecision("request-2", approved = false)), fx.transport.decisions)
+        assertEquals("request-1", fx.handler.activeRequestId)
+        assertTrue(fx.handler.hasVisiblePrompt)
+        assertEquals("request-1", fx.prompts.last()?.requestId)
+
+        // Ending the first op locally lets a later send get the next fresh random id.
+        assertTrue(fx.handler.checkTimeout(61_000L))
+        assertNull(fx.handler.activeRequestId)
+        assertNull(fx.store.bindingFor("phone-1"))
+        assertFalse(fx.handler.onPhoneDecision(
+            ProfileBindingDecision("request-1", approved = true, bindingId = id1),
+            context,
+        ))
         assertTrue(fx.handler.onOffer(offer("request-2"), context))
         assertEquals(id2, fx.transport.quotes.last().bindingId)
         assertTrue(fx.prompts.last()!!.requestId == "request-2")
@@ -172,6 +188,48 @@ class ProfileBindingHandlerTest {
             context,
         ))
         assertNull(fx.store.bindingFor("phone-1"))
+    }
+
+    @Test
+    fun tv_handler_two_peers_with_colliding_ids_stay_fenced_and_distinct() {
+        // Same requestId + same bindingId on two authenticated peer sessions never cross-control.
+        val fx = fixture(ids = listOf(id1))
+        val contextA = session(peer = "phone-a")
+        val contextB = session(peer = "phone-b")
+        assertTrue(fx.handler.onOffer(offer("collide"), contextA))
+        assertTrue(fx.handler.onTvPromptVisible("collide"))
+        assertEquals(id1, fx.transport.quotes.single().bindingId)
+
+        // Second Offer with colliding id from another peer is rejected without replacing peer A.
+        assertFalse(fx.handler.onOffer(offer("collide-b"), contextB))
+        assertEquals(listOf(ProfileBindingDecision("collide-b", approved = false)), fx.transport.decisions)
+        assertEquals("collide", fx.handler.activeRequestId)
+
+        // A cross-peer decision/ok cannot approve the active peer-A prompt or store peer-B.
+        assertFalse(fx.handler.onPhoneDecision(
+            ProfileBindingDecision("collide", approved = true, bindingId = id1),
+            contextB,
+        ))
+        assertNull(fx.store.bindingFor("phone-a"))
+        assertNull(fx.store.bindingFor("phone-b"))
+        assertNull(fx.handler.activeRequestId)
+
+        // Peer A completes independently; peer B's same id cannot reuse peer A's durable binding.
+        assertTrue(fx.handler.onOffer(offer("collide"), contextA))
+        assertEquals(id1, fx.transport.quotes.last().bindingId)
+        assertTrue(fx.handler.onTvPromptVisible("collide"))
+        assertTrue(fx.handler.onTvOk("collide", contextA))
+        assertTrue(fx.handler.onPhoneDecision(
+            ProfileBindingDecision("collide", approved = true, bindingId = id1),
+            contextA,
+        ))
+        assertEquals(id1, fx.store.bindingFor("phone-a")?.bindingId)
+        assertNull(fx.store.bindingFor("phone-b"))
+        assertTrue(fx.handler.onOffer(offer("collide"), contextB))
+        assertNull(fx.store.bindingFor("phone-b"))
+        assertTrue(fx.handler.onTvPromptVisible("collide"))
+        assertEquals("collide", fx.handler.activeRequestId)
+        assertNull(fx.store.bindingFor("phone-b"))
     }
 
     @Test

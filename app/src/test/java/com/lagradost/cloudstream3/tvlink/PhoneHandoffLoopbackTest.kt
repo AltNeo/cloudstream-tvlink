@@ -27,10 +27,10 @@ import com.lagradost.cloudstream3.tvlink.handoff.ProviderCapabilityLookup
 import com.lagradost.cloudstream3.tvlink.handoff.RemoteLinkGenerator
 import com.lagradost.cloudstream3.tvlink.handoff.SendToTvRequest
 import com.lagradost.cloudstream3.tvlink.handoff.TvHandoffStatus
-import com.lagradost.cloudstream3.tvlink.handoff.TvLaunchCaller
-import com.lagradost.cloudstream3.tvlink.handoff.TvLaunchHostKind
-import com.lagradost.cloudstream3.tvlink.handoff.TvLaunchHostPort
-import com.lagradost.cloudstream3.tvlink.handoff.TvLaunchHostSnapshot
+import com.lagradost.cloudstream3.tvlink.TvLaunchCaller
+import com.lagradost.cloudstream3.tvlink.TvLaunchHostKind
+import com.lagradost.cloudstream3.tvlink.TvLaunchHostPort
+import com.lagradost.cloudstream3.tvlink.TvLaunchHostSnapshot
 import com.lagradost.cloudstream3.tvlink.handoff.TvLauncher
 import com.lagradost.cloudstream3.tvlink.handoff.TvLinkPhoneHandoff
 import com.lagradost.cloudstream3.tvlink.handoff.TvTarget

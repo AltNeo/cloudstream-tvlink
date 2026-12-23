@@ -10,7 +10,9 @@ import com.lagradost.cloudstream3.lanlink.session.PinnedIkReconnect
 import com.lagradost.cloudstream3.lanlink.transport.InboundEnd
 import com.lagradost.cloudstream3.lanlink.wire.Handoff
 import com.lagradost.cloudstream3.lanlink.wire.HandoffState
+import com.lagradost.cloudstream3.lanlink.wire.HandoffReason
 import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
+import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingRef
 import com.lagradost.cloudstream3.lanlink.wire.WireAudio
 import com.lagradost.cloudstream3.lanlink.wire.WireCodec
@@ -25,13 +27,14 @@ import com.lagradost.cloudstream3.lanlink.wire.WireWatchState
 import com.lagradost.cloudstream3.tvlink.handoff.HeaderCachePort
 import com.lagradost.cloudstream3.tvlink.handoff.HeaderCacheWriter
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBinding
+import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingStore
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileSnapshot
 import com.lagradost.cloudstream3.tvlink.handoff.ReceiverHandoffHandler
 import com.lagradost.cloudstream3.tvlink.handoff.RemoteLinkGenerator
-import com.lagradost.cloudstream3.tvlink.handoff.TvLaunchCaller
-import com.lagradost.cloudstream3.tvlink.handoff.TvLaunchHostKind
-import com.lagradost.cloudstream3.tvlink.handoff.TvLaunchHostPort
-import com.lagradost.cloudstream3.tvlink.handoff.TvLaunchHostSnapshot
+import com.lagradost.cloudstream3.tvlink.TvLaunchCaller
+import com.lagradost.cloudstream3.tvlink.TvLaunchHostKind
+import com.lagradost.cloudstream3.tvlink.TvLaunchHostPort
+import com.lagradost.cloudstream3.tvlink.TvLaunchHostSnapshot
 import com.lagradost.cloudstream3.tvlink.handoff.TvLauncher
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import java.io.File
@@ -46,6 +49,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -371,6 +375,113 @@ class HandoffSessionRuntimeTest {
                 assertEquals(0, harness.host.navigations.get())
                 assertTrue(harness.cache.entries.isEmpty())
             }
+        }
+    }
+
+    @Test
+    fun actual_receiver_path_rejects_second_handoff_busy_and_preserves_first() {
+        val dir = folder.newFolder()
+        val store = ProfileBindingStore(File(dir, "bindings"))
+        assertTrue(
+            store.recordApprovedBinding(
+                authenticatedPeerId = peerId,
+                requestId = "seed-request",
+                bindingId = bindingId,
+                phoneProfile = ProfileSnapshot(2, "Phone Profile"),
+                tvProfile = ProfileSnapshot(4, "Living Room Profile"),
+                phoneDecision = ProfileBindingDecision("seed-request", true, bindingId),
+                tvDecision = ProfileBindingDecision("seed-request", true, bindingId),
+            ),
+        )
+        val cache = FakeCachePort()
+        val enteredCache = CountDownLatch(1)
+        val releaseCache = CountDownLatch(1)
+        cache.onWrite = {
+            enteredCache.countDown()
+            releaseCache.await(5, TimeUnit.SECONDS)
+            Unit
+        }
+        val host = FakeHostPort(
+            TvLaunchHostSnapshot(
+                kind = TvLaunchHostKind.MAIN,
+                instance = Any(),
+                profile = ProfileSnapshot(4, "Living Room Profile"),
+                authorization = Any(),
+                caller = TvLaunchCaller(peerId, hasPlayGrant = true),
+            ),
+        )
+        val launcher = TvLauncher(
+            hostPort = host,
+            bindingLookup = { requested -> store.bindingFor(requested) },
+            headerCacheWriter = HeaderCacheWriter(
+                cachePort = cache,
+                ioDispatcher = Dispatchers.Unconfined,
+                nowMillis = { 1L },
+            ),
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+        val statuses = java.util.concurrent.CopyOnWriteArrayList<HandoffStatus>()
+        val session = ReceiverSessionTransport(
+            canonicalSession = Any(),
+            authenticatedPeerId = peerId,
+            sessionToken = "token-1",
+            sessionGeneration = 1L,
+            sendEnvelope = { envelope ->
+                val decoded = WireCodec.decode(WireCodec.encode(envelope)) as? WireMessage.Known
+                (decoded?.payload as? HandoffStatus)?.let { statuses += it }
+                true
+            },
+            liveCheck = { true },
+            authorizePlayCheck = { true },
+        )
+        val port = TvLinkReceiverSessionPort(
+            store = store,
+            launcher = launcher,
+            contextProvider = { current ->
+                ProfileBindingSessionContext(
+                    authenticatedPeerId = current.authenticatedPeerId,
+                    localDeviceId = "tv-1",
+                    sessionToken = current.sessionToken,
+                    sessionGeneration = current.sessionGeneration,
+                    pinned = true,
+                    authenticated = current.isLive(),
+                    playGranted = current.authorizePlay(),
+                    eligibleLocalHost = true,
+                    localAuthorized = true,
+                    localProfile = ProfileSnapshot(4, "Living Room Profile"),
+                    localDeviceName = "Living Room TV",
+                )
+            },
+            clockMillis = { 1_000L },
+        )
+        try {
+            port.onSessionOpened(session)
+            assertTrue(port.onPayload(session, handoff("first")))
+            assertTrue(enteredCache.await(3, TimeUnit.SECONDS))
+            // Second send while the first launch is active is rejected busy on its own id.
+            assertFalse(port.onPayload(session, handoff("second")))
+            val rejected = statuses.firstOrNull { it.id == "second" }
+            assertEquals(HandoffState.REJECTED, rejected?.state)
+            assertEquals(HandoffReason.busy, rejected?.reason)
+            assertEquals(0, host.navigations.get())
+
+            releaseCache.countDown()
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (System.nanoTime() < deadline) {
+                val firstStarted = statuses.any {
+                    it.id == "first" && it.state == HandoffState.STARTED
+                }
+                if (firstStarted && host.navigations.get() == 1) break
+                Thread.sleep(10)
+            }
+            assertEquals(1, host.navigations.get())
+            assertTrue(statuses.any { it.id == "first" && it.state == HandoffState.RECEIVED })
+            assertTrue(statuses.any { it.id == "first" && it.state == HandoffState.STARTED })
+            assertEquals(1, statuses.count { it.id == "second" && it.state == HandoffState.REJECTED })
+            assertTrue(cache.entries.containsKey("4242"))
+        } finally {
+            releaseCache.countDown()
+            port.close()
         }
     }
 

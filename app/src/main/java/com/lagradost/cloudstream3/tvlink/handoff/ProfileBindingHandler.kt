@@ -6,6 +6,7 @@ import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingOffer
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingQuote
 import com.lagradost.cloudstream3.lanlink.wire.WireFormatException
+import com.lagradost.cloudstream3.tvlink.TvLinkFailureLog
 
 const val PROFILE_CONSENT_TIMEOUT_MS = 60_000L
 const val PROFILE_PLAY_START_TIMEOUT_MS = 10_000L
@@ -163,6 +164,24 @@ class ProfileBindingHandler(
                 locked = false,
             )
             if (!ProfileBindingBounds.isValidProfile(phoneProfile)) return false
+
+            // One active consent op at a time: a second Offer never replaces the first op,
+            // prompt, session or absolute deadline. Reject the second explicitly to the phone
+            // with a decline for its own request id only (never for the active request id).
+            val active = pending
+            if (active != null) {
+                if (offer.requestId != active.requestId) {
+                    try {
+                        transport.sendDecision(
+                            ProfileBindingDecision(offer.requestId, approved = false),
+                        )
+                    } catch (error: Exception) {
+                        // Best effort; the second sender also ends on its own local failure/deadline.
+                        TvLinkFailureLog.log("consent-second-offer", error)
+                    }
+                }
+                return false
+            }
 
             val bindingId = newBindingId()
             if (!HandoffValidation.isValidBindingId(bindingId)) {

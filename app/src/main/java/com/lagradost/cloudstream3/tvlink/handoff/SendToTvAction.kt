@@ -3,6 +3,7 @@ package com.lagradost.cloudstream3.tvlink.handoff
 import android.content.Context
 import com.lagradost.cloudstream3.actions.VideoClickAction
 import com.lagradost.cloudstream3.tvlink.BindingConsentText
+import com.lagradost.cloudstream3.tvlink.TvLinkFailureLog
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.result.LinkLoadingResult
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
@@ -175,6 +176,12 @@ internal class SendToTvController(
 
     /** Called after upstream has resolved every link. Re-reads readiness at this moment. */
     fun begin(request: SendToTvRequest) {
+        // A second send while the first operation is still active is rejected without
+        // invalidating/hiding it: its send job, prompt, session and deadline stay intact.
+        if (currentOp != null && !terminal) {
+            TvLinkLog.log("op=send-busy")
+            return
+        }
         invalidate()
         mutable.value = HandoffUiState()
         currentOp = request.operationId
@@ -243,8 +250,9 @@ internal class SendToTvController(
                 backend.send(target.peerId, request)
             } catch (cancel: CancellationException) {
                 throw cancel // a cancelled send is never a failure
-            } catch (_: Throwable) {
+            } catch (error: Throwable) {
                 // Never surface exception text: it could carry a URL. Ignore if no longer current.
+                TvLinkFailureLog.log("phone-send", error)
                 if (currentOp == op && !terminal) fail(HandoffFailure.NOT_READY, canPlayHere = false)
             }
         }

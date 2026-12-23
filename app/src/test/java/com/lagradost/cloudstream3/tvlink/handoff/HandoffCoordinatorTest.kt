@@ -539,6 +539,15 @@ class HandoffCoordinatorTest {
         assertEquals("No playable links found", HandoffText.reason(HandoffFailure.NO_LINKS))
         assertTrue(transportEmpty.offers.isEmpty())
 
+        // Finish the earlier partial handoff; a second send is busy, not a supersession.
+        val partialHandoff = transport.handoffs.single()
+        assertTrue(
+            backend.onHandoffStatus(
+                HandoffStatus(partialHandoff.id, HandoffState.STARTED),
+                requireNotNull(sessionPort.session),
+            ),
+        )
+
         // TV rejection reasons map to exact phone lines; only profile_mismatch carries detail.
         val rejections = listOf(
             Triple(HandoffReason.not_ready, null, HandoffFailure.NOT_READY to "Open CloudStream on TV"),
@@ -616,7 +625,7 @@ class HandoffCoordinatorTest {
     }
 
     @Test
-    fun coordinator_newer_claim_survives_noncooperative_older_io() {
+    fun second_send_during_active_op_is_rejected_busy_and_preserves_first() {
         val store = newStore()
         seedBinding(store)
         val transport = FakeTransport()
@@ -650,24 +659,34 @@ class HandoffCoordinatorTest {
 
         val oldJob = scope.launch { backend.send(tvId, request("op-old-slow")) }
         assertTrue(enteredOldRead.await(5, TimeUnit.SECONDS))
-        val newJob = scope.launch { backend.send(tvId, request("op-new-fast")) }
-        runBlocking { newJob.join() }
-        assertEquals(1, transport.handoffs.size)
-        assertEquals("op-new-fast", backend.status.value.operationId)
-        assertTrue(backend.status.value.status is TvHandoffStatus.Sending)
+        // Second send while the first is still mapping is rejected busy, not allowed to supersede.
+        runBlocking { backend.send(tvId, request("op-new-fast")) }
+        assertEquals(
+            TvHandoffUpdate(
+                "op-new-fast",
+                TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.BUSY),
+            ),
+            backend.status.value,
+        )
+        assertEquals("TV is busy", HandoffText.reason(HandoffFailure.BUSY))
 
         releaseOldRead.countDown()
         runBlocking { oldJob.join() }
         assertEquals(1, transport.handoffs.size)
-        assertEquals("op-new-fast", backend.status.value.operationId)
+        assertEquals("op-old-slow", backend.status.value.operationId)
         assertTrue(backend.status.value.status is TvHandoffStatus.Sending)
-        assertTrue(backend.onHandoffStatus(HandoffStatus(transport.handoffs.single().id, HandoffState.STARTED), requireNotNull(sessionPort.session)))
-        assertEquals("op-new-fast", backend.status.value.operationId)
+        assertTrue(
+            backend.onHandoffStatus(
+                HandoffStatus(transport.handoffs.single().id, HandoffState.STARTED),
+                requireNotNull(sessionPort.session),
+            ),
+        )
+        assertEquals("op-old-slow", backend.status.value.operationId)
         assertTrue(backend.status.value.status is TvHandoffStatus.Playing)
     }
 
     @Test
-    fun coordinator_supersedes_pending_consent_on_io_not_caller() {
+    fun second_send_during_consent_is_rejected_busy_and_preserves_first_prompt() {
         val store = newStore()
         val transport = FakeTransport()
         val sessionPort = FakeSessionPort(session())
@@ -691,29 +710,39 @@ class HandoffCoordinatorTest {
             )
             backend.updateTargets(listOf(TvTarget(tvId, "Living Room TV", ready = true, playGranted = true)))
 
-            val oldJob = scope.launch { backend.send(tvId, request("op-super-old")) }
+            val firstJob = scope.launch { backend.send(tvId, request("op-super-old")) }
             assertTrue(transport.firstOffer.await(5, TimeUnit.SECONDS))
-            val newJob = scope.launch { backend.send(tvId, request("op-super-new")) }
-            assertTrue(transport.secondOffer.await(5, TimeUnit.SECONDS))
+            val secondJob = scope.launch { backend.send(tvId, request("op-super-new")) }
+            runBlocking { secondJob.join() }
 
-            assertEquals(listOf("request-1", "request-2"), transport.offers.map { it.requestId })
+            assertEquals(listOf("request-1"), transport.offers.map { it.requestId })
+            assertTrue(transport.decisions.isEmpty())
+            val consentState = backend.consentState.value
+            assertTrue(consentState is ProfileBindingConsentUiState.WaitingForQuote)
+            assertEquals(
+                "request-1",
+                (consentState as ProfileBindingConsentUiState.WaitingForQuote).requestId,
+            )
+            assertEquals(
+                TvHandoffUpdate(
+                    "op-super-new",
+                    TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.BUSY),
+                ),
+                backend.status.value,
+            )
+            assertTrue(backend.promptOwner("request-1") != null)
+            assertNull(backend.promptOwner("request-2"))
+            assertTrue(firstJob.isActive)
+            assertEquals("session-token-1", transport.offerBindings.single().session.sessionToken)
+            assertEquals(1L, transport.offerBindings.single().session.sessionGeneration)
+
+            runBlocking { firstJob.cancelAndJoin() }
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (transport.decisions.isEmpty() && System.nanoTime() < deadline) Thread.sleep(10)
             assertEquals(listOf("request-1"), transport.decisions.map { it.requestId })
             assertEquals(listOf(false), transport.decisions.map { it.approved })
             assertEquals(listOf("coordinator-io"), transport.decisionThreads.toList())
             assertFalse(transport.decisionThreads.contains(Thread.currentThread().name))
-            val consentState = backend.consentState.value
-            assertTrue(consentState is ProfileBindingConsentUiState.WaitingForQuote)
-            assertEquals(
-                "request-2",
-                (consentState as ProfileBindingConsentUiState.WaitingForQuote).requestId,
-            )
-            assertEquals("op-super-new", backend.status.value.operationId)
-            assertTrue(backend.status.value.status is TvHandoffStatus.Sending)
-            assertEquals("session-token-1", transport.offerBindings.first().session.sessionToken)
-            assertEquals(1L, transport.offerBindings.first().session.sessionGeneration)
-            runBlocking { oldJob.join() }
-            assertEquals("op-super-new", backend.status.value.operationId)
-            runBlocking { newJob.cancelAndJoin() }
         } finally {
             dispatcher.close()
             executor.shutdownNow()
@@ -721,7 +750,7 @@ class HandoffCoordinatorTest {
     }
 
     @Test
-    fun coordinator_same_id_old_cancel_and_reject_do_not_touch_newer_pending() {
+    fun second_begin_same_id_is_rejected_and_old_tokens_cannot_touch_newer_pending() {
         val store = newStore()
         val transport = FakeTransport()
         val sessionPort = FakeSessionPort(session())
@@ -750,21 +779,27 @@ class HandoffCoordinatorTest {
             capabilities = ProviderCapabilityLookup { ProviderCapabilities() },
             subtitles = emptyList(),
         )
-        val oldToken = coordinator.begin("op-same")
-        val newToken = coordinator.begin("op-same")
-        assertTrue(newToken > oldToken)
+        val firstToken = coordinator.begin("op-same")
+        assertTrue(firstToken > 0L)
+        // A second send with the same id while active is rejected, never superseding.
+        assertEquals(0L, coordinator.begin("op-same"))
+        coordinator.cancelOperation(firstToken, "op-same")
+
+        val token = coordinator.begin("op-same")
+        assertTrue(token > firstToken)
         val job = scope.launch {
-            coordinator.send(newToken, "op-same", tvId, "Living Room TV", mapped, mapped.episode.position)
+            coordinator.send(token, "op-same", tvId, "Living Room TV", mapped, mapped.episode.position)
         }
         assertEquals(1, transport.offers.size)
         assertTrue(coordinator.status.value.status is TvHandoffStatus.Sending)
 
-        coordinator.cancelOperation(oldToken, "op-same")
+        // Old token callbacks remain fenced by exact operation token + id ownership.
+        coordinator.cancelOperation(firstToken, "op-same")
         assertTrue(coordinator.status.value.status is TvHandoffStatus.Sending)
         assertTrue(transport.decisions.isEmpty())
         assertTrue(job.isActive)
 
-        coordinator.reject(oldToken, "op-same", "Living Room TV", HandoffFailure.NOT_READY)
+        coordinator.reject(firstToken, "op-same", "Living Room TV", HandoffFailure.NOT_READY)
         assertEquals("op-same", coordinator.status.value.operationId)
         assertTrue(coordinator.status.value.status is TvHandoffStatus.Sending)
 
@@ -838,22 +873,23 @@ class HandoffCoordinatorTest {
     }
 
     @Test
-    fun dead_handle_after_supersession_is_inert_and_logs_only_operation_name() {
+    fun dead_handle_after_end_is_inert_and_logs_only_operation_name() {
         val logs = ArrayList<String>()
         val old = com.lagradost.cloudstream3.tvlink.TvLinkLog.sink
         com.lagradost.cloudstream3.tvlink.TvLinkLog.sink = { logs += it }
         try {
             var n = 0
-            val (backend, transport, sessionPort) = consenting(ids = { "request-${++n}" })
+            val (backend, transport, _) = consenting(ids = { "request-${++n}" })
             val job1 = scope.launch { backend.send(tvId, request("op-1")) }
-            val first = backend.promptOwner("request-1")
-            val quote1 = ProfileBindingQuote("request-1", 4, "Living Room Profile", "Living Room TV", "Pixel 9", bindingId)
-            assertTrue(backend.onProfileBindingQuote(quote1, requireNotNull(sessionPort.session)))
-            val handle = requireNotNull(first)
-            val job2 = scope.launch { backend.send(tvId, request("op-2")) }
+            val handle = requireNotNull(backend.promptOwner("request-1"))
+            assertTrue(handle.cancel())
             runBlocking { job1.join() }
             assertFalse(handle.allow())
             assertFalse(handle.cancel())
+            assertNull(backend.promptOwner("request-1"))
+
+            // After the first operation ends, a fresh send is accepted with a new request id.
+            val job2 = scope.launch { backend.send(tvId, request("op-2")) }
             assertNotNull(backend.promptOwner("request-2"))
             assertTrue(logs.any { it.contains("dead-handle") })
             assertTrue(logs.none { it.contains("request-") || it.contains("op-1") || it.contains("op-2") })
@@ -862,6 +898,52 @@ class HandoffCoordinatorTest {
         } finally {
             com.lagradost.cloudstream3.tvlink.TvLinkLog.sink = old
         }
+    }
+
+    @Test
+    fun second_send_during_consent_is_rejected_busy_without_resetting_first_deadline() {
+        var now = 1_000L
+        val (backend, transport, sessionPort) = consenting(now = { now })
+        val job = scope.launch { backend.send(tvId, request("op-first")) }
+        val firstOffer = transport.offers.single()
+        assertEquals("request-1", firstOffer.requestId)
+        val handle = requireNotNull(backend.promptOwner("request-1"))
+        now = 50_000L
+        runBlocking { backend.send(tvId, request("op-second")) }
+        assertEquals(
+            TvHandoffUpdate(
+                "op-second",
+                TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.BUSY),
+            ),
+            backend.status.value,
+        )
+        assertEquals(1, transport.offers.size)
+        assertTrue(transport.decisions.isEmpty())
+        val consentState = backend.consentState.value
+        assertTrue(consentState is ProfileBindingConsentUiState.WaitingForQuote)
+        assertEquals(
+            "request-1",
+            (consentState as ProfileBindingConsentUiState.WaitingForQuote).requestId,
+        )
+        assertNotNull(backend.promptOwner("request-1"))
+        assertNull(backend.promptOwner("request-2"))
+
+        // Quote does not reset the 60 s window started by the first Offer at t=1000.
+        val quote = ProfileBindingQuote(
+            "request-1", 4, "Living Room Profile", "Living Room TV", "Pixel 9", bindingId,
+        )
+        assertTrue(backend.onProfileBindingQuote(quote, requireNotNull(sessionPort.session)))
+        assertTrue(backend.consentState.value is ProfileBindingConsentUiState.Prompt)
+        assertTrue(backend.promptOwner("request-1") === handle)
+        assertFalse(backend.checkTimeouts(60_999L))
+        assertTrue(backend.checkTimeouts(61_000L))
+        runBlocking { job.join() }
+        assertEquals("op-first", backend.status.value.operationId)
+        val ended = backend.status.value.status as TvHandoffStatus.CantPlay
+        assertEquals(HandoffFailure.CONSENT_TIMEOUT, ended.failure)
+        assertNull(backend.promptOwner("request-1"))
+        assertEquals(listOf("request-1"), transport.decisions.map { it.requestId })
+        assertTrue(transport.handoffs.isEmpty())
     }
 
     @Test
@@ -922,20 +1004,23 @@ class HandoffCoordinatorTest {
     }
 
     @Test
-    fun stale_start_is_skipped_by_owner_guard_even_if_superseded_after_claim() {
+    fun stale_start_is_skipped_by_owner_guard_after_old_operation_ended() {
         val queued = ArrayList<Runnable>()
         var n = 0
         val (backend, transport, _) = consenting(
             ids = { "request-${++n}" },
             effects = java.util.concurrent.Executor { queued += it },
         )
-        scope.launch { backend.send(tvId, request("op-a")) }
-        scope.launch { backend.send(tvId, request("op-b")) }
+        val job1 = scope.launch { backend.send(tvId, request("op-a")) }
+        runBlocking { job1.cancelAndJoin() }
+        val job2 = scope.launch { backend.send(tvId, request("op-b")) }
         assertTrue(transport.offers.isEmpty())
         queued.toList().forEach { it.run() }
         assertEquals(listOf("request-2"), transport.offers.map { it.requestId })
         assertTrue(transport.decisions.isEmpty())
         assertEquals("op-b", backend.status.value.operationId)
+        assertTrue(backend.status.value.status is TvHandoffStatus.Sending)
+        runBlocking { job2.cancelAndJoin() }
     }
 
     @Test

@@ -10,6 +10,7 @@ import com.lagradost.cloudstream3.lanlink.wire.WireCodec
 import com.lagradost.cloudstream3.tvlink.BindingConsentPrompt
 import com.lagradost.cloudstream3.tvlink.ProfileBindingConsentUiState
 import com.lagradost.cloudstream3.tvlink.ProfileConsentRole
+import com.lagradost.cloudstream3.tvlink.TvLinkFailureLog
 import com.lagradost.cloudstream3.tvlink.TvLinkProfileConsent
 import java.util.Collections
 import kotlinx.coroutines.CancellationException
@@ -93,104 +94,118 @@ internal class TvLinkPhoneHandoff(
     override suspend fun send(peerId: String, request: SendToTvRequest) {
         val operationId = request.operationId
         val tvName = mutableTargets.value.firstOrNull { it.peerId == peerId }?.name ?: "TV"
-        // Claim/invalidate synchronously before any async header-cache or mapper I/O.
+        // Claim synchronously before any async header-cache or mapper I/O. A second send while
+        // an operation is active is rejected busy; the first op/prompt/session/deadline survive.
         val operationToken = coordinator.begin(operationId)
-        withContext(ioDispatcher) {
-            currentCoroutineContext().ensureActive()
-            if (!isSendable(peerId)) {
-                coordinator.reject(
-                    operationToken = operationToken,
-                    operationId = operationId,
-                    tvName = tvName,
-                    failure = HandoffFailure.DISCONNECTED,
-                    canPlayHere = true,
-                )
-                return@withContext
-            }
-
-            val parentId = request.episode.parentId
-            val cachedHeader = try {
-                headerCache.read(parentId.toString())
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (_: Exception) {
-                null
-            }
-            if (cachedHeader == null || cachedHeader.id != parentId) {
-                coordinator.reject(
-                    operationToken = operationToken,
-                    operationId = operationId,
-                    tvName = tvName,
-                    failure = HandoffFailure.NO_LINKS,
-                )
-                return@withContext
-            }
-
-            val mapped = try {
-                WireMapper.map(
-                    header = cachedHeader,
-                    episode = request.episode,
-                    links = request.links,
-                    capabilities = capabilities,
-                    subtitles = request.subtitles,
-                )
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (_: Exception) {
-                coordinator.reject(
-                    operationToken = operationToken,
-                    operationId = operationId,
-                    tvName = tvName,
-                    failure = HandoffFailure.UNSUPPORTED,
-                )
-                return@withContext
-            }
-
-            if (mapped.links.isEmpty()) {
-                val failure = when {
-                    mapped.droppedBySource.values.any {
-                        it.credential > 0 || it.requiresPhone > 0
-                    } -> HandoffFailure.REQUIRES_PHONE
-                    mapped.droppedBySource.values.any { it.unsupported > 0 } ||
-                        mapped.hasOverflow -> HandoffFailure.UNSUPPORTED
-                    else -> HandoffFailure.NO_LINKS
+        if (operationToken <= 0L) {
+            coordinator.rejectBusy(operationId, tvName)
+            return
+        }
+        try {
+            withContext(ioDispatcher) {
+                currentCoroutineContext().ensureActive()
+                if (!isSendable(peerId)) {
+                    coordinator.reject(
+                        operationToken = operationToken,
+                        operationId = operationId,
+                        tvName = tvName,
+                        failure = HandoffFailure.DISCONNECTED,
+                        canPlayHere = true,
+                    )
+                    return@withContext
                 }
-                coordinator.reject(
-                    operationToken = operationToken,
-                    operationId = operationId,
-                    tvName = tvName,
-                    failure = failure,
-                )
-                return@withContext
-            }
-            if (mapped.hasOverflow) {
-                coordinator.reject(
-                    operationToken = operationToken,
-                    operationId = operationId,
-                    tvName = tvName,
-                    failure = HandoffFailure.UNSUPPORTED,
-                )
-                return@withContext
-            }
-            if (!fitsWireBudget(mapped)) {
-                coordinator.reject(
-                    operationToken = operationToken,
-                    operationId = operationId,
-                    tvName = tvName,
-                    failure = HandoffFailure.UNSUPPORTED,
-                )
-                return@withContext
-            }
 
-            currentCoroutineContext().ensureActive()
-            coordinator.send(
-                operationToken = operationToken,
-                operationId = operationId,
-                peerId = peerId,
-                tvName = tvName,
-                mapped = mapped,
-                startPositionMs = mapped.episode.position,
-            )
+                val parentId = request.episode.parentId
+                val cachedHeader = try {
+                    headerCache.read(parentId.toString())
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (error: Exception) {
+                    TvLinkFailureLog.log("handoff-cache-read", error)
+                    null
+                }
+                if (cachedHeader == null || cachedHeader.id != parentId) {
+                    coordinator.reject(
+                        operationToken = operationToken,
+                        operationId = operationId,
+                        tvName = tvName,
+                        failure = HandoffFailure.NO_LINKS,
+                    )
+                    return@withContext
+                }
+
+                val mapped = try {
+                    WireMapper.map(
+                        header = cachedHeader,
+                        episode = request.episode,
+                        links = request.links,
+                        capabilities = capabilities,
+                        subtitles = request.subtitles,
+                    )
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (error: Exception) {
+                    TvLinkFailureLog.log("handoff-map", error)
+                    coordinator.reject(
+                        operationToken = operationToken,
+                        operationId = operationId,
+                        tvName = tvName,
+                        failure = HandoffFailure.UNSUPPORTED,
+                    )
+                    return@withContext
+                }
+
+                if (mapped.links.isEmpty()) {
+                    val failure = when {
+                        mapped.droppedBySource.values.any {
+                            it.credential > 0 || it.requiresPhone > 0
+                        } -> HandoffFailure.REQUIRES_PHONE
+                        mapped.droppedBySource.values.any { it.unsupported > 0 } ||
+                            mapped.hasOverflow -> HandoffFailure.UNSUPPORTED
+                        else -> HandoffFailure.NO_LINKS
+                    }
+                    coordinator.reject(
+                        operationToken = operationToken,
+                        operationId = operationId,
+                        tvName = tvName,
+                        failure = failure,
+                    )
+                    return@withContext
+                }
+                if (mapped.hasOverflow) {
+                    coordinator.reject(
+                        operationToken = operationToken,
+                        operationId = operationId,
+                        tvName = tvName,
+                        failure = HandoffFailure.UNSUPPORTED,
+                    )
+                    return@withContext
+                }
+                if (!fitsWireBudget(mapped)) {
+                    coordinator.reject(
+                        operationToken = operationToken,
+                        operationId = operationId,
+                        tvName = tvName,
+                        failure = HandoffFailure.UNSUPPORTED,
+                    )
+                    return@withContext
+                }
+
+                currentCoroutineContext().ensureActive()
+                coordinator.send(
+                    operationToken = operationToken,
+                    operationId = operationId,
+                    peerId = peerId,
+                    tvName = tvName,
+                    mapped = mapped,
+                    startPositionMs = mapped.episode.position,
+                )
+            }
+        } catch (cancel: CancellationException) {
+            // Cancelled before the coordinator created its pending op: release the claim so a
+            // later send is not rejected busy by a dead operation.
+            coordinator.cancelOperation(operationToken, operationId)
+            throw cancel
         }
     }
 
@@ -222,7 +237,8 @@ internal class TvLinkPhoneHandoff(
             true
         } catch (cancel: CancellationException) {
             throw cancel
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            TvLinkFailureLog.log("handoff-budget", error)
             false
         }
     }

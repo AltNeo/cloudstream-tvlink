@@ -88,7 +88,7 @@ internal class HandoffTransportRouter(
 
 /**
  * Opaque handle to exactly one phone send operation. The UI acts only through it; a handle whose
- * operation ended or was superseded does nothing and logs only an operation name.
+ * operation ended does nothing and logs only an operation name.
  */
 class PhoneOperation internal constructor(private val owner: HandoffCoordinator) {
     fun allow(): Boolean = owner.allowBy(this)
@@ -149,26 +149,35 @@ internal class HandoffCoordinator(
     private var currentOperationId: String? = null
     private var currentOperationToken: Long = 0L
     private var pending: Pending? = null
+    private var operationActive: Boolean = false
 
     /**
      * Claims a new UI operation synchronously before any async I/O. Returns the operation token
-     * that all later map/reject/send/consent callbacks must carry; older tokens can never take
-     * over a newer operation even when their I/O is slow or non-cooperative.
+     * that all later map/reject/send/consent callbacks must carry, or 0 when another operation is
+     * still active. A second send is never allowed to supersede the first: the active operation,
+     * prompt, session and absolute deadline stay untouched.
      */
     fun begin(operationId: String): Long {
-        val old: Pending?
-        val token: Long
         synchronized(lock) {
-            old = pending
-            pending = null
-            old?.completion?.complete(Unit)
+            if (operationActive || pending != null) return 0L
             currentOperationToken += 1L
             currentOperationId = operationId
-            token = currentOperationToken
+            operationActive = true
+            return currentOperationToken
         }
-        // Ordered after any queued start of the old op on the same serial owner.
-        old?.let { enqueueConsentCancel(it) }
-        return token
+    }
+
+    /**
+     * Explicit busy rejection for a second send that arrived while an operation was active.
+     * Publishes a status tagged only with the rejected operation id; the active operation's state,
+     * prompt, session and deadline are untouched.
+     */
+    fun rejectBusy(operationId: String, tvName: String) {
+        val status = TvHandoffStatus.CantPlay(tvName, HandoffFailure.BUSY)
+        synchronized(lock) {
+            if (operationActive && currentOperationId == operationId) return
+            mutableStatus.value = TvHandoffUpdate(operationId, status)
+        }
     }
 
     /** Publishes a pre-send failure tagged with [operationId] if token and operation still match. */
@@ -193,6 +202,7 @@ internal class HandoffCoordinator(
                 pending = null
                 p.completion.complete(Unit)
             }
+            operationActive = false
             mutableStatus.value = TvHandoffUpdate(operationId, status)
         }
     }
@@ -209,8 +219,12 @@ internal class HandoffCoordinator(
         mapped: MappedHandoff,
         startPositionMs: Long?,
     ) {
+        if (operationToken <= 0L) {
+            rejectBusy(operationId, tvName)
+            return
+        }
         synchronized(lock) {
-            if (!isCurrentOperation(operationToken, operationId)) return
+            if (!isCurrentOperation(operationToken, operationId) || !operationActive) return
         }
         val session = sessionPort.currentSession()
         val sessionFailure = validateSession(session, peerId)
@@ -241,7 +255,7 @@ internal class HandoffCoordinator(
             consentDeadlineMs = clockMillis() + consentTimeoutMs,
         )
         synchronized(lock) {
-            if (!isCurrentOperation(operationToken, operationId)) {
+            if (!isCurrentOperation(operationToken, operationId) || !operationActive) {
                 completion.complete(Unit)
                 return
             }
@@ -407,6 +421,7 @@ internal class HandoffCoordinator(
             pending = null
             p.completion.complete(Unit)
             if (isCurrentOperation(p.operationToken, p.operationId)) {
+                operationActive = false
                 mutableStatus.value = TvHandoffUpdate(p.operationId, next)
             }
         }
@@ -424,6 +439,7 @@ internal class HandoffCoordinator(
             if (session != null && sameSession(p.initialSession, session)) return
             pending = null
             p.completion.complete(Unit)
+            operationActive = false
             identityChanged = session == null || !sameSessionIdentity(p.initialSession, session)
             val profile = session?.localProfile
             outcome = when {
@@ -598,6 +614,7 @@ internal class HandoffCoordinator(
             pending = null
             p.completion.complete(Unit)
             if (isCurrentOperation(operationToken, operationId)) {
+                operationActive = false
                 mutableStatus.value = TvHandoffUpdate(operationId, build(p))
             }
             ended = p
@@ -643,16 +660,24 @@ internal class HandoffCoordinator(
     }
 
     internal fun cancelOperation(operationToken: Long, operationId: String) {
-        val cancelled: Pending
+        val cancelled: Pending?
         synchronized(lock) {
-            val p = pending ?: return
-            if (p.operationToken != operationToken || p.operationId != operationId) return
             if (!isCurrentOperation(operationToken, operationId)) return
-            pending = null
-            p.completion.complete(Unit)
-            cancelled = p
+            val p = pending
+            if (p != null && p.operationToken == operationToken && p.operationId == operationId) {
+                pending = null
+                p.completion.complete(Unit)
+                cancelled = p
+                operationActive = false
+            } else if (operationActive) {
+                // Cancellation during mapping/cache before a pending operation exists.
+                cancelled = null
+                operationActive = false
+            } else {
+                return
+            }
         }
-        enqueueConsentCancel(cancelled)
+        cancelled?.let { enqueueConsentCancel(it) }
     }
 
     private fun cancelConsentFor(p: Pending, requestId: String) {

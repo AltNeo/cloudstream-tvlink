@@ -76,6 +76,8 @@ class SendToTvActionTest {
         assertEquals(listOf("peer-a"), backend.sent)
         assertNull(controller.state.value.picker)
         assertEquals(TvHandoffStatus.Sending("Living Room TV"), controller.state.value.status)
+        backend.status.value = TvHandoffUpdate(backend.lastOp, TvHandoffStatus.Playing("Living Room TV"))
+        assertEquals(TvHandoffStatus.Playing("Living Room TV"), controller.state.value.status)
 
         backend.sent.clear()
         backend.targets.value = listOf(tvA, tvB)
@@ -85,6 +87,8 @@ class SendToTvActionTest {
         controller.choose("peer-b")
         assertEquals(listOf("peer-b"), backend.sent)
         assertNull(controller.state.value.picker)
+        backend.status.value = TvHandoffUpdate(backend.lastOp, TvHandoffStatus.Playing("Bedroom TV"))
+        controller.clear()
 
         // One ready plus one unavailable: still direct.
         backend.sent.clear()
@@ -231,22 +235,40 @@ class SendToTvActionTest {
     }
 
     @Test
-    fun overlapping_begin_ignores_old_exception_and_status() {
+    fun second_send_during_active_op_is_rejected_without_hiding_first() {
         backend.targets.value = listOf(tvA)
         val gateA = CompletableDeferred<Unit>()
         backend.gates += gateA
-        backend.ignoreCancel = true
         click()
-        val opA = backend.lastOp
-        backend.gates += CompletableDeferred() // B suspends too
-        click()
-        val opB = backend.lastOp
-        assertTrue(opA != opB)
-        gateA.completeExceptionally(IllegalStateException("late"))
-        backend.status.value = TvHandoffUpdate(opA, TvHandoffStatus.Playing("Living Room TV"))
+        val opA = requireNotNull(backend.lastOp)
+        assertEquals(listOf("peer-a"), backend.sent)
         assertEquals(TvHandoffStatus.Sending("Living Room TV"), controller.state.value.status)
-        backend.status.value = TvHandoffUpdate(opB, TvHandoffStatus.Playing("Living Room TV"))
+
+        // Second tap while active is rejected; first send job/state are not invalidated/hidden.
+        click()
+        assertEquals(listOf("peer-a"), backend.sent)
+        assertEquals(opA, backend.lastOp)
+        assertEquals(TvHandoffStatus.Sending("Living Room TV"), controller.state.value.status)
+
+        // A busy status for the rejected second attempt cannot replace the first card.
+        backend.status.value = TvHandoffUpdate(
+            "second-op",
+            TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.BUSY),
+        )
+        assertEquals(TvHandoffStatus.Sending("Living Room TV"), controller.state.value.status)
+        assertTrue(controller.state.value.visible)
+
+        gateA.complete(Unit)
+        backend.status.value = TvHandoffUpdate(opA, TvHandoffStatus.Playing("Living Room TV"))
         assertEquals(TvHandoffStatus.Playing("Living Room TV"), controller.state.value.status)
+
+        // Once the first op is terminal, a fresh explicit send is accepted.
+        controller.clear()
+        backend.gates += CompletableDeferred()
+        click()
+        val opB = requireNotNull(backend.lastOp)
+        assertTrue(opB != opA)
+        assertEquals(listOf("peer-a", "peer-a"), backend.sent)
     }
 
     @Test
