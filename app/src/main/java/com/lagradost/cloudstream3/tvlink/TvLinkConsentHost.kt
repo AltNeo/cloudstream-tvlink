@@ -542,7 +542,7 @@ internal class TvLinkReceiverSessionPort(
                     }
                 }
             },
-            completed = { settle(it) },
+            completed = { settle(if (acceptedFact.get()) TvNavigationOutcome.ACCEPTED else it) },
             failed = { error ->
                 TvLinkFailureLog.log("tv-nav-effect", error)
                 val tokenState = tokens[effect.navRef]?.state?.get()
