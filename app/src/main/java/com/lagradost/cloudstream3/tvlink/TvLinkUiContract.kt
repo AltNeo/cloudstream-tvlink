@@ -6,6 +6,13 @@ enum class TvLinkUiRole { TV, PHONE }
 enum class TvLinkUiStatus { IDLE, CONNECTING, READY, ERROR }
 enum class TvLinkUiPending { NONE, PAIR, RECONNECT, FORGET }
 
+enum class TvLinkPairingFailure { CANNOT_REACH, CODE_EXPIRED, OTHER }
+
+internal sealed interface TvLinkPairingOutcome {
+    data class Success(val peerId: String) : TvLinkPairingOutcome
+    data class Failed(val failure: TvLinkPairingFailure) : TvLinkPairingOutcome
+}
+
 class TvLinkQrPayload(val value: String) {
     override fun toString(): String = "TvLinkQrPayload(<redacted>)"
 }
@@ -43,7 +50,7 @@ sealed interface TvLinkUiEvent {
     class QrIssueFailed(val generation: Int) : TvLinkUiEvent
     /** Transient input. Keep out of saved state, diagnostics and logs. */
     class SubmitPairUri(val uri: String) : TvLinkUiEvent
-    class PairingFinished(val peerId: String?) : TvLinkUiEvent
+    class PairingFinished(val peerId: String?, val failure: TvLinkPairingFailure? = null) : TvLinkUiEvent
     class RestorePeer(val peerId: String) : TvLinkUiEvent
     class ConnectManual(val address: String) : TvLinkUiEvent
     class ReconnectFinished(val ready: Boolean) : TvLinkUiEvent

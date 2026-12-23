@@ -100,7 +100,13 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
                 state.copy(
                     status = TvLinkUiStatus.ERROR,
                     pending = TvLinkUiPending.NONE,
-                    error = "Pairing failed",
+                    error = when (event.failure) {
+                        TvLinkPairingFailure.CANNOT_REACH ->
+                            "Can't reach TV. Open CloudStream on the TV and try again."
+                        TvLinkPairingFailure.CODE_EXPIRED ->
+                            "QR code expired. Show a new one on the TV and scan again."
+                        TvLinkPairingFailure.OTHER, null -> "Pairing failed. Try again."
+                    },
                 ),
             )
         }

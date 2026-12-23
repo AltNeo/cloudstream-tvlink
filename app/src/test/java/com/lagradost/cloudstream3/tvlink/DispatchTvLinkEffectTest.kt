@@ -52,8 +52,9 @@ class DispatchTvLinkEffectTest {
 
         val expired = RecordingActions()
         expired.pairResult.complete("unexpected")
-        val rejected = dispatchTvLinkEffect(TvLinkUiEffect.PairUri(invite), expired) { 2_000 }
+        val rejected = dispatchTvLinkEffect(TvLinkUiEffect.PairUri(invite), expired) { 602_000 }
         assertNull((rejected as TvLinkUiEvent.PairingFinished).peerId)
+        assertEquals(TvLinkPairingFailure.CODE_EXPIRED, (rejected as TvLinkUiEvent.PairingFinished).failure)
         assertFalse(expired.pairStarted.isCompleted)
     }
 
@@ -78,7 +79,7 @@ class DispatchTvLinkEffectTest {
             override fun parse(value: String, nowMillis: Long): PairingInvite? =
                 DefaultPairingUriCodec.parse(value, nowMillis).also {
                     parsed = it
-                    now = 2_000
+                    now = 602_000
                 }
         }
         val result = dispatchTvLinkEffect(TvLinkUiEffect.PairUri(invite), actions, codec = codec) { now }

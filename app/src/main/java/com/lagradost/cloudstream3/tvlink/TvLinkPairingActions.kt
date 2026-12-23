@@ -12,6 +12,11 @@ internal interface TvLinkPairingActions {
      */
     suspend fun pair(invite: PairingInvite): String?
 
+    /** Typed result for plain phone copy; legacy fakes default to OTHER on null. */
+    suspend fun pairDetailed(invite: PairingInvite): TvLinkPairingOutcome =
+        pair(invite)?.let { TvLinkPairingOutcome.Success(it) }
+            ?: TvLinkPairingOutcome.Failed(TvLinkPairingFailure.OTHER)
+
     /** An address is only an endpoint hint. Return true only after pinned authentication. */
     suspend fun reconnect(peerId: String, endpoint: ManualEndpoint): Boolean
 }

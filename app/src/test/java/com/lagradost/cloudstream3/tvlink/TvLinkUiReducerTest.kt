@@ -45,6 +45,26 @@ class TvLinkUiReducerTest {
     }
 
     @Test
+    fun pairing_failures_map_to_plain_phone_copy() {
+        val pending = DefaultTvLinkUiReducer.reduce(
+            TvLinkUiState(TvLinkUiRole.PHONE),
+            TvLinkUiEvent.SubmitPairUri("cstvlink://pair?fixture"),
+        ).state
+        val unreachable = DefaultTvLinkUiReducer.reduce(
+            pending, TvLinkUiEvent.PairingFinished(null, TvLinkPairingFailure.CANNOT_REACH),
+        ).state
+        assertEquals("Can't reach TV. Open CloudStream on the TV and try again.", unreachable.error)
+        val expired = DefaultTvLinkUiReducer.reduce(
+            pending, TvLinkUiEvent.PairingFinished(null, TvLinkPairingFailure.CODE_EXPIRED),
+        ).state
+        assertEquals("QR code expired. Show a new one on the TV and scan again.", expired.error)
+        val other = DefaultTvLinkUiReducer.reduce(
+            pending, TvLinkUiEvent.PairingFinished(null, TvLinkPairingFailure.OTHER),
+        ).state
+        assertEquals("Pairing failed. Try again.", other.error)
+    }
+
+    @Test
     fun manual_connect_requires_saved_peer() {
         val phone = TvLinkUiState(TvLinkUiRole.PHONE)
         assertFalse(DefaultTvLinkUiReducer.reduce(phone, TvLinkUiEvent.ReconnectFinished(true)).state.status == TvLinkUiStatus.READY)

@@ -319,17 +319,14 @@ internal object TvLink {
             phoneHandoffBackend = wiring.backend
             handoffBackendDeferred.complete(wiring.backend)
         }
-        val foregroundGate = PhoneForegroundGate()
+        val activeController = PhoneHostActiveController(
+            phone = phone,
+            onHostEligible = { phoneHostEligible = it },
+            onDiscoveryActive = { discoveryHints.setActive(it) },
+        )
         fun updateActive(pairedCount: Int) {
             val resumed = foregroundOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
-            phoneHostEligible = resumed
-            discoveryHints.setActive(resumed && pairedCount > 0)
-            phone.setPairedPeerCount(pairedCount)
-            foregroundGate.update(
-                resumed,
-                onResume = { phone.setForeground(true) },
-                onBackground = { phone.setForeground(false) },
-            )
+            activeController.update(pairedCount, resumed)
         }
         foregroundOwner.lifecycle.addObserver(LifecycleEventObserver { _, _ ->
             updateActive(state.pairedPeerCount.value)
@@ -643,49 +640,36 @@ internal object TvLink {
         TvLinkReceiverBridge.requestStop(receiverContext)
     }
 
-    internal class PhoneForegroundGate {
-        private var wasResumed = false
-
-        fun update(resumed: Boolean, onResume: () -> Unit, onBackground: () -> Unit) {
-            if (resumed) {
-                onResume()
-            } else if (wasResumed) {
-                onBackground()
-            }
-            wasResumed = resumed
-        }
-    }
-
-    private class ForegroundOwner : LifecycleOwner {
+    internal class ForegroundOwner : LifecycleOwner {
         override val lifecycle: LifecycleRegistry = LifecycleRegistry.createUnsafe(this).apply {
             currentState = Lifecycle.State.CREATED
         }
-        private val started = HashSet<ComponentActivity>()
-        private val resumedSet = HashSet<ComponentActivity>()
+        private val started = HashSet<Any>()
+        private val resumedSet = HashSet<Any>()
 
-        fun started(activity: ComponentActivity) {
+        fun started(activity: Any) {
             started += activity
             update()
         }
 
-        fun resumed(activity: ComponentActivity) {
+        fun resumed(activity: Any) {
             started += activity
             resumedSet += activity
             update()
         }
 
-        fun paused(activity: ComponentActivity) {
+        fun paused(activity: Any) {
             resumedSet -= activity
             update()
         }
 
-        fun stopped(activity: ComponentActivity) {
+        fun stopped(activity: Any) {
             started -= activity
             resumedSet -= activity
             update()
         }
 
-        fun remove(activity: ComponentActivity) {
+        fun remove(activity: Any) {
             started -= activity
             resumedSet -= activity
             update()
@@ -699,5 +683,26 @@ internal object TvLink {
             }
             if (lifecycle.currentState != target) lifecycle.currentState = target
         }
+    }
+}
+
+/** Shared lifecycle edge wiring used by TvLink.mountRuntime and lifecycle regressions. */
+internal class PhoneHostActiveController(
+    private val phone: TvLinkPhoneRuntime,
+    private val onHostEligible: (Boolean) -> Unit,
+    private val onDiscoveryActive: (Boolean) -> Unit,
+) {
+    private var wasResumed = false
+
+    fun update(pairedCount: Int, resumed: Boolean) {
+        onHostEligible(resumed)
+        onDiscoveryActive(resumed && pairedCount > 0)
+        phone.setPairedPeerCount(pairedCount)
+        if (resumed) {
+            phone.setForeground(true)
+        } else if (wasResumed) {
+            phone.setForeground(false)
+        }
+        wasResumed = resumed
     }
 }

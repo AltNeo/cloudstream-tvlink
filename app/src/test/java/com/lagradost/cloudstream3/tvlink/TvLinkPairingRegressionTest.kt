@@ -34,23 +34,6 @@ class TvLinkPairingRegressionTest {
     }
 
     @Test
-    fun foreground_gate_ignores_initial_started_but_revokes_on_real_background_and_resumes() {
-        val gate = TvLink.PhoneForegroundGate()
-        val events = mutableListOf<String>()
-        val onResume = { events += "resume" }
-        val onBackground = { events += "background" }
-        gate.update(false, onResume, onBackground) // CREATED -> STARTED before first resume
-        assertTrue("initial STARTED must not revoke pairing", events.isEmpty())
-        gate.update(true, onResume, onBackground)
-        gate.update(true, onResume, onBackground)
-        assertEquals(listOf("resume", "resume"), events)
-        gate.update(false, onResume, onBackground)
-        assertEquals(listOf("resume", "resume", "background"), events)
-        gate.update(false, onResume, onBackground)
-        assertEquals("duplicate STARTED/STOP must not revoke twice", 3, events.size)
-    }
-
-    @Test
     fun pairing_diagnostics_are_fixed_tokens_and_exception_class_only() {
         val old = TvLinkLog.sink
         val lines = mutableListOf<String>()
