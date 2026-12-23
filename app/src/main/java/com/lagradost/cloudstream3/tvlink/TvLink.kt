@@ -245,12 +245,12 @@ internal object TvLink {
             if (runtimeRole == TvLinkUiRole.TV) {
                 receiverSessionPort = try {
                     val bindingStore = ProfileBindingStore(File(appContext.noBackupFilesDir, "tvlink"))
-                    val launcher = TvLauncher(
+                    val launcher = createProductionTvLauncher(
+                        bindingStore = bindingStore,
                         hostPort = TvLinkLaunchHost(),
-                        bindingLookup = { peerId -> bindingStore.bindingFor(peerId) },
                     )
-                    TvLinkReceiverSessionPort(
-                        store = bindingStore,
+                    createProductionReceiverSessionPort(
+                        bindingStore = bindingStore,
                         launcher = launcher,
                         contextProvider = { session -> tvConsentContext(state, session) },
                         onConsentState = { session, uiState ->
@@ -302,91 +302,17 @@ internal object TvLink {
             )
         }
         if (bindingStore != null) {
-            val adapter = PhoneLiveHandoffAdapter(phone) { target ->
-                phoneConsentContext(state, target)
-            }
-            val backend = TvLinkPhoneHandoff(
-                sessionPort = adapter,
-                transport = adapter,
+            val wiring = createProductionPhoneHandoff(
+                runtime = phone,
+                state = state,
+                bindingStore = bindingStore,
                 headerCache = UpstreamHeaderCachePort,
                 capabilities = productionProviderCapabilityLookup(),
-                bindingStore = bindingStore,
-                clockMillis = { System.nanoTime() / 1_000_000L },
-                ioDispatcher = Dispatchers.IO,
+                scope = ioScope,
+                contextForTarget = { target -> phoneConsentContext(state, target) },
             )
-            phoneHandoffBackend = backend
-            handoffBackendDeferred.complete(backend)
-            ioScope.launch {
-                phone.incoming.collect { event ->
-                    val context = phoneConsentContext(state, event.target)
-                    if (context == null) {
-                        TvLinkFailureLog.log("phone-inbound-context", IllegalStateException())
-                        try {
-                            backend.onSessionDisconnected()
-                            backend.updateTargets(emptyList())
-                        } catch (cleanupError: Throwable) {
-                            TvLinkFailureLog.log("phone-inbound-context-clear", cleanupError)
-                        }
-                    } else {
-                        try {
-                            backend.deliverMessage(event.message, context)
-                        } catch (error: Throwable) {
-                            TvLinkFailureLog.log("phone-consent-inbound", error)
-                            try {
-                                backend.onSessionDisconnected()
-                                backend.updateTargets(emptyList())
-                            } catch (cleanupError: Throwable) {
-                                TvLinkFailureLog.log("phone-consent-inbound-clear", cleanupError)
-                            }
-                        }
-                    }
-                }
-            }
-            ioScope.launch {
-                while (true) {
-                    delay(250L)
-                    try {
-                        backend.checkTimeouts()
-                    } catch (error: Throwable) {
-                        TvLinkFailureLog.log("phone-consent-timeout", error)
-                        try {
-                            backend.onSessionDisconnected()
-                            backend.updateTargets(emptyList())
-                        } catch (cleanupError: Throwable) {
-                            TvLinkFailureLog.log("phone-consent-timeout-clear", cleanupError)
-                        }
-                    }
-                }
-            }
-            ioScope.launch {
-                phone.targets.collect { targets ->
-                    try {
-                        val mapped = targets.map { target ->
-                            val peer = state.peer(target.peerId)
-                            TvTarget(
-                                peerId = target.peerId,
-                                name = peer?.name?.takeIf { it.isNotBlank() } ?: "TV",
-                                ready = true,
-                                playGranted = peer?.grants?.contains("play") == true,
-                            )
-                        }
-                        backend.updateTargets(mapped)
-                        if (targets.isEmpty()) {
-                            backend.onSessionDisconnected()
-                        } else {
-                            backend.onSessionChanged(adapter.currentSession())
-                        }
-                    } catch (error: Throwable) {
-                        TvLinkFailureLog.log("phone-consent-targets", error)
-                        try {
-                            backend.updateTargets(emptyList())
-                            backend.onSessionDisconnected()
-                        } catch (cleanupError: Throwable) {
-                            TvLinkFailureLog.log("phone-consent-targets-clear", cleanupError)
-                        }
-                    }
-                }
-            }
+            phoneHandoffBackend = wiring.backend
+            handoffBackendDeferred.complete(wiring.backend)
         }
         fun updateActive(pairedCount: Int) {
             val started = foregroundOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
