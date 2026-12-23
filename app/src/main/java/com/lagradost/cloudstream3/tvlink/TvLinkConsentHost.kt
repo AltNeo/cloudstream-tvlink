@@ -506,52 +506,47 @@ internal class TvLinkReceiverSessionPort(
     }
 
     private fun runNavigate(effect: TvNavigate) {
-        scope.launch(Dispatchers.IO) {
-            var outcome = TvNavigationOutcome.NOT_RUN
-            val acceptedFact = java.util.concurrent.atomic.AtomicBoolean(false)
-            try {
-                val lease = core.authorize(effect.origin, effect.actorOpId) {
-            val session = sessionById[effect.origin.sessionInstanceId]
-            if (session != null) refreshContext(session)
-            session != null && session.isLive() && session.authorizePlay() && state.inFlight.containsKey(effect.effectId)
-        } ?: error("EndedEffect")
-                val session = sessionById[effect.origin.sessionInstanceId] ?: error("ClosedSession")
-                val mapped = mappedByHandoff[effect.handoff.id] ?: error("MissingCache")
-                outcome = kotlinx.coroutines.withTimeout(10_000L) {
-                    kotlinx.coroutines.withContext(mainDispatcher) {
-                        val snapshot = launcher.actorHostPort.captureSnapshot(effect.origin.peerId)
-                        val token = tokens[effect.navRef]
-                        if (snapshot == null || snapshot.kind != TvLaunchHostKind.MAIN || snapshot.authorization == null ||
-                            snapshot.profile?.locked != false ||
-                            snapshot.profile?.accountKeyIndex != effect.handoff.profile.tvAccountKeyIndex ||
-                            !session.isLive() || !session.authorizePlay() || !lease.valid.get() || token == null) {
-                            TvNavigationOutcome.NOT_RUN
-                        } else {
-                            val generator = RemoteLinkGenerator(listOf(mapped.episode), mapped.links, mapped.subtitles, mapped.preferredLink)
-                            if (!token.tryNavigate()) TvNavigationOutcome.NOT_RUN
-                            else launcher.actorHostPort.navigateOutcome(snapshot, generator, session) { acceptedFact.set(true) }
-                        }
-                    }
-                }
-            } catch (error: Throwable) {
-                TvLinkFailureLog.log("tv-nav-effect", error)
-                val tokenState = tokens[effect.navRef]?.state?.get()
-                outcome = if (acceptedFact.get()) TvNavigationOutcome.ACCEPTED
-                else if (tokenState == ActorNavToken.NAVIGATING || tokenState == ActorNavToken.DONE)
-                    TvNavigationOutcome.UNKNOWN else TvNavigationOutcome.NOT_RUN
-            }
-            val result = outcome
-            submit {
-                when (result) {
-                    TvNavigationOutcome.ACCEPTED -> reduceAndApply(TvEffectDone(effect.effectId, effect.origin, effect.actorOpId,
-                        TvDone.NavigateAccepted(effect.navRef), clockMillis()))
-                    TvNavigationOutcome.NOT_RUN -> reduceAndApply(TvEffectDone(effect.effectId, effect.origin, effect.actorOpId,
-                        TvDone.NavigateRefused(effect.navRef), clockMillis()))
-                    TvNavigationOutcome.UNKNOWN -> reduceAndApply(TvEffectFailed(effect.effectId, effect.origin, effect.actorOpId,
-                        "NavigationUnknown", clockMillis(), dispatchProvenNotRun = false))
-                }
+        val acceptedFact = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun settle(outcome: TvNavigationOutcome) {
+            refreshAllContexts()
+            when (outcome) {
+                TvNavigationOutcome.ACCEPTED -> reduceAndApply(TvEffectDone(effect.effectId, effect.origin, effect.actorOpId,
+                    TvDone.NavigateAccepted(effect.navRef), clockMillis()))
+                TvNavigationOutcome.NOT_RUN -> reduceAndApply(TvEffectDone(effect.effectId, effect.origin, effect.actorOpId,
+                    TvDone.NavigateRefused(effect.navRef), clockMillis()))
+                TvNavigationOutcome.UNKNOWN -> reduceAndApply(TvEffectFailed(effect.effectId, effect.origin, effect.actorOpId,
+                    "NavigationUnknown", clockMillis(), dispatchProvenNotRun = false))
             }
         }
+        core.effect(effect.origin, effect.actorOpId,
+            boundMs = (effect.boundUntil - clockMillis()).coerceAtLeast(1L),
+            guard = { state.inFlight.containsKey(effect.effectId) },
+            block = { lease ->
+                val session = sessionById[effect.origin.sessionInstanceId] ?: error("ClosedSession")
+                val mapped = mappedByHandoff[effect.handoff.id] ?: error("MissingCache")
+                kotlinx.coroutines.withContext(mainDispatcher) {
+                    val snapshot = launcher.actorHostPort.captureSnapshot(effect.origin.peerId)
+                    val token = tokens[effect.navRef]
+                    if (snapshot == null || snapshot.kind != TvLaunchHostKind.MAIN || snapshot.authorization == null ||
+                        snapshot.profile?.locked != false ||
+                        snapshot.profile?.accountKeyIndex != effect.handoff.profile.tvAccountKeyIndex ||
+                        !session.isLive() || !session.authorizePlay() || !lease.valid.get() || token == null) {
+                        TvNavigationOutcome.NOT_RUN
+                    } else {
+                        val generator = RemoteLinkGenerator(listOf(mapped.episode), mapped.links, mapped.subtitles, mapped.preferredLink)
+                        if (!token.tryNavigate()) TvNavigationOutcome.NOT_RUN
+                        else launcher.actorHostPort.navigateOutcome(snapshot, generator, session) { acceptedFact.set(true) }
+                    }
+                }
+            },
+            completed = { settle(it) },
+            failed = { error ->
+                TvLinkFailureLog.log("tv-nav-effect", error)
+                val tokenState = tokens[effect.navRef]?.state?.get()
+                settle(if (acceptedFact.get()) TvNavigationOutcome.ACCEPTED
+                    else if (tokenState == ActorNavToken.NAVIGATING || tokenState == ActorNavToken.DONE)
+                        TvNavigationOutcome.UNKNOWN else TvNavigationOutcome.NOT_RUN)
+            })
     }
 
     private fun driveTimers(now: Long) {
