@@ -1,5 +1,6 @@
 package com.lagradost.cloudstream3.lanlink.wire
 
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.decodeFromString
@@ -18,7 +19,11 @@ data class WireEnvelope(
     val t: String,
     val gen: Long? = null,
     val body: JsonElement,
-)
+) {
+    override fun toString(): String =
+        "WireEnvelope(v=$v, seq=$seq, hasRe=${re != null}, t=$t, gen=$gen, " +
+            "bodyFields=${(body as? JsonObject)?.size ?: 0})"
+}
 
 @Serializable
 data class Hello(
@@ -38,77 +43,165 @@ sealed interface WireMessage {
     data class VersionMismatch(val bye: Bye) : WireMessage
 }
 
-class WireFormatException(message: String, cause: Throwable? = null) : IllegalArgumentException(message, cause)
+/** Cause is intentionally dropped so messages/stack text never echo wire values. */
+class WireFormatException(message: String, @Suppress("UNUSED_PARAMETER") cause: Throwable? = null) :
+    IllegalArgumentException(message, null)
 
 object WireCodec {
     const val ENVELOPE_VERSION = 1
     const val SUPPORTED_PROTOCOL_MAJOR = 1
+    const val MAX_HANDOFF_BODY_UTF8_BYTES = 60_000
+    const val MAX_ENVELOPE_PLAINTEXT_UTF8_BYTES = 65_519
+
+    private const val VERSION_MISMATCH_REASON = "version"
 
     private val json = Json {
         ignoreUnknownKeys = true
         explicitNulls = false
     }
 
+    /**
+     * Explicit header registration: only listed envelope `t` values decode to a
+     * payload; anything else is ignored as an unknown future type.
+     */
+    private val messageDecoders: Map<String, (JsonElement) -> Any> = mapOf(
+        "Hello" to { body ->
+            decodeBody(Hello.serializer(), body, "Hello").also(::validateHello)
+        },
+        "Bye" to { body ->
+            decodeBody(Bye.serializer(), body, "Bye").also(::validateBye)
+        },
+        "Handoff" to { body ->
+            decodeBody(Handoff.serializer(), body, "Handoff").also(HandoffWireRules::validateHandoff)
+        },
+        "HandoffStatus" to { body ->
+            decodeBody(HandoffStatus.serializer(), body, "HandoffStatus").also(HandoffWireRules::validateStatus)
+        },
+        "ProfileBindingOffer" to { body ->
+            decodeBody(ProfileBindingOffer.serializer(), body, "ProfileBindingOffer")
+                .also(HandoffWireRules::validateOffer)
+        },
+        "ProfileBindingQuote" to { body ->
+            decodeBody(ProfileBindingQuote.serializer(), body, "ProfileBindingQuote")
+                .also(HandoffWireRules::validateQuote)
+        },
+        "ProfileBindingDecision" to { body ->
+            decodeBody(ProfileBindingDecision.serializer(), body, "ProfileBindingDecision")
+                .also(HandoffWireRules::validateDecision)
+        },
+    )
+
     fun helloEnvelope(value: Hello, sequence: Long): WireEnvelope {
         validateHello(value)
-        return WireEnvelope(
-            v = ENVELOPE_VERSION,
-            seq = sequence,
-            t = "Hello",
-            body = json.encodeToJsonElement(Hello.serializer(), value),
-        ).also(::validateEnvelope)
+        return envelope("Hello", sequence, Hello.serializer(), value)
     }
 
     fun byeEnvelope(value: Bye, sequence: Long): WireEnvelope {
         validateBye(value)
-        return WireEnvelope(
-            v = ENVELOPE_VERSION,
-            seq = sequence,
-            t = "Bye",
-            body = json.encodeToJsonElement(Bye.serializer(), value),
-        ).also(::validateEnvelope)
+        return envelope("Bye", sequence, Bye.serializer(), value)
+    }
+
+    fun handoffEnvelope(value: Handoff, sequence: Long): WireEnvelope {
+        HandoffWireRules.validateHandoff(value)
+        return envelope("Handoff", sequence, Handoff.serializer(), value)
+    }
+
+    fun handoffStatusEnvelope(value: HandoffStatus, sequence: Long): WireEnvelope {
+        HandoffWireRules.validateStatus(value)
+        return envelope("HandoffStatus", sequence, HandoffStatus.serializer(), value)
+    }
+
+    fun profileBindingOfferEnvelope(value: ProfileBindingOffer, sequence: Long): WireEnvelope {
+        HandoffWireRules.validateOffer(value)
+        return envelope("ProfileBindingOffer", sequence, ProfileBindingOffer.serializer(), value)
+    }
+
+    fun profileBindingQuoteEnvelope(value: ProfileBindingQuote, sequence: Long): WireEnvelope {
+        HandoffWireRules.validateQuote(value)
+        return envelope("ProfileBindingQuote", sequence, ProfileBindingQuote.serializer(), value)
+    }
+
+    fun profileBindingDecisionEnvelope(value: ProfileBindingDecision, sequence: Long): WireEnvelope {
+        HandoffWireRules.validateDecision(value)
+        return envelope("ProfileBindingDecision", sequence, ProfileBindingDecision.serializer(), value)
     }
 
     fun encode(envelope: WireEnvelope): String {
         validateEnvelope(envelope)
-        return json.encodeToString(WireEnvelope.serializer(), envelope)
+        if (envelope.v == ENVELOPE_VERSION) {
+            messageDecoders[envelope.t]?.invoke(envelope.body)
+        }
+        val encoded = try {
+            json.encodeToString(WireEnvelope.serializer(), envelope)
+        } catch (error: SerializationException) {
+            throw WireFormatException("invalid envelope")
+        } catch (error: IllegalArgumentException) {
+            throw WireFormatException("invalid envelope")
+        }
+        if (utf8Size(encoded) > MAX_ENVELOPE_PLAINTEXT_UTF8_BYTES) {
+            throw WireFormatException("envelope plaintext exceeds 65519 bytes")
+        }
+        return encoded
     }
 
     fun decode(encoded: String): WireMessage {
+        if (utf8Size(encoded) > MAX_ENVELOPE_PLAINTEXT_UTF8_BYTES) {
+            throw WireFormatException("envelope plaintext exceeds 65519 bytes")
+        }
         val envelope = try {
             json.decodeFromString(WireEnvelope.serializer(), encoded)
         } catch (error: SerializationException) {
-            throw WireFormatException("invalid envelope", error)
+            throw WireFormatException("invalid envelope")
         } catch (error: IllegalArgumentException) {
-            throw WireFormatException("invalid envelope", error)
+            throw WireFormatException("invalid envelope")
         }
         validateEnvelope(envelope)
         if (envelope.v != ENVELOPE_VERSION) {
             return WireMessage.VersionMismatch(Bye(VERSION_MISMATCH_REASON))
         }
-        return when (envelope.t) {
-            "Hello" -> {
-                val hello = decodeBody(Hello.serializer(), envelope.body)
-                validateHello(hello)
-                if (hello.proto != SUPPORTED_PROTOCOL_MAJOR) {
-                    WireMessage.VersionMismatch(Bye(VERSION_MISMATCH_REASON))
-                } else {
-                    WireMessage.Known(envelope, hello)
-                }
-            }
-            "Bye" -> {
-                val bye = decodeBody(Bye.serializer(), envelope.body)
-                validateBye(bye)
-                WireMessage.Known(envelope, bye)
-            }
-            else -> WireMessage.Ignore
+        val decoder = messageDecoders[envelope.t] ?: return WireMessage.Ignore
+        val payload = decoder(envelope.body)
+        if (payload is Hello && payload.proto != SUPPORTED_PROTOCOL_MAJOR) {
+            return WireMessage.VersionMismatch(Bye(VERSION_MISMATCH_REASON))
         }
+        return WireMessage.Known(envelope, payload)
+    }
+
+    private fun <T> envelope(
+        type: String,
+        sequence: Long,
+        serializer: KSerializer<T>,
+        value: T,
+    ): WireEnvelope {
+        val body = try {
+            json.encodeToJsonElement(serializer, value)
+        } catch (error: SerializationException) {
+            throw WireFormatException("invalid $type body")
+        } catch (error: IllegalArgumentException) {
+            throw WireFormatException("invalid $type body")
+        }
+        return WireEnvelope(
+            v = ENVELOPE_VERSION,
+            seq = sequence,
+            t = type,
+            body = body,
+        ).also(::validateEnvelope)
     }
 
     private fun validateEnvelope(envelope: WireEnvelope) {
         if (envelope.v < 1 || envelope.seq < 0 || envelope.t.isBlank()
             || (envelope.gen != null && envelope.gen < 0) || envelope.body !is JsonObject) {
             throw WireFormatException("invalid envelope fields")
+        }
+        if (envelope.t == "Handoff") {
+            val bodySize = try {
+                utf8Size(json.encodeToString(JsonElement.serializer(), envelope.body))
+            } catch (error: SerializationException) {
+                throw WireFormatException("invalid Handoff body")
+            }
+            if (bodySize > MAX_HANDOFF_BODY_UTF8_BYTES) {
+                throw WireFormatException("Handoff body exceeds 60000 bytes")
+            }
         }
     }
 
@@ -123,14 +216,14 @@ object WireCodec {
         if (value.reason.isBlank()) throw WireFormatException("invalid Bye fields")
     }
 
-    private fun <T> decodeBody(serializer: kotlinx.serialization.KSerializer<T>, body: JsonElement): T =
+    private fun <T> decodeBody(serializer: KSerializer<T>, body: JsonElement, type: String): T =
         try {
             json.decodeFromJsonElement(serializer, body)
         } catch (error: SerializationException) {
-            throw WireFormatException("invalid message body", error)
+            throw WireFormatException("invalid $type body")
         } catch (error: IllegalArgumentException) {
-            throw WireFormatException("invalid message body", error)
+            throw WireFormatException("invalid $type body")
         }
 
-    private const val VERSION_MISMATCH_REASON = "version"
+    private fun utf8Size(value: String): Int = value.toByteArray(Charsets.UTF_8).size
 }
