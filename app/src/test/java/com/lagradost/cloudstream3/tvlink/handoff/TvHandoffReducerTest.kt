@@ -345,7 +345,7 @@ class TvHandoffReducerTest {
         val refused = TvHandoffReducer.reduce(navigating.state,
             TvEffectDone("tv-nav", origin, 1L, TvDone.NavigateRefused("nav-1"), 20_001L))
         assertTrue(refused.state.phase is TvFailed)
-        assertEquals(listOf("ClearNav:true"), refused.effects.map(::eTag))
+        assertEquals(listOf("ClearNav:true", "Status:REJECTED:not_ready"), refused.effects.map(::eTag))
         assertTrue(refused.state.inFlight.isEmpty())
         val dup = TvHandoffReducer.reduce(refused.state,
             TvEffectDone("tv-nav", origin, 1L, TvDone.NavigateRefused("nav-1"), 20_002L))
@@ -767,6 +767,7 @@ class TvHandoffReducerTest {
         assertTrue(refused.state.inFlight.isEmpty())
         assertEquals(listOf(
             TvClearNavToken("tv-52", origin, 7L, "nav-7", true, 100_001L, 110_001L),
+            TvSendStatus("tv-53", origin, 7L, HandoffStatus(h0.id, HandoffState.REJECTED, HandoffReason.not_ready), 100_001L, 110_001L),
         ), refused.effects)
         assertTrue(refused.effects.none { it is TvSendStatus && it.status.state == HandoffState.STARTED })
 

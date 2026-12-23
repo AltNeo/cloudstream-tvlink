@@ -88,10 +88,14 @@ class ProductionHandoffLoopbackTest {
 
     private class FakeCache : HeaderCachePort {
         val entries = LinkedHashMap<String, DownloadObjects.DownloadHeaderCached>()
+        var onRead: (() -> Unit)? = null
         override fun write(id: String, header: DownloadObjects.DownloadHeaderCached) {
             entries[id] = header
         }
-        override fun read(id: String): DownloadObjects.DownloadHeaderCached? = entries[id]
+        override fun read(id: String): DownloadObjects.DownloadHeaderCached? {
+            onRead?.invoke()
+            return entries[id]
+        }
     }
 
     private class FakeTvHost : TvLaunchHostPort {
@@ -423,19 +427,27 @@ class ProductionHandoffLoopbackTest {
             }
             assertTrue(phoneRuntime.targets.value.isEmpty())
             // Disconnected paired target: send begins Connecting and auto-reconnects with backoff within 10s.
+            val directReadEntered = java.util.concurrent.CountDownLatch(1)
+            val releaseDirectRead = java.util.concurrent.CountDownLatch(1)
+            phoneCache.onRead = {
+                directReadEntered.countDown()
+                releaseDirectRead.await(5, TimeUnit.SECONDS)
+            }
             val direct = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-e2e-direct")
             val directJob = scope.launch { wiring.backend.send(tvDeviceId, direct) }
-            var sawNewOpSending = false
-            val sendResetDeadline = System.nanoTime() + 5_000_000_000L
-            while (System.nanoTime() < sendResetDeadline) {
-                val u = wiring.backend.status.value
-                if (u.operationId == "op-e2e-direct") {
-                    if (u.status is TvHandoffStatus.Sending) sawNewOpSending = true
-                    if (u.status is TvHandoffStatus.Playing) break
-                }
-                delay(10)
+            try {
+                assertTrue(
+                    "direct send preflight cache read entered",
+                    directReadEntered.await(5, TimeUnit.SECONDS),
+                )
+                // Initial Sending is published before preflight cache.read; barrier makes this deterministic.
+                val initial = wiring.backend.status.value
+                assertEquals("op-e2e-direct", initial.operationId)
+                assertTrue(initial.status is TvHandoffStatus.Sending)
+            } finally {
+                releaseDirectRead.countDown()
+                phoneCache.onRead = null
             }
-            assertTrue("new send must immediately publish new operation status, never retain old Playing", sawNewOpSending)
             awaitStatus(wiring.backend, "op-e2e-direct") { it is TvHandoffStatus.Playing }
             assertTrue("TV must launch direct Handoff after automatic reconnect", tvHost.navigations.get() >= 3)
             directJob.join()
