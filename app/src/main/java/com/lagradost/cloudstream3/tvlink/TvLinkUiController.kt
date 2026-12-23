@@ -54,7 +54,6 @@ internal class TvLinkUiController(
 
     /** Starts observing persisted peers and live phone state. Call once on the main thread. */
     fun start() {
-        if (mutableState.value.role != TvLinkUiRole.PHONE) return
         peerCollectorJob = scope.launch {
             try {
                 refreshPeers()
@@ -65,6 +64,7 @@ internal class TvLinkUiController(
                 dispatch(TvLinkUiEvent.RuntimeFailed)
             }
         }
+        if (mutableState.value.role != TvLinkUiRole.PHONE) return
         phoneStateJob = scope.launch {
             try {
                 backend.collectPhoneState { status, peer ->

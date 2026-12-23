@@ -193,3 +193,47 @@ class TvLinkUiReducerPhase3Test {
         assertTrue(tvLinkControls(failed).none { it.enabled })
     }
 }
+
+class TvLinkUiReducerTvSuccessTest {
+    private val phone = TvLinkUiPeer("p-1", "Pixel 9")
+
+    private fun shown(): TvLinkUiState {
+        var s = TvLinkUiState(TvLinkUiRole.TV)
+        s = DefaultTvLinkUiReducer.reduce(s, TvLinkUiEvent.PeersLoaded(emptyList())).state
+        s = DefaultTvLinkUiReducer.reduce(s, TvLinkUiEvent.IssueQr).state
+        return DefaultTvLinkUiReducer.reduce(s, TvLinkUiEvent.QrIssued(1, TvLinkQrPayload("offer"))).state
+    }
+
+    @Test
+    fun new_trusted_phone_while_offer_outstanding_shows_success_and_invalidates() {
+        val update = DefaultTvLinkUiReducer.reduce(shown(), TvLinkUiEvent.PeersLoaded(listOf(phone)))
+        val s = update.state
+        assertNull(s.qr)
+        assertEquals(TvLinkUiStatus.READY, s.status)
+        assertEquals("Paired with Pixel 9", tvLinkStatusText(s))
+        assertEquals(listOf(phone), s.peers)
+        assertTrue(update.effect === TvLinkUiEffect.InvalidateOffer)
+    }
+
+    @Test
+    fun existing_peers_at_load_or_without_offer_are_not_success() {
+        val first = DefaultTvLinkUiReducer.reduce(TvLinkUiState(TvLinkUiRole.TV), TvLinkUiEvent.PeersLoaded(listOf(phone)))
+        assertNull(first.state.pairedPhoneName)
+        assertNull(first.effect)
+        val noOffer = DefaultTvLinkUiReducer.reduce(
+            first.state,
+            TvLinkUiEvent.PeersLoaded(listOf(phone, TvLinkUiPeer("p-2", "Tab"))),
+        )
+        assertNull(noOffer.state.pairedPhoneName)
+        assertNull(noOffer.effect)
+    }
+
+    @Test
+    fun pair_another_resets_success_and_primary_control_stays_enabled() {
+        val done = DefaultTvLinkUiReducer.reduce(shown(), TvLinkUiEvent.PeersLoaded(listOf(phone))).state
+        assertTrue(tvLinkControls(done).single().enabled)
+        val again = DefaultTvLinkUiReducer.reduce(done, TvLinkUiEvent.IssueQr).state
+        assertNull(again.pairedPhoneName)
+        assertEquals(2, again.qrGeneration)
+    }
+}

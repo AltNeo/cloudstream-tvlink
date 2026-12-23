@@ -32,6 +32,10 @@ data class TvLinkUiState(
     val qrExpired: Boolean = false,
     /** TV only: user explicitly revealed the pairing link text for manual transfer. */
     val showInviteText: Boolean = false,
+    /** TV role: name of the phone that just completed pairing with the current offer. */
+    val pairedPhoneName: String? = null,
+    /** True once the persisted peer list was loaded, so later additions can be told apart. */
+    val peersKnown: Boolean = false,
 )
 
 sealed interface TvLinkUiEvent {

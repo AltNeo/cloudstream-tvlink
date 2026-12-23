@@ -35,6 +35,7 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
             error = null,
             qrExpired = false,
             showInviteText = false,
+            pairedPhoneName = null,
         )
         return TvLinkUiUpdate(next, TvLinkUiEffect.RequestQr(generation))
     }
@@ -250,9 +251,33 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
     }
 
     private fun peersLoaded(state: TvLinkUiState, event: TvLinkUiEvent.PeersLoaded): TvLinkUiUpdate {
-        if (state.role != TvLinkUiRole.PHONE) return TvLinkUiUpdate(state)
+        if (state.role == TvLinkUiRole.TV) return tvPeersLoaded(state, event)
         val selected = selectPeer(state.pairedPeerId, event.peers, state.livePeerId)
-        return TvLinkUiUpdate(state.copy(peers = event.peers, pairedPeerId = selected))
+        return TvLinkUiUpdate(state.copy(peers = event.peers, pairedPeerId = selected, peersKnown = true))
+    }
+
+    /**
+     * A phone that was not trusted before, seen while an offer is outstanding, means the offer
+     * was redeemed: show success and invalidate it (single use).
+     */
+    private fun tvPeersLoaded(state: TvLinkUiState, event: TvLinkUiEvent.PeersLoaded): TvLinkUiUpdate {
+        val known = state.peers.map { it.id }.toSet()
+        val added = event.peers.firstOrNull { it.id !in known }
+        if (state.peersKnown && state.qr != null && added != null) {
+            return TvLinkUiUpdate(
+                state.copy(
+                    status = TvLinkUiStatus.READY,
+                    qr = null,
+                    qrExpired = false,
+                    showInviteText = false,
+                    error = null,
+                    peers = event.peers,
+                    pairedPhoneName = added.name.ifBlank { "phone" },
+                ),
+                TvLinkUiEffect.InvalidateOffer,
+            )
+        }
+        return TvLinkUiUpdate(state.copy(peers = event.peers, peersKnown = true))
     }
 
     private fun selectPeer(current: String?, peers: List<TvLinkUiPeer>, live: String?): String? =
@@ -316,6 +341,7 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
                 qrExpired = false,
                 error = null,
                 showInviteText = false,
+                pairedPhoneName = null,
             ),
             TvLinkUiEffect.InvalidateOffer,
         )

@@ -46,6 +46,11 @@ internal object TvLink {
     private var receiverContext: Context? = null
     private val receiverAuthorization = receiverLiveAuthorization()
     private var accountLifecycleRegistered = false
+    private val accountResume = ReceiverAccountResume(
+        accountAuthorized = { runtimeRole == TvLinkUiRole.TV && accountAuthorized() },
+        hasStartedEligible = { startedEligibleActivities().isNotEmpty() },
+        resume = { resumeAfterAccountSelection() },
+    )
     private val receiverGate = receiverForeground(
         isMainThread = { Looper.myLooper() == Looper.getMainLooper() },
         startReceiver = { startReceiverService() },
@@ -122,6 +127,7 @@ internal object TvLink {
             mainScope.launch {
                 DataStoreHelper.selectedAccountNumberFlow.drop(1).collect {
                     fenceReceiverAuthorization()
+                    accountResume.accountSelected()
                 }
             }
             return
@@ -192,6 +198,7 @@ internal object TvLink {
             }
         }
         foregroundOwner.started(activity)
+        if (host != ReceiverHost.OTHER) accountResume.eligibleStarted()
         receiverGate.started(activity, host, receiverAuthorized(host))
     }
 
@@ -214,6 +221,21 @@ internal object TvLink {
         false
     }
 
+    private fun startedEligibleActivities(): List<ComponentActivity> =
+        activities.keys.filter {
+            receiverHost(it) != ReceiverHost.OTHER &&
+                it.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        }
+
+    /** Account selection handed off in this process: authorize and start for started hosts. */
+    private fun resumeAfterAccountSelection() {
+        receiverAuthorization.authorizeMain()
+        startedEligibleActivities().forEach { activity ->
+            val host = receiverHost(activity)
+            receiverGate.started(activity, host, receiverAuthorized(host))
+        }
+    }
+
     private fun fenceReceiverAuthorization() {
         receiverAuthorization.fence()
         TvLinkReceiverBridge.fenceDispatchAuthorization()
@@ -227,12 +249,14 @@ internal object TvLink {
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
                 if (activity is AccountSelectActivity || activity is AccountSelectActivity2) {
                     fenceReceiverAuthorization()
+                    accountResume.selectionCreated(activity)
                 }
             }
 
             override fun onActivityStarted(activity: Activity) {
                 if (activity is AccountSelectActivity || activity is AccountSelectActivity2) {
                     fenceReceiverAuthorization()
+                    accountResume.selectionStarted(activity)
                 }
             }
 
@@ -240,7 +264,11 @@ internal object TvLink {
             override fun onActivityPaused(activity: Activity) = Unit
             override fun onActivityStopped(activity: Activity) = Unit
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
-            override fun onActivityDestroyed(activity: Activity) = Unit
+            override fun onActivityDestroyed(activity: Activity) {
+                if (activity is AccountSelectActivity || activity is AccountSelectActivity2) {
+                    accountResume.selectionDestroyed(activity, activity.isFinishing)
+                }
+            }
         })
     }
 
@@ -251,6 +279,7 @@ internal object TvLink {
     }
 
     private fun stopReceiverService() {
+        accountResume.receiverStopped()
         receiverAuthorization.fence()
         TvLinkReceiverBridge.requestStop(receiverContext)
     }

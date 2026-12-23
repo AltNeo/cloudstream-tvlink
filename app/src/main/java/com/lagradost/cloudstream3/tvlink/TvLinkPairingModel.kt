@@ -6,6 +6,7 @@ internal fun tvLinkStatusText(state: TvLinkUiState): String = when {
     state.status == TvLinkUiStatus.ERROR -> state.error ?: "Pairing failed"
     state.role == TvLinkUiRole.TV -> when {
         state.qr != null -> "Waiting for phone..."
+        state.pairedPhoneName != null -> "Paired with ${state.pairedPhoneName}"
         state.status == TvLinkUiStatus.CONNECTING -> "Creating QR code..."
         state.qrExpired -> "QR code expired. Show a new one to pair."
         else -> "Not showing a QR code"
