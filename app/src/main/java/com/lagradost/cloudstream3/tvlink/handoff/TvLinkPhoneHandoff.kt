@@ -177,6 +177,38 @@ internal class TvLinkPhoneHandoff(
     private class PreflightFailure(val reason: HandoffFailure) : IllegalStateException()
 
     private suspend fun preflight(request: SendToTvRequest): MappedHandoff {
+        var observed: MappedHandoff? = null
+        var reason = "OK"
+        var trimmed = 0
+        try {
+            return prepareHandoff(request) { raw -> observed = raw }.let { raw ->
+                val fitted = try { WireMapper.fitBody(raw) }
+                catch (cancel: CancellationException) { throw cancel }
+                catch (_: Exception) { throw PreflightFailure(HandoffFailure.UNSUPPORTED) }
+                trimmed = raw.links.size - fitted.links.size + raw.subs.size - fitted.subs.size
+                observed = fitted
+                fitted
+            }
+        } catch (cancel: CancellationException) {
+            reason = "CANCELLED"
+            throw cancel
+        } catch (error: PreflightFailure) {
+            reason = error.reason.name
+            throw error
+        } catch (error: Exception) {
+            reason = "UNSUPPORTED"
+            throw error
+        } finally {
+            val mapped = observed
+            val drops = mapped?.droppedBySource?.values.orEmpty()
+            TvLinkLog.log("preflight in=${request.links.size} sent=${mapped?.links?.size ?: 0}" +
+                " credential=${drops.sumOf { it.credential }} requiresPhone=${drops.sumOf { it.requiresPhone }}" +
+                " unsupported=${drops.sumOf { it.unsupported }} subsIn=${request.subtitles.size}" +
+                " subsSent=${mapped?.subs?.size ?: 0} trimmed=${trimmed + (mapped?.overflow?.total ?: 0)} reason=$reason")
+        }
+    }
+
+    private suspend fun prepareHandoff(request: SendToTvRequest, mappedResult: (MappedHandoff) -> Unit): MappedHandoff {
         val parentId = request.episode.parentId
         val cached = try { headerCache.read(parentId.toString()) }
         catch (cancel: CancellationException) { throw cancel }
@@ -197,6 +229,7 @@ internal class TvLinkPhoneHandoff(
             request.episode
         }
         val mapped = WireMapper.map(cached, episode, request.links, capabilities, request.subtitles)
+        mappedResult(mapped)
         if (mapped.links.isEmpty()) {
             val reason = when {
                 mapped.droppedBySource.values.any { it.credential > 0 || it.requiresPhone > 0 } -> HandoffFailure.REQUIRES_PHONE
@@ -205,15 +238,6 @@ internal class TvLinkPhoneHandoff(
             }
             throw PreflightFailure(reason)
         }
-        if (mapped.hasOverflow) throw PreflightFailure(HandoffFailure.UNSUPPORTED)
-        try {
-            WireCodec.encode(WireCodec.handoffEnvelope(Handoff(
-                id = "a".repeat(HandoffLimits.MAX_ID_UTF8_BYTES), leaseGen = Long.MAX_VALUE,
-                profile = ProfileBindingRef(Int.MAX_VALUE, Int.MAX_VALUE, "0".repeat(32)),
-                header = mapped.header, episode = mapped.episode, siblings = null,
-                links = mapped.links, subs = mapped.subs, preferredLink = mapped.preferredLink,
-                startPositionMs = Long.MAX_VALUE), sequence = Long.MAX_VALUE))
-        } catch (e: Exception) { throw PreflightFailure(HandoffFailure.UNSUPPORTED) }
         return mapped
     }
 

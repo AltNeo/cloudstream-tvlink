@@ -72,7 +72,7 @@ class PortabilityCheckTest {
     )
 
     @Test
-    fun portability_requires_phone_for_interceptor_verifier_and_local_urls() {
+    fun portability_ignores_extractor_capabilities_and_requires_phone_only_for_local_urls() {
         val lookup = lookup(
             "InterceptorProvider" to ProviderCapabilities(overridesVideoInterceptor = true),
             "VerifierProvider" to ProviderCapabilities(overridesExtractorVerifier = true),
@@ -83,7 +83,7 @@ class PortabilityCheckTest {
             url = "https://media.example/interceptor.mp4",
         )
         assertEquals(
-            PortabilityDecision.RequiresPhone,
+            PortabilityDecision.Sendable,
             PortabilityCheck.classify(interceptor, lookup),
         )
 
@@ -93,8 +93,17 @@ class PortabilityCheckTest {
             extractorData = "placeholder-extractor-data",
         )
         assertEquals(
-            PortabilityDecision.RequiresPhone,
+            PortabilityDecision.Sendable,
             PortabilityCheck.classify(verifierWithData, lookup),
+        )
+
+        val unknownExtensionSource = directLink(
+            source = "UnknownExtensionSource",
+            url = "https://media.example/unknown-extension.mp4",
+        )
+        assertEquals(
+            PortabilityDecision.Sendable,
+            PortabilityCheck.classify(unknownExtensionSource, lookup),
         )
 
         val verifierWithoutData = directLink(

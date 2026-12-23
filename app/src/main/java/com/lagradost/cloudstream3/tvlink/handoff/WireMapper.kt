@@ -52,7 +52,7 @@ data class WireMapperOverflow(
 /**
  * Mapped P1 handoff content. Deliberately excludes handoff id/profile binding/lease fields;
  * final Handoff construction remains in the runtime (which also enforces the 60_000-byte body).
- * [hasOverflow] must be checked before constructing/sending a Handoff.
+ * Overflow counts describe trimmed resources; usable siblings remain sendable.
  */
 data class MappedHandoff(
     val header: WireHeader,
@@ -100,13 +100,27 @@ object WireMapper {
         preferredLink: Int? = null,
     ): MappedHandoff {
         val state = MapperState()
-        val wireHeader = mapHeader(header, state)
-        val wireEpisode = mapEpisode(episode, state)
+        val wireHeader = mapHeader(header.copy(
+            apiName = cleanText(header.apiName), name = cleanText(header.name),
+            url = cleanText(header.url, HandoffLimits.MAX_URL_UTF8_BYTES),
+        ), state)
+        val wireEpisode = mapEpisode(episode.copy(
+            headerName = cleanText(episode.headerName), apiName = cleanText(episode.apiName),
+            name = episode.name?.let { cleanText(it) },
+            data = cleanText(episode.data, HandoffLimits.MAX_URL_UTF8_BYTES),
+        ), state)
 
         val mappedLinks = ArrayList<WireLink.Direct>()
         val originalToMapped = HashMap<Int, Int>()
-        links.forEachIndexed { index, link ->
-            val mapped = mapLink(link, capabilities, state) ?: return@forEachIndexed
+        val order = links.indices.toMutableList()
+        // Keep the selected link even when it lies beyond the list cap or body budget.
+        if (preferredLink != null && preferredLink in links.indices) {
+            order.remove(preferredLink)
+            order.add(0, preferredLink)
+        }
+        order.forEach { index ->
+            val link = links[index]
+            val mapped = mapLink(link, capabilities, state) ?: return@forEach
             if (mappedLinks.size >= HandoffLimits.MAX_LINKS) {
                 state.overflowLinks += 1
                 state.addDrop(link.source, DropCategory.RequiresPhone)
@@ -143,6 +157,43 @@ object WireMapper {
         )
     }
 
+    /** Conservative envelope fields leave room for the real operation/profile identifiers. */
+    internal fun fitBody(input: MappedHandoff): MappedHandoff {
+        var result = input
+        while (true) {
+            try {
+                com.lagradost.cloudstream3.lanlink.wire.WireCodec.encode(
+                    com.lagradost.cloudstream3.lanlink.wire.WireCodec.handoffEnvelope(
+                        com.lagradost.cloudstream3.lanlink.wire.Handoff(
+                            id = "a".repeat(HandoffLimits.MAX_ID_UTF8_BYTES), leaseGen = Long.MAX_VALUE,
+                            profile = com.lagradost.cloudstream3.lanlink.wire.ProfileBindingRef(
+                                Int.MAX_VALUE, Int.MAX_VALUE, "0".repeat(32)),
+                            header = result.header, episode = result.episode, siblings = null,
+                            links = result.links, subs = result.subs, preferredLink = result.preferredLink,
+                            startPositionMs = Long.MAX_VALUE,
+                        ), sequence = Long.MAX_VALUE,
+                    ),
+                )
+                return result
+            } catch (error: com.lagradost.cloudstream3.lanlink.wire.WireFormatException) {
+                // Only the body budget is recoverable by dropping optional tail resources.
+                if (error.message != "Handoff body exceeds 60000 bytes") throw error
+                result = when {
+                    result.subs.isNotEmpty() -> result.copy(subs = result.subs.dropLast(1))
+                    result.links.size > 1 -> {
+                        val keep = result.preferredLink ?: 0
+                        val remove = result.links.indices.last { it != keep }
+                        result.copy(
+                            links = result.links.filterIndexed { i, _ -> i != remove },
+                            preferredLink = if (remove < keep) keep - 1 else keep,
+                        )
+                    }
+                    else -> throw error
+                }
+            }
+        }
+    }
+
     private fun mapHeader(
         header: DownloadObjects.DownloadHeaderCached,
         state: MapperState,
@@ -150,7 +201,7 @@ object WireMapper {
         var issues = 0
         if (!isNameOk(header.apiName)) issues += 1
         if (!isNameOk(header.name)) issues += 1
-        if (!SharedMediaUrlPolicy.isValidMediaUrl(header.url)) issues += 1
+        if (!isMetadataTextOk(header.url, HandoffLimits.MAX_URL_UTF8_BYTES)) issues += 1
         val poster = header.poster?.let { value ->
             if (SharedMediaUrlPolicy.isValidMediaUrl(value)) value else {
                 issues += 1
@@ -258,11 +309,6 @@ object WireMapper {
         }
         val resolvedReferer = headerReferer ?: link.referer
 
-        if (!isNameOk(link.name) || !isNameOk(link.source)) {
-            if (boundIssue) state.overflowLinks += 1
-            state.addDrop(source, category)
-            return null
-        }
 
         val prepared = PhoneRequestHeaders.prepare(
             headers = link.headers,
@@ -280,12 +326,12 @@ object WireMapper {
 
         val audio = mapAudio(link, state)
         return WireLink.Direct(
-            name = link.name,
-            source = link.source,
+            name = cleanText(link.name),
+            source = cleanText(link.source),
             quality = link.quality,
             headers = prepared.headers,
             referer = prepared.referer ?: "",
-            url = link.url,
+            url = encodeMediaSpaces(link.url),
             type = mapLinkType(link.type),
             audio = audio,
         )
@@ -304,7 +350,7 @@ object WireMapper {
             } else {
                 DropCategory.RequiresPhone
             }
-            if (!PortabilityCheck.isSendableSubtitle(track.url, track.headers)) {
+            if (!PortabilityCheck.isSendableSubtitle(encodeMediaSpaces(track.url), track.headers)) {
                 state.droppedAudio += 1
                 if (boundIssue) state.overflowAudio += 1
                 state.addDrop(source, category)
@@ -323,7 +369,7 @@ object WireMapper {
                 state.addDrop(source, DropCategory.RequiresPhone)
                 continue
             }
-            mapped += WireAudio(url = track.url, headers = prepared.headers)
+            mapped += WireAudio(url = encodeMediaSpaces(track.url), headers = prepared.headers)
         }
         return Collections.unmodifiableList(mapped)
     }
@@ -340,7 +386,7 @@ object WireMapper {
                 HandoffValidation.utf8Size(it) > HandoffLimits.MAX_NAME_UTF8_BYTES
             } == true
 
-        if (!PortabilityCheck.isSendableSubtitle(subtitle.url, subtitle.headers)) {
+        if (!PortabilityCheck.isSendableSubtitle(encodeMediaSpaces(subtitle.url), subtitle.headers)) {
             state.droppedSubs += 1
             if (boundIssue) state.overflowSubs += 1
             return null
@@ -353,22 +399,12 @@ object WireMapper {
         }
 
         val languageCode = subtitle.languageCode?.takeIf { it.isNotBlank() }
-        val metadataOk = isNameOk(subtitle.originalName) &&
-            isNameSuffixOk(subtitle.nameSuffix) &&
-            isNameOk(subtitle.mimeType) &&
-            (languageCode == null || isNameOk(languageCode))
-        if (!metadataOk) {
-            state.droppedSubs += 1
-            if (boundIssue) state.overflowSubs += 1
-            return null
-        }
-
         return WireSub(
-            url = subtitle.url,
-            originalName = subtitle.originalName,
-            nameSuffix = subtitle.nameSuffix,
-            mimeType = subtitle.mimeType,
-            languageCode = languageCode,
+            url = encodeMediaSpaces(subtitle.url),
+            originalName = cleanText(subtitle.originalName),
+            nameSuffix = if (subtitle.nameSuffix.isEmpty()) "" else cleanText(subtitle.nameSuffix),
+            mimeType = cleanText(subtitle.mimeType),
+            languageCode = languageCode?.let { cleanText(it) },
             headers = prepared.headers,
         )
     }
@@ -448,9 +484,9 @@ object WireMapper {
 
     @Suppress("DEPRECATION")
     private fun withoutAudio(link: ExtractorLink): ExtractorLink = ExtractorLink(
-        source = link.source,
-        name = link.name,
-        url = link.url,
+        source = cleanText(link.source),
+        name = cleanText(link.name),
+        url = encodeMediaSpaces(link.url),
         referer = link.referer,
         quality = link.quality,
         headers = link.headers,
@@ -458,6 +494,26 @@ object WireMapper {
         type = link.type,
         audioTracks = emptyList(),
     )
+
+    internal fun encodeMediaSpaces(value: String): String = value.replace(" ", "%20")
+
+    /** Strip forbidden code points and truncate on UTF-8 code point boundaries. */
+    internal fun cleanText(value: String, maxBytes: Int = HandoffLimits.MAX_NAME_UTF8_BYTES): String {
+        val out = StringBuilder()
+        var bytes = 0
+        var index = 0
+        while (index < value.length) {
+            val cp = value.codePointAt(index)
+            val part = String(Character.toChars(cp))
+            index += Character.charCount(cp)
+            if (SharedMediaUrlPolicy.containsForbiddenText(part)) continue
+            val size = HandoffValidation.utf8Size(part)
+            if (bytes + size > maxBytes) break
+            out.append(part)
+            bytes += size
+        }
+        return out.toString().takeIf { it.isNotBlank() } ?: "Unknown"
+    }
 
     private enum class DropCategory { Credential, RequiresPhone, Unsupported }
 

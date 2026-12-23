@@ -1,5 +1,6 @@
 package com.lagradost.cloudstream3.tvlink
 
+import com.lagradost.cloudstream3.lanlink.wire.HandoffReason
 import com.lagradost.cloudstream3.lanlink.wire.HandoffState
 import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
 import com.lagradost.cloudstream3.lanlink.wire.WireCodec
@@ -49,5 +50,38 @@ class TvLinkSessionAdaptersTest {
         assertFalse(session.authorizePlay())
         assertFalse(session.sendStatus(HandoffStatus("handoff-1", HandoffState.STARTED)))
         assertNull(session.withLive { "closed" })
+    }
+
+    @Test
+    fun receiver_session_logs_rejected_status_enum_without_values() {
+        val oldSink = TvLinkLog.sink
+        val logs = ArrayList<String>()
+        TvLinkLog.sink = { logs += it }
+        try {
+            val session = ReceiverSessionTransport(
+                canonicalSession = Any(),
+                authenticatedPeerId = "private-phone-id",
+                sessionToken = "private-token",
+                sessionGeneration = 1L,
+                sendEnvelope = { true },
+                liveCheck = { true },
+                authorizePlayCheck = { true },
+            )
+            assertTrue(
+                session.sendStatus(
+                    HandoffStatus(
+                        id = "handoff-private-id",
+                        state = HandoffState.REJECTED,
+                        reason = HandoffReason.busy,
+                    ),
+                ),
+            )
+            assertEquals(listOf("handoff reject reason=busy"), logs)
+            val allLogs = logs.joinToString("\n")
+            listOf("handoff-private-id", "private-phone-id", "private-token")
+                .forEach { forbidden -> assertFalse(allLogs.contains(forbidden)) }
+        } finally {
+            TvLinkLog.sink = oldSink
+        }
     }
 }

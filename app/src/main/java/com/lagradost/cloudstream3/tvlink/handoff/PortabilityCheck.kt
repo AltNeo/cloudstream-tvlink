@@ -75,13 +75,8 @@ object PortabilityCheck {
             return PortabilityDecision.Unsupported
         }
 
-        val provider = capabilities.capabilitiesFor(link.source)
-        if (provider.overridesVideoInterceptor) {
-            return PortabilityDecision.RequiresPhone
-        }
-        if (link.extractorData != null && provider.overridesExtractorVerifier) {
-            return PortabilityDecision.RequiresPhone
-        }
+        // Interceptors/verifiers run on the TV when its extension is installed.
+        // Unknown extractor names and capability lookup errors do not prevent a direct send.
         if (!isSendableUrl(link.url)) {
             return PortabilityDecision.RequiresPhone
         }

@@ -20,8 +20,6 @@ import com.lagradost.cloudstream3.tvlink.handoff.PhoneResumePositionStore
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingSessionContext
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingStore
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileSnapshot
-import com.lagradost.cloudstream3.tvlink.handoff.ProviderCapabilities
-import com.lagradost.cloudstream3.tvlink.handoff.ProviderCapabilityLookup
 import com.lagradost.cloudstream3.tvlink.handoff.RemoteLinkGenerator
 import com.lagradost.cloudstream3.tvlink.handoff.SendToTvRequest
 import com.lagradost.cloudstream3.tvlink.handoff.HandoffFailure
@@ -381,7 +379,7 @@ class ProductionHandoffLoopbackTest {
                 state = phoneObserved,
                 bindingStore = phoneBindingStore,
                 headerCache = phoneCache,
-                capabilities = ProviderCapabilityLookup { ProviderCapabilities() },
+                capabilities = productionProviderCapabilityLookup(),
                 scope = scope,
                 contextForTarget = { target ->
                     ProfileBindingSessionContext(
@@ -436,7 +434,7 @@ class ProductionHandoffLoopbackTest {
 
             @Suppress("DEPRECATION")
             val link = ExtractorLink(
-                source = "PlaceholderProvider",
+                source = "FixtureExtension",
                 name = "Direct",
                 url = "https://media.example/video.mp4",
                 referer = "https://media.example/page",

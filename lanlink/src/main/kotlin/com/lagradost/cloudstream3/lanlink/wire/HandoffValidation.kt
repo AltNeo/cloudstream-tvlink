@@ -205,7 +205,7 @@ object HandoffValidation {
 
     private fun validateHeader(value: WireHeader) {
         validateName("WireHeader.apiName", value.apiName)
-        validateUrl("WireHeader.url", value.url)
+        validateText("WireHeader.url", value.url, allowBlank = false, maxBytes = HandoffLimits.MAX_URL_UTF8_BYTES)
         validateName("WireHeader.name", value.name)
         value.poster?.let { validateUrl("WireHeader.poster", it) }
     }

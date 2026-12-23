@@ -66,8 +66,9 @@ class HandoffValidationTest {
             }
         }
 
-        // Every URL-shaped field uses the same policy.
-        assertRejected(sample.copy(header = sample.header.copy(url = "file:///etc/passwd")))
+        // URL-shaped media/poster fields use the shared policy; header.url is metadata text.
+        assertAccepted(sample.copy(header = sample.header.copy(url = "file:///etc/passwd")))
+        assertAccepted(sample.copy(header = sample.header.copy(url = "https://user:pass@media.example/show")))
         assertRejected(sample.copy(header = sample.header.copy(poster = "https://127.0.0.1/poster.png")))
         assertRejected(sample.copy(episode = sample.episode.copy(poster = "https://localhost/poster.png")))
         assertRejected(
@@ -79,9 +80,6 @@ class HandoffValidationTest {
         )
         assertRejected(
             sample.copy(subs = listOf(sample.subs[0].copy(url = "file:///tmp/sub.vtt"))),
-        )
-        assertRejected(
-            sample.copy(header = sample.header.copy(url = "https://user:pass@media.example/show")),
         )
         assertRejected(
             sample.copy(header = sample.header.copy(poster = "https://user@media.example/poster.png")),
@@ -147,12 +145,11 @@ class HandoffValidationTest {
         val header = body["header"] as JsonObject
         val badDecoded = JsonObject(
             root + ("body" to JsonObject(
-                body + ("header" to JsonObject(header + ("url" to JsonPrimitive("https://127.0.0.1/secret")))),
+                body + ("header" to JsonObject(header + ("url" to JsonPrimitive("header-secret\u0000")))),
             )),
         )
         val decodeError = assertThrowsWireFormat { WireCodec.decode(badDecoded.toString()) }
-        assertNoValue(decodeError, "127.0.0.1")
-        assertNoValue(decodeError, "secret")
+        assertNoValue(decodeError, "header-secret")
 
         // Credential header names fail closed case-insensitively on every header map.
         val credentialNames = listOf(
@@ -936,6 +933,38 @@ class HandoffValidationTest {
     private enum class Kind { URL, REFERER_FIELD, HEADER_REFERER, HEADER_ORIGIN }
 
     @Test
+    fun header_url_accepts_opaque_metadata_and_rejects_blank_oversize_or_forbidden_text() {
+        val sample = sampleHandoff()
+        val accepted = listOf(
+            """{"source":"fixture","episode":2001,"note":"opaque metadata"}""",
+            "file:///etc/passwd",
+            "https://user:pass@media.example/show",
+            "https://127.0.0.1/secret",
+            "fixture:episode/2001",
+            "x".repeat(HandoffLimits.MAX_URL_UTF8_BYTES),
+        )
+        for (value in accepted) {
+            assertAccepted(sample.copy(header = sample.header.copy(url = value)))
+        }
+        val rejected = listOf(
+            "",
+            "   ",
+            "x".repeat(HandoffLimits.MAX_URL_UTF8_BYTES + 1),
+            "\u00e9".repeat(HandoffLimits.MAX_URL_UTF8_BYTES / 2 + 1),
+            "opaque\u0000metadata",
+            "opaque\nmetadata",
+            "opaque\u202Emetadata",
+            "opaque\ud800metadata",
+        )
+        for (value in rejected) {
+            val error = assertRejected(sample.copy(header = sample.header.copy(url = value)))
+            if (value.startsWith("opaque")) {
+                assertNoValue(error, "opaque")
+            }
+        }
+    }
+
+    @Test
     fun url_policy_reference_vectors_apply_to_every_location() {
         val sample = sampleHandoff()
         val link = sample.links[0] as WireLink.Direct
@@ -947,7 +976,6 @@ class HandoffValidationTest {
             sample.withLink(link.copy(audio = listOf(audio.copy(url = v))))
         }
         locations += Triple(Kind.URL, "sub.url") { v -> sample.copy(subs = listOf(sub.copy(url = v))) }
-        locations += Triple(Kind.URL, "header.url") { v -> sample.copy(header = sample.header.copy(url = v)) }
         locations += Triple(Kind.URL, "header.poster") { v ->
             sample.copy(header = sample.header.copy(poster = v))
         }

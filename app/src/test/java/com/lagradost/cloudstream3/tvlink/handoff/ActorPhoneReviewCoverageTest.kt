@@ -7,6 +7,7 @@ import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingOffer
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingQuote
+import com.lagradost.cloudstream3.lanlink.wire.WireCodec
 import com.lagradost.cloudstream3.lanlink.wire.WireHeader
 import com.lagradost.cloudstream3.lanlink.wire.WireMediaType
 import com.lagradost.cloudstream3.tvlink.TvLinkPhoneInbound
@@ -531,7 +532,7 @@ class ActorPhoneReviewCoverageTest {
             job.join()
         } finally { partial.stop() }
 
-        // >60k final payload rejects before any Offer/Quote/prompt/store.
+        // Near-60k final payload is body-trimmed keeping usable links and still sends.
         val headers = LinkedHashMap<String, String>().apply {
             put("User-Agent", "PlaceholderUA/1.0")
             for (i in 0 until 19) put("X-H$i", "v".repeat(300))
@@ -541,15 +542,23 @@ class ActorPhoneReviewCoverageTest {
         }
         val budget = Harness()
         try {
+            seed(budget.store)
+            budget.transport.handoffOk = true
             val job = budget.launchSend(request("op-over-budget", links))
-            awaitUpdate(budget.backend, "op-over-budget") {
-                it is TvHandoffStatus.CantPlay && it.failure == HandoffFailure.UNSUPPORTED
-            }
+            val deadline = System.nanoTime() + 3_000_000_000L
+            while (budget.transport.handoffs.isEmpty() && System.nanoTime() < deadline) delay(10)
+            val handoff = budget.transport.handoffs.single()
+            assertTrue(handoff.links.isNotEmpty())
+            assertTrue(handoff.links.size < links.size)
+            assertTrue(WireCodec.encode(WireCodec.handoffEnvelope(handoff, 1L)).isNotEmpty())
+            awaitUpdate(budget.backend, "op-over-budget") { it is TvHandoffStatus.Sending }
+            budget.backend.onHandoffStatus(
+                HandoffStatus(handoff.id, HandoffState.STARTED),
+                budget.sessionPort.session!!,
+            )
+            awaitUpdate(budget.backend, "op-over-budget") { it is TvHandoffStatus.Playing }
             job.join()
-            assertTrue(budget.transport.offers.isEmpty())
-            assertTrue(budget.transport.quotes.isEmpty())
-            assertTrue(budget.transport.decisions.isEmpty())
-            assertTrue(budget.store.bindingFor(peerId) == null)
+            assertTrue(budget.store.bindingFor(peerId) != null)
         } finally { budget.stop() }
     }
 

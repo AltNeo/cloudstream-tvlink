@@ -2,6 +2,12 @@ package com.lagradost.cloudstream3.tvlink.handoff
 
 import com.lagradost.cloudstream3.AudioFile
 import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.lanlink.wire.Handoff
+import com.lagradost.cloudstream3.lanlink.wire.HandoffLimits
+import com.lagradost.cloudstream3.lanlink.wire.HandoffValidation
+import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingRef
+import com.lagradost.cloudstream3.lanlink.wire.WireCodec
+import com.lagradost.cloudstream3.lanlink.wire.WireFormatException
 import com.lagradost.cloudstream3.lanlink.wire.WireLinkType
 import com.lagradost.cloudstream3.lanlink.wire.WireMediaType
 import com.lagradost.cloudstream3.lanlink.wire.WireWatchState
@@ -24,6 +30,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 class WireMapperTest {
@@ -282,11 +289,11 @@ class WireMapperTest {
         )
 
         assertEquals(
-            listOf("https://media.example/first.mp4", "https://media.example/preferred.m3u8"),
+            listOf("https://media.example/preferred.m3u8", "https://media.example/first.mp4"),
             mapped.links.map { it.url },
         )
-        assertEquals(listOf("Healthy First", "Healthy Preferred"), mapped.links.map { it.name })
-        assertEquals(1, mapped.preferredLink)
+        assertEquals(listOf("Healthy Preferred", "Healthy First"), mapped.links.map { it.name })
+        assertEquals(0, mapped.preferredLink)
         assertEquals(1, mapped.subs.size)
         assertEquals("https://media.example/subs/healthy.vtt", mapped.subs.single().url)
         assertEquals(1, mapped.droppedSubs)
@@ -486,17 +493,25 @@ class WireMapperTest {
 
         assertEquals("", logs)
         assertEquals(
-            listOf("https://media.example/mixed.mp4", "https://media.example/header-referer.mp4"),
+            listOf(
+                "https://media.example/header-referer.mp4",
+                "https://media.example/mixed.mp4",
+                "https://media.example/interceptor.mp4",
+            ),
             mapped.links.map { it.url },
         )
-        val mixed = mapped.links[0]
+        assertEquals(
+            listOf("Header Referer", "Mixed Healthy", "Placeholder Direct"),
+            mapped.links.map { it.name },
+        )
+        val mixed = mapped.links[1]
         assertEquals(1, mixed.audio.size)
         assertEquals("https://media.example/audio-ok.m4a", mixed.audio.single().url)
         assertEquals(
             mapOf("User-Agent" to "PlaceholderAudioUA/1.0", "X-Audio" to "keep"),
             mixed.audio.single().headers,
         )
-        val headerRef = mapped.links[1]
+        val headerRef = mapped.links[0]
         assertEquals("https://media.example/watch/header-only", headerRef.referer)
         assertEquals(
             mapOf(
@@ -506,7 +521,7 @@ class WireMapperTest {
             ),
             headerRef.headers,
         )
-        assertEquals(1, mapped.preferredLink)
+        assertEquals(0, mapped.preferredLink)
 
         assertEquals(1, mapped.droppedSubs)
         assertEquals(1, mapped.subs.size)
@@ -516,7 +531,6 @@ class WireMapperTest {
             mapOf(
                 "MixedSource" to WireMapperDropCounts(credential = 1),
                 "CookieSource" to WireMapperDropCounts(credential = 1),
-                "InterceptorSource" to WireMapperDropCounts(requiresPhone = 1),
                 "LocalSource" to WireMapperDropCounts(requiresPhone = 1),
                 "ConflictSource" to WireMapperDropCounts(requiresPhone = 1),
                 "DrmSource" to WireMapperDropCounts(unsupported = 1),
@@ -525,7 +539,7 @@ class WireMapperTest {
             ),
             mapped.droppedBySource,
         )
-        assertEquals(8, mapped.droppedResourceCount)
+        assertEquals(7, mapped.droppedResourceCount)
     }
 
     @Test
@@ -575,7 +589,7 @@ class WireMapperTest {
             subtitles = listOf(duplicateSub, healthySub),
         )
 
-        assertNull(mapped.episode.name)
+        assertEquals("Unknown", mapped.episode.name)
         assertEquals(0, mapped.episode.episode)
         assertNull(mapped.episode.seasonIndex)
         assertNull(mapped.episode.season)
@@ -685,6 +699,204 @@ class WireMapperTest {
         assertTrue(mapped.toString().contains("linkCount=64"))
         assertTrue(mapped.toString().contains("droppedResources=3"))
     }
+
+    @Test
+    fun mapper_sanitizes_metadata_accepts_opaque_json_header_url_and_keeps_capped_resources() {
+        val opaqueHeaderUrl = """{"source":"fixture","episode":2001,"note":"opaque metadata"}"""
+        val oversizedHeader = header().copy(
+            apiName = "Provider\nName" + "a".repeat(300),
+            name = "Show\u202E" + "b".repeat(400),
+            url = opaqueHeaderUrl,
+        )
+        val oversizedEpisode = episode().copy(
+            headerName = "Header\u0007" + "h".repeat(400),
+            apiName = "Api\nName" + "i".repeat(300),
+            name = "Episode\u0000" + "e".repeat(400),
+            data = "{\"payload\":\"" + "d".repeat(10_000) + "\"}",
+        )
+        val longSub = subtitle(
+            "https://media.example/subs/clean.vtt",
+            originalName = "Subtitle\u202E" + "s".repeat(400),
+            nameSuffix = "EN\n" + "n".repeat(400),
+            mimeType = "text/vtt\u0001" + "m".repeat(400),
+            languageCode = "en\u0000" + "l".repeat(400),
+        )
+        val links = (0 until HandoffLimits.MAX_LINKS + 2).map { index ->
+            directLink(
+                source = "FixtureExtension",
+                name = "Link $index",
+                url = "https://media.example/link-$index.mp4",
+                headers = mapOf("User-Agent" to "PlaceholderUA/1.0"),
+            )
+        }
+        val subtitles = listOf(longSub) + (0 until HandoffLimits.MAX_SUBS + 2).map { index ->
+            subtitle(
+                "https://media.example/subs/sub-$index.vtt",
+                originalName = "Sub $index",
+                nameSuffix = "S$index",
+            )
+        }
+
+        val mapped = WireMapper.map(
+            header = oversizedHeader,
+            episode = oversizedEpisode,
+            links = links,
+            capabilities = lookup(),
+            subtitles = subtitles,
+            preferredLink = HandoffLimits.MAX_LINKS + 1,
+        )
+
+        assertEquals(0, mapped.overflow.metadata)
+        assertEquals(2, mapped.overflow.links)
+        assertEquals(3, mapped.overflow.subs)
+        assertEquals(3, mapped.droppedSubs)
+        assertTrue(mapped.hasOverflow)
+        assertEquals(HandoffLimits.MAX_LINKS, mapped.links.size)
+        assertEquals(HandoffLimits.MAX_SUBS, mapped.subs.size)
+        assertEquals("https://media.example/link-${HandoffLimits.MAX_LINKS + 1}.mp4", mapped.links.first().url)
+        assertEquals(0, mapped.preferredLink)
+        assertEquals(opaqueHeaderUrl, mapped.header.url)
+        assertTrue(mapped.header.apiName.startsWith("ProviderNamea"))
+        assertTrue(mapped.header.name.startsWith("Showb"))
+        assertTrue(mapped.episode.headerName.startsWith("Headerh"))
+        assertTrue(mapped.episode.apiName.startsWith("ApiNamei"))
+        assertTrue(mapped.episode.name!!.startsWith("Episodee"))
+        assertTrue(mapped.episode.data.startsWith("{\"payload\":\"ddd"))
+        listOf(
+            mapped.header.apiName, mapped.header.name, mapped.episode.headerName,
+            mapped.episode.apiName, mapped.episode.name!!,
+        ).forEach { value ->
+            assertTrue(HandoffValidation.utf8Size(value) <= HandoffLimits.MAX_NAME_UTF8_BYTES)
+            assertFalse(HandoffValidation.utf8Size(value) == 0)
+            assertFalse(value.any { it == '\n' || it == '\u0007' || it == '\u202E' || it == '\u0000' })
+        }
+        assertTrue(HandoffValidation.utf8Size(mapped.episode.data) <= HandoffLimits.MAX_URL_UTF8_BYTES)
+        assertEquals(1, mapped.subs.count { it.url == "https://media.example/subs/clean.vtt" })
+        val cleanSub = mapped.subs.first { it.url == "https://media.example/subs/clean.vtt" }
+        assertTrue(cleanSub.originalName.startsWith("Subtitles"))
+        assertTrue(cleanSub.nameSuffix.startsWith("ENn"))
+        assertTrue(cleanSub.mimeType.startsWith("text/vttm"))
+        assertTrue(HandoffValidation.utf8Size(cleanSub.languageCode!!) <= HandoffLimits.MAX_NAME_UTF8_BYTES)
+
+        val handoff = handoff(mapped)
+        HandoffValidation.validateHandoff(handoff)
+        assertTrue(WireCodec.encode(WireCodec.handoffEnvelope(handoff, 1L)).isNotEmpty())
+    }
+
+    @Test
+    fun mapper_encodes_spaces_in_link_audio_and_subtitle_urls() {
+        val spaceAudio = audio(
+            "https://media.example/audio track.m4a",
+            mapOf("User-Agent" to "PlaceholderUA/1.0"),
+        )
+        val spacedLink = directLink(
+            source = "FixtureExtension",
+            name = "Space Link",
+            url = "https://media.example/video file.mp4",
+            headers = mapOf("User-Agent" to "PlaceholderUA/1.0"),
+            audioTracks = listOf(spaceAudio),
+        )
+        val spacedSub = subtitle("https://media.example/subs/sub title.vtt")
+
+        val mapped = WireMapper.map(
+            header = header(),
+            episode = episode(),
+            links = listOf(spacedLink),
+            capabilities = lookup(),
+            subtitles = listOf(spacedSub),
+        )
+
+        assertEquals("https://media.example/video%20file.mp4", mapped.links.single().url)
+        assertEquals("https://media.example/audio%20track.m4a", mapped.links.single().audio.single().url)
+        assertEquals("https://media.example/subs/sub%20title.vtt", mapped.subs.single().url)
+        assertEquals(0, mapped.droppedResourceCount)
+        assertEquals(0, mapped.droppedSubs)
+        assertEquals(0, mapped.droppedAudio)
+        assertFalse(mapped.hasOverflow)
+    }
+
+    @Test
+    fun mapper_keeps_preferred_link_beyond_list_cap_and_reorders_it_first() {
+        val links = (0 until HandoffLimits.MAX_LINKS + 2).map { index ->
+            directLink(
+                source = "Source$index",
+                name = "Link $index",
+                url = "https://media.example/link-$index.mp4",
+                headers = mapOf("User-Agent" to "PlaceholderUA/1.0"),
+            )
+        }
+        val mapped = WireMapper.map(
+            header = header(),
+            episode = episode(),
+            links = links,
+            capabilities = lookup(),
+            preferredLink = HandoffLimits.MAX_LINKS + 1,
+        )
+
+        assertEquals(HandoffLimits.MAX_LINKS, mapped.links.size)
+        assertEquals("https://media.example/link-${HandoffLimits.MAX_LINKS + 1}.mp4", mapped.links.first().url)
+        assertEquals(0, mapped.preferredLink)
+        assertEquals(2, mapped.overflow.links)
+        assertEquals(2, mapped.droppedResourceCount)
+    }
+
+    @Test
+    fun mapper_fit_body_trims_subtitles_and_links_while_keeping_preferred() {
+        val links = (0 until 30).map { index ->
+            val headers = linkedMapOf("User-Agent" to "PlaceholderUA/1.0")
+            for (headerIndex in 0 until 15) {
+                headers["X-Pad-$headerIndex"] = "p".repeat(200)
+            }
+            directLink(
+                source = "Source$index",
+                name = "Link $index",
+                url = if (index == 25) "https://media.example/preferred.mp4"
+                else "https://media.example/link-$index.mp4",
+                headers = headers,
+            )
+        }
+        val subs = (0 until 3).map { index ->
+            subtitle("https://media.example/subs/sub-$index.vtt")
+        }
+        val mapped = WireMapper.map(
+            header = header(),
+            episode = episode(),
+            links = links,
+            capabilities = lookup(),
+            subtitles = subs,
+            preferredLink = 25,
+        )
+        assertEquals(30, mapped.links.size)
+        assertEquals(3, mapped.subs.size)
+        try {
+            WireCodec.encode(WireCodec.handoffEnvelope(handoff(mapped), 1L))
+            fail("fixture body must exceed the 60000-byte limit before fitBody")
+        } catch (error: WireFormatException) {
+            assertEquals("Handoff body exceeds 60000 bytes", error.message)
+        }
+
+        val fitted = WireMapper.fitBody(mapped)
+
+        assertTrue(fitted.links.size < mapped.links.size)
+        assertTrue(fitted.links.isNotEmpty())
+        assertTrue(fitted.subs.isEmpty())
+        assertEquals("https://media.example/preferred.mp4", fitted.links.first().url)
+        assertEquals(0, fitted.preferredLink)
+        assertTrue(WireCodec.encode(WireCodec.handoffEnvelope(handoff(fitted), 1L)).isNotEmpty())
+    }
+
+    private fun handoff(mapped: MappedHandoff, startPositionMs: Long = 0L): Handoff = Handoff(
+        id = "a".repeat(32),
+        leaseGen = 1L,
+        profile = ProfileBindingRef(2, 4, "0".repeat(32)),
+        header = mapped.header,
+        episode = mapped.episode,
+        siblings = null,
+        links = mapped.links,
+        subs = mapped.subs,
+        preferredLink = mapped.preferredLink,
+        startPositionMs = startPositionMs,
+    )
 
     private fun <T> captureLogs(block: () -> T): Pair<T, String> {
         val capturedOut = ByteArrayOutputStream()

@@ -1,8 +1,7 @@
 package com.lagradost.cloudstream3.tvlink
 
-import com.lagradost.cloudstream3.APIHolder
-import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.lanlink.wire.Handoff
+import com.lagradost.cloudstream3.lanlink.wire.HandoffState
 import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingOffer
@@ -65,8 +64,12 @@ internal class ReceiverSessionTransport(
         }
     }
 
-    override fun sendStatus(status: HandoffStatus): Boolean =
-        encodeAndSend { WireCodec.handoffStatusEnvelope(status, sequence.incrementAndGet()) }
+    override fun sendStatus(status: HandoffStatus): Boolean {
+        if (status.state == HandoffState.REJECTED) {
+            TvLinkLog.log("handoff reject reason=${status.reason?.name ?: "unsupported"}")
+        }
+        return encodeAndSend { WireCodec.handoffStatusEnvelope(status, sequence.incrementAndGet()) }
+    }
 
     override fun sendOffer(offer: ProfileBindingOffer): Boolean =
         encodeAndSend { WireCodec.profileBindingOfferEnvelope(offer, sequence.incrementAndGet()) }
@@ -201,33 +204,6 @@ internal class PhoneLiveHandoffAdapter(
     }
 }
 
-/** Real provider capability lookup for the phone mapper; lookup failures fail closed to phone. */
+/** Extractor source names need not identify a provider. TV playback applies installed hooks. */
 internal fun productionProviderCapabilityLookup(): ProviderCapabilityLookup =
-    ProviderCapabilityLookup { source ->
-        try {
-            val api = APIHolder.getApiFromNameNull(source) ?: return@ProviderCapabilityLookup ProviderCapabilities(
-                overridesVideoInterceptor = true,
-                overridesExtractorVerifier = true,
-            )
-            val methods = api.javaClass.methods
-            val overridesInterceptor = methods.any { method ->
-                method.name == "getVideoInterceptor" &&
-                    method.declaringClass != MainAPI::class.java &&
-                    MainAPI::class.java.isAssignableFrom(method.declaringClass)
-            }
-            val overridesVerifier = methods.any { method ->
-                method.name == "extractorVerifierJob" &&
-                    method.declaringClass != MainAPI::class.java &&
-                    MainAPI::class.java.isAssignableFrom(method.declaringClass)
-            }
-            ProviderCapabilities(
-                overridesVideoInterceptor = overridesInterceptor,
-                overridesExtractorVerifier = overridesVerifier,
-            )
-        } catch (_: Throwable) {
-            ProviderCapabilities(
-                overridesVideoInterceptor = true,
-                overridesExtractorVerifier = true,
-            )
-        }
-    }
+    ProviderCapabilityLookup { ProviderCapabilities() }
