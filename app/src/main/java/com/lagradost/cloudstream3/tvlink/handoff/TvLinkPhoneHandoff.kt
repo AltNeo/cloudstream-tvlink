@@ -104,6 +104,7 @@ internal class TvLinkPhoneHandoff(
             preparing = true
             selectedPeer = peerId
             val ticket = ++preparationId
+            val initialProfile = currentSession()?.localProfile
             val target = mutableTargets.value.firstOrNull { it.peerId == peerId }
             val name = target?.name?.takeIf { it.isNotBlank() } ?: "TV"
             mutableStatus.value = TvHandoffUpdate(request.operationId, TvHandoffStatus.Sending(name))
@@ -111,8 +112,14 @@ internal class TvLinkPhoneHandoff(
             core.prepare(block = { preflight(request) }, completed = { mapped ->
                 if (!preparing || ticket != preparationId) return@prepare
                 preparing = false
-                mappedRequests[request] = mapped
                 val session = currentSession()
+                if (initialProfile != null && session?.localProfile != null && session.localProfile != initialProfile) {
+                    mutableStatus.value = TvHandoffUpdate(request.operationId,
+                        TvHandoffStatus.CantPlay(name, HandoffFailure.PROFILE_MISMATCH))
+                    waiters.remove(request.operationId)?.complete(Unit)
+                    return@prepare
+                }
+                mappedRequests[request] = mapped
                 val freshTarget = mutableTargets.value.firstOrNull { it.peerId == peerId }
                 val connected = freshTarget?.ready == true && session != null && session.authenticatedPeerId == peerId
                 val origin = if (connected) refreshSessionContext(session) ?: ActorOrigin(0L, peerId) else ActorOrigin(0L, peerId)
