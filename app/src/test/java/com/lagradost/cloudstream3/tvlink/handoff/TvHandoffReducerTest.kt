@@ -83,7 +83,7 @@ class TvHandoffReducerTest {
         hostKind: TvHostKind = TvHostKind.MAIN,
         s: ProfileBindingSessionContext = session(),
     ): TvLaunching = TvLaunching(
-        op = TvLaunchOperation(handoff(), originOf(s)), binding = binding(),
+        op = TvReducerLaunchOperation(handoff(), originOf(s)), binding = binding(),
         navRef = "nav:1", launchDeadlineMs = deadline, cacheDone = cache, mainReady = mainReady, navigateEmitted = navigate,
     )
 
@@ -174,7 +174,7 @@ class TvHandoffReducerTest {
             consent(),
             TvAwaitHandoff(consentOp(), binding(), 60_000L),
             launching(),
-            TvEnding(TvLaunchOperation(handoff(), ActorOrigin(phoneId, "token-1", 1L)), binding(), "nav:1", TvEndReason.TIMEOUT),
+            TvEnding(TvReducerLaunchOperation(handoff(), ActorOrigin(phoneId, "token-1", 1L)), binding(), "nav:1", TvEndReason.TIMEOUT),
             TvLaunched(handoff(), ActorOrigin(phoneId, "token-1", 1L)),
             TvFailed("handoff-1", ActorOrigin(phoneId, "token-1", 1L), HandoffFailure.NOT_READY),
             TvEnded(requestId, ActorOrigin(phoneId, "token-1", 1L), TvEndReason.DECLINED),

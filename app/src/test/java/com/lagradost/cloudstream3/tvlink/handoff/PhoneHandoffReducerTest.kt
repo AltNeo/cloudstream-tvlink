@@ -63,7 +63,7 @@ class PhoneHandoffReducerTest {
     private fun quote(reqId: String = requestId) = ProfileBindingQuote(reqId, 4, tvProfile.profileName, "Living Room TV", "Pixel 9", bindingId)
 
     private fun op(ctx: ProfileBindingSessionContext = ctx(), req: SendToTvRequest = request(), drops: List<DroppedSource> = emptyList()) =
-        PhoneOperation(req.operationId, tvId, "Living Room TV", req, originOf(ctx), ctx.localProfile!!, drops)
+        PhoneReducerOperation(req.operationId, tvId, "Living Room TV", req, originOf(ctx), ctx.localProfile!!, drops)
 
     private fun state(
         phase: PhonePhase,

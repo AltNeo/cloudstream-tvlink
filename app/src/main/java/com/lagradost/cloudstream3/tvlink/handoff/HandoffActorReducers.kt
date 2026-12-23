@@ -52,7 +52,7 @@ internal sealed interface PhoneInFlight : ActorInFlight {
     data class SendHandoff(val handoffId: String) : PhoneInFlight
 }
 
-internal data class PhoneOperation(
+internal data class PhoneReducerOperation(
     val operationId: String,
     val peerId: String,
     val tvName: String,
@@ -66,10 +66,10 @@ internal data class PhoneHandle(val operationId: String, val requestId: String? 
 
 internal sealed interface PhonePhase
 internal data object PhoneIdle : PhonePhase
-internal data class PhoneCheckBinding(val op: PhoneOperation, val lookupEffectId: String) : PhonePhase
+internal data class PhoneCheckBinding(val op: PhoneReducerOperation, val lookupEffectId: String) : PhonePhase
 internal enum class PhoneConsentSubphase { NEW_REQUEST_ID, SENDING_OFFER, WAIT_QUOTE, PROMPT, PERSISTING }
 internal data class PhoneConsenting(
-    val op: PhoneOperation,
+    val op: PhoneReducerOperation,
     val subphase: PhoneConsentSubphase,
     val requestId: String? = null,
     val quote: ProfileBindingQuote? = null,
@@ -82,22 +82,22 @@ internal data class PhoneConsenting(
 
 internal enum class PhoneSendStage { NEW_HANDOFF_ID, SENDING_HANDOFF, WAITING_STATUS }
 internal data class PhoneSending(
-    val op: PhoneOperation,
+    val op: PhoneReducerOperation,
     val stage: PhoneSendStage,
     val handoffId: String? = null,
     val profileRef: ProfileBindingRef? = null,
     val launchDeadlineMs: Long? = null,
 ) : PhonePhase
 
-internal data class PhonePlaying(val op: PhoneOperation) : PhonePhase
+internal data class PhonePlaying(val op: PhoneReducerOperation) : PhonePhase
 internal data class PhoneCantPlay(
-    val op: PhoneOperation,
+    val op: PhoneReducerOperation,
     val failure: HandoffFailure,
     val detail: String? = null,
     val canPlayHere: Boolean = false,
     val heldRequest: SendToTvRequest? = null,
 ) : PhonePhase
-internal data class PhoneCancelled(val op: PhoneOperation) : PhonePhase
+internal data class PhoneCancelled(val op: PhoneReducerOperation) : PhonePhase
 
 internal data class PhoneActorState(
     val ctx: ProfileBindingSessionContext? = null,
@@ -223,9 +223,9 @@ private class PhoneReducerRun(initial: PhoneActorState) {
     private fun setPhase(p: PhonePhase, status: TvHandoffStatus = st.status): PhoneReducerRun {
         st = st.copy(phase = p, status = status, inFlight = emptyMap()); return this
     }
-    private fun originForActive(op: PhoneOperation): ActorOrigin = op.origin
+    private fun originForActive(op: PhoneReducerOperation): ActorOrigin = op.origin
     private fun terminal(p: PhonePhase, status: TvHandoffStatus) = setPhase(p, status)
-    private fun notice(op: PhoneOperation, at: Long) {
+    private fun notice(op: PhoneReducerOperation, at: Long) {
         val eid = id()
         add(PhoneNotice(eid, op.origin, op.operationId, HandoffText.ALREADY_SENDING, at, at))
     }
@@ -233,19 +233,19 @@ private class PhoneReducerRun(initial: PhoneActorState) {
         val eid = id()
         add(PhoneRevokeBinding(eid, origin, peerId, at, at + ACTOR_EFFECT_BOUND_MS))
     }
-    private fun lookup(op: PhoneOperation, at: Long) {
+    private fun lookup(op: PhoneReducerOperation, at: Long) {
         val eid = id()
         add(PhoneLookupBinding(eid, op.origin, op.peerId, at, at + ACTOR_EFFECT_BOUND_MS), PhoneInFlight.Lookup)
         st = st.copy(phase = PhoneCheckBinding(op, eid))
     }
-    private fun newId(op: PhoneOperation, purpose: IdPurpose, at: Long): String {
+    private fun newId(op: PhoneReducerOperation, purpose: IdPurpose, at: Long): String {
         val eid = id()
         add(PhoneNewId(eid, op.origin, purpose, at, at + ACTOR_EFFECT_BOUND_MS), PhoneInFlight.NewId(purpose))
         return eid
     }
     fun finish() = PhoneReduction(st.copy(effectSeq = seq), effects)
 
-    private fun failureForGate(op: PhoneOperation): HandoffFailure? {
+    private fun failureForGate(op: PhoneReducerOperation): HandoffFailure? {
         val ctx = st.ctx ?: return HandoffFailure.DISCONNECTED
         if (!originMatches(ctx, op.origin) || !ctx.pinned || !ctx.authenticated) return HandoffFailure.DISCONNECTED
         val p = ctx.localProfile ?: return HandoffFailure.PHONE_PROFILE_LOCKED
@@ -255,7 +255,7 @@ private class PhoneReducerRun(initial: PhoneActorState) {
         return null
     }
 
-    private fun finishActiveFailure(op: PhoneOperation, failure: HandoffFailure, at: Long, hold: Boolean = true) {
+    private fun finishActiveFailure(op: PhoneReducerOperation, failure: HandoffFailure, at: Long, hold: Boolean = true) {
         val held = if (hold && failure == HandoffFailure.DISCONNECTED) op.request else null
         val can = failure == HandoffFailure.DISCONNECTED
         val detail = null
@@ -277,7 +277,7 @@ private class PhoneReducerRun(initial: PhoneActorState) {
         else -> ""
     }
 
-    private fun startSend(op: PhoneOperation, profileRef: ProfileBindingRef, at: Long) {
+    private fun startSend(op: PhoneReducerOperation, profileRef: ProfileBindingRef, at: Long) {
         val eid = newId(op, IdPurpose.HANDOFF_ID, at)
         st = st.copy(
             phase = PhoneSending(op, PhoneSendStage.NEW_HANDOFF_ID, profileRef = profileRef),
@@ -308,7 +308,7 @@ private class PhoneReducerRun(initial: PhoneActorState) {
         val req = event.request
         val ctx = st.ctx
         fun reject(f: HandoffFailure, detail: String? = null, can: Boolean = false) {
-            val op = PhoneOperation(req.operationId, event.peerId, event.tvName, req,
+            val op = PhoneReducerOperation(req.operationId, event.peerId, event.tvName, req,
                 origin = ctx?.let(::originOf) ?: ActorOrigin("", "", 0),
                 phoneProfile = ctx?.localProfile ?: ProfileSnapshot(0, "Phone", locked = true),
                 drops = event.drops)
@@ -326,7 +326,7 @@ private class PhoneReducerRun(initial: PhoneActorState) {
         if (ctx.authenticatedPeerId != event.peerId) { reject(HandoffFailure.NOT_READY); return }
         if (!ctx.pinned || !ctx.authenticated) { reject(HandoffFailure.DISCONNECTED, can = true); return }
         if (!ctx.playGranted || !ctx.eligibleLocalHost || !ctx.localAuthorized) { reject(HandoffFailure.NOT_READY); return }
-        val op = PhoneOperation(req.operationId, event.peerId, event.tvName, req, originOf(ctx), profile, event.drops)
+        val op = PhoneReducerOperation(req.operationId, event.peerId, event.tvName, req, originOf(ctx), profile, event.drops)
         st = st.copy(phase = PhoneIdle, status = TvHandoffStatus.Idle, inFlight = emptyMap())
         lookup(op, event.at)
     }
@@ -488,7 +488,7 @@ private class PhoneReducerRun(initial: PhoneActorState) {
         if (event.origin != op.origin) return
         clearEffect(event.effectId)
         val failure = when (kind) {
-            PhoneInFlight.SendHandoff -> HandoffFailure.DISCONNECTED
+            is PhoneInFlight.SendHandoff -> HandoffFailure.DISCONNECTED
             else -> HandoffFailure.NOT_READY
         }
         finishActiveFailure(op, failure, event.at, hold = failure == HandoffFailure.DISCONNECTED)
@@ -522,7 +522,7 @@ private class PhoneReducerRun(initial: PhoneActorState) {
                 if (event.origin != op.origin) return
                 clearEffect(event.effectId)
                 val failure = when (kind) {
-                    PhoneInFlight.SendHandoff -> HandoffFailure.DISCONNECTED
+                    is PhoneInFlight.SendHandoff -> HandoffFailure.DISCONNECTED
                     else -> HandoffFailure.NOT_READY
                 }
                 finishActiveFailure(op, failure, event.at, hold = failure == HandoffFailure.DISCONNECTED)
@@ -702,7 +702,7 @@ internal data class TvConsentOperation(
     val tvHandle: TvHandle = TvHandle(requestId),
 )
 
-internal data class TvLaunchOperation(
+internal data class TvReducerLaunchOperation(
     val handoff: Handoff,
     val origin: ActorOrigin,
 )
@@ -731,7 +731,7 @@ internal data class TvAwaitHandoff(
     val consentDeadlineMs: Long,
 ) : TvPhase
 internal data class TvLaunching(
-    val op: TvLaunchOperation,
+    val op: TvReducerLaunchOperation,
     val binding: ProfileBinding,
     val navRef: String,
     val launchDeadlineMs: Long,
@@ -742,7 +742,7 @@ internal data class TvLaunching(
 internal enum class TvEndReason { TIMEOUT, DISCONNECTED, PAUSE, PROFILE_LOCKED, PROFILE_MISMATCH, NOT_READY, FAILURE, DECLINED, CONSENT_TIMEOUT }
 internal enum class TokenInvalidationOutcome { WON, NAVIGATING }
 internal data class TvEnding(
-    val op: TvLaunchOperation,
+    val op: TvReducerLaunchOperation,
     val binding: ProfileBinding,
     val navRef: String,
     val reason: TvEndReason,
@@ -986,7 +986,7 @@ private class TvReducerRun(initial: TvActorState) {
         }
         st = st.copy(
             phase = TvLaunching(
-                op = TvLaunchOperation(handoff, origin), binding = binding, navRef = navRef,
+                op = TvReducerLaunchOperation(handoff, origin), binding = binding, navRef = navRef,
                 launchDeadlineMs = at + PROFILE_PLAY_START_TIMEOUT_MS,
                 cacheDone = false, mainReady = !hostSettings, navigateEmitted = false,
             ),
