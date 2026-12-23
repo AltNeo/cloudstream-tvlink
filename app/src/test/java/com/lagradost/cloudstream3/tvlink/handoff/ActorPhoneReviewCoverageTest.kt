@@ -373,13 +373,14 @@ class ActorPhoneReviewCoverageTest {
             val handoffDeadline = System.nanoTime() + 3_000_000_000L
             while (launch.transport.handoffs.isEmpty() && System.nanoTime() < handoffDeadline) delay(10)
             assertEquals(1, launch.transport.handoffs.size)
-            // Sent at 1_000; launch/play deadline is absolute +10 s from send completion.
+            // Wait for actor HandoffSent completion while fake clock is still 1_000, then advance
+            // to exactly the absolute 10 s launch/play deadline.
+            job.join()
             launch.now = 11_000L
             launch.backend.checkTimeouts(launch.now)
             awaitUpdate(launch.backend, "op-launch-timeout") {
                 it is TvHandoffStatus.CantPlay && it.failure == HandoffFailure.TIMEOUT
             }
-            job.join()
         } finally { launch.stop() }
     }
 
