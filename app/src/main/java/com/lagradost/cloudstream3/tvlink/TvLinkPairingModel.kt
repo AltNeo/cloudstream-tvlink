@@ -70,12 +70,35 @@ internal fun tvLinkControls(
 
 internal fun safePhoneName(raw: String): String = BindingConsentText.clean(raw, "Phone")
 
-/** Full paired-phone list for the TV screen (names bounded/sanitized; no truncation). */
-internal fun tvLinkPairedNames(peers: List<TvLinkUiPeer>): List<String> =
-    peers.map { safePhoneName(it.name) }
-
-internal fun tvLinkPhoneReadiness(state: TvLinkUiState, peer: TvLinkUiPeer): String = when {
-    state.livePeerId == peer.id && state.liveStatus == TvLinkPhoneStatus.READY -> "Connected"
-    state.livePeerId == peer.id && state.liveStatus == TvLinkPhoneStatus.CONNECTING -> "Connecting..."
-    else -> "Paired"
+/** Full paired-phone list for the TV screen; duplicate names get a short bounded suffix. */
+internal fun tvLinkPairedNames(peers: List<TvLinkUiPeer>): List<String> {
+    val base = peers.map { safePhoneName(it.name) }
+    val totals = base.groupingBy { it }.eachCount()
+    val ordinals = HashMap<String, Int>()
+    return base.map { name ->
+        val total = totals[name] ?: 1
+        if (total <= 1) {
+            name
+        } else {
+            val ordinal = (ordinals[name] ?: 0) + 1
+            ordinals[name] = ordinal
+            val suffix = " ($ordinal)"
+            val room = (BindingConsentText.MAX_NAME_CHARS - suffix.length).coerceAtLeast(1)
+            truncateCodePoints(name, room) + suffix
+        }
+    }
 }
+
+private fun truncateCodePoints(value: String, maxCodePoints: Int): String {
+    var count = 0
+    var index = 0
+    while (index < value.length && count < maxCodePoints) {
+        val codePoint = value.codePointAt(index)
+        index += Character.charCount(codePoint)
+        count++
+    }
+    return value.substring(0, index)
+}
+
+internal fun tvLinkPhoneReadiness(state: TvLinkUiState, peer: TvLinkUiPeer): String =
+    if (peer.id in state.connectedPeerIds) "Connected" else "Not connected"

@@ -11,6 +11,7 @@ import com.lagradost.cloudstream3.lanlink.pairing.PairingWindow
 import com.lagradost.cloudstream3.lanlink.session.PinnedIkReconnect
 import com.lagradost.cloudstream3.lanlink.transport.InboundEnd
 import com.lagradost.cloudstream3.lanlink.wire.Bye
+import com.lagradost.cloudstream3.lanlink.wire.DisplayName
 import com.lagradost.cloudstream3.lanlink.wire.WireCodec
 import java.io.File
 import java.net.ConnectException
@@ -26,7 +27,9 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -142,6 +145,7 @@ class ReceiverRuntimeIntegrationTest {
                 assertEquals(listOf("phone-1" to "Phone"), events)
                 assertEquals(1, harness.state.peers().size)
                 assertEquals("phone-1", harness.state.peers().single().deviceId)
+                assertEquals("Phone", harness.state.peer("phone-1")?.name)
             } finally {
                 listener.close()
             }
@@ -184,8 +188,193 @@ class ReceiverRuntimeIntegrationTest {
         )
     }
 
-    private class Harness(directory: File) : AutoCloseable {
-        val state = observeTvLinkState(TvLinkStateStore(directory))
+    @Test
+    fun authenticated_pair_display_name_updates_exact_peer_and_preserves_others_durably() {
+        val directory = folder.newFolder()
+        val otherKey = ByteArray(32) { 9 }
+        Harness(directory).use { harness ->
+            harness.state.trustPeer(
+                TvLinkPeer(
+                    "phone-2", "Other Phone", otherKey,
+                    endpoint = "192.0.2.11:46910", grants = setOf("play", "control"),
+                ),
+            )
+            harness.startMain(Any())
+            harness.pairTrustedPhone(displayName = "Pixel 9")
+            assertEquals("Pixel 9", harness.state.peer("phone-1")?.name)
+            val preserved = requireNotNull(harness.state.peer("phone-2"))
+            assertEquals("Other Phone", preserved.name)
+            assertEquals("192.0.2.11:46910", preserved.endpoint)
+            assertEquals(setOf("play", "control"), preserved.grants)
+            val reopened = TvLinkStateStore(directory)
+            assertEquals("Pixel 9", reopened.peer("phone-1")?.name)
+            assertEquals("Other Phone", reopened.peer("phone-2")?.name)
+        }
+    }
+
+    @Test
+    fun reconnect_display_name_renames_only_the_authenticated_peer() {
+        val directory = folder.newFolder()
+        val otherKey = ByteArray(32) { 9 }
+        val phonePublic = QualifiedIdentityPublicKey.publicKey(phoneKey)
+        Harness(directory).use { harness ->
+            harness.state.trustPeer(TvLinkPeer("phone-1", "Old Phone", phonePublic, grants = setOf("play")))
+            harness.state.trustPeer(
+                TvLinkPeer("phone-2", "Other Phone", otherKey, grants = setOf("play", "control")),
+            )
+            harness.startMain(Any())
+            harness.establishPinned().use { established ->
+                established.sendDisplayName("New Phone")
+                waitUntil { harness.state.peer("phone-1")?.name == "New Phone" }
+                assertEquals("New Phone", harness.state.peer("phone-1")?.name)
+                assertEquals("Other Phone", harness.state.peer("phone-2")?.name)
+                val reopened = TvLinkStateStore(directory)
+                assertEquals("New Phone", reopened.peer("phone-1")?.name)
+                assertEquals("Other Phone", reopened.peer("phone-2")?.name)
+                assertEquals(setOf("play"), reopened.peer("phone-1")?.grants)
+                established.sendBye()
+                established.assertClosed(
+                    "TVLINK-RED:reconnect_display_name_renames_only_the_authenticated_peer",
+                )
+            }
+        }
+    }
+
+    @Test
+    fun old_missing_display_name_keeps_existing_name_and_connection() {
+        val directory = folder.newFolder()
+        val phonePublic = QualifiedIdentityPublicKey.publicKey(phoneKey)
+        Harness(directory).use { harness ->
+            harness.state.trustPeer(TvLinkPeer("phone-1", "Existing Phone", phonePublic))
+            harness.startMain(Any())
+            harness.establishPinned().use { established ->
+                assertEquals("Existing Phone", harness.state.peer("phone-1")?.name)
+                established.sendBye()
+                established.assertClosed(
+                    "TVLINK-RED:old_missing_display_name_keeps_existing_name_and_connection",
+                )
+            }
+            assertEquals("Existing Phone", TvLinkStateStore(directory).peer("phone-1")?.name)
+        }
+    }
+
+    @Test
+    fun presence_callbacks_never_run_under_runtime_lock_and_close_ends_disconnected() {
+        val directory = folder.newFolder()
+        val phonePublic = QualifiedIdentityPublicKey.publicKey(phoneKey)
+        val runtimeLock = AtomicReference<Any?>(null)
+        val callbackHeldRuntimeLock = AtomicBoolean(false)
+        val callbackEvents = CopyOnWriteArrayList<String>()
+        val wrapper: (ObservedTvLinkState) -> ObservedTvLinkState = { raw ->
+            object : ObservedTvLinkState by raw {
+                override fun onPeerConnected(peerId: String) {
+                    val lock = runtimeLock.get()
+                    if (lock != null && Thread.holdsLock(lock)) callbackHeldRuntimeLock.set(true)
+                    callbackEvents += "Connected:$peerId"
+                    raw.onPeerConnected(peerId)
+                }
+
+                override fun onPeerDisconnected(peerId: String) {
+                    val lock = runtimeLock.get()
+                    if (lock != null && Thread.holdsLock(lock)) callbackHeldRuntimeLock.set(true)
+                    callbackEvents += "Disconnected:$peerId"
+                    raw.onPeerDisconnected(peerId)
+                }
+            }
+        }
+        Harness(directory, wrapper).use { harness ->
+            harness.state.trustPeer(TvLinkPeer("phone-1", "Phone", phonePublic))
+            harness.startMain(Any())
+            val lockField = TvLinkReceiverRuntime::class.java.getDeclaredField("lock").apply { isAccessible = true }
+            runtimeLock.set(lockField.get(harness.runtime))
+            val established = harness.establishPinned()
+            try {
+                waitUntil { harness.state.connectedPeers().contains("phone-1") }
+                harness.runtime.stop()
+                waitUntil { harness.state.connectedPeers().isEmpty() }
+                assertFalse("presence callbacks must run outside runtime lock", callbackHeldRuntimeLock.get())
+                assertEquals(
+                    listOf("Connected:phone-1", "Disconnected:phone-1"),
+                    callbackEvents,
+                )
+            } finally {
+                established.close()
+            }
+        }
+    }
+
+    @Test
+    fun repeated_varying_display_names_update_only_first_per_live_session() {
+        val directory = folder.newFolder()
+        val phonePublic = QualifiedIdentityPublicKey.publicKey(phoneKey)
+        Harness(directory).use { harness ->
+            harness.state.trustPeer(TvLinkPeer("phone-1", "Old Phone", phonePublic))
+            harness.startMain(Any())
+            val changes = java.util.concurrent.atomic.AtomicInteger()
+            val listener = harness.state.addPeerChangedListener { changes.incrementAndGet() }
+            try {
+                harness.establishPinned().use { established ->
+                    established.sendDisplayName("First Phone")
+                    waitUntil { harness.state.peer("phone-1")?.name == "First Phone" }
+                    val writesAfterFirst = changes.get()
+                    established.sendDisplayName("Second Phone")
+                    established.sendDisplayName("Third Phone")
+                    established.sendBye()
+                    established.assertClosed(
+                        "TVLINK-RED:repeated_varying_display_names_update_only_first_per_live_session",
+                    )
+                    assertEquals("First Phone", harness.state.peer("phone-1")?.name)
+                    assertEquals("only one durable name update per live session", writesAfterFirst, changes.get())
+                    assertEquals("First Phone", TvLinkStateStore(directory).peer("phone-1")?.name)
+                }
+            } finally {
+                listener.close()
+            }
+        }
+    }
+
+    @Test
+    fun hostile_long_display_name_is_rejected_without_touching_peer_names() {
+        val directory = folder.newFolder()
+        val otherKey = ByteArray(32) { 9 }
+        val phonePublic = QualifiedIdentityPublicKey.publicKey(phoneKey)
+        Harness(directory).use { harness ->
+            harness.state.trustPeer(TvLinkPeer("phone-1", "Old Phone", phonePublic))
+            harness.state.trustPeer(TvLinkPeer("phone-2", "Other Phone", otherKey))
+            harness.startMain(Any())
+            harness.establishPinned().use { established ->
+                val oversized = "x".repeat(300)
+                established.sendRawPlaintext(
+                    """{"v":1,"seq":1,"t":"DisplayName","body":{"name":"$oversized"}}""",
+                )
+                established.assertClosed(
+                    "TVLINK-RED:hostile_long_display_name_is_rejected_without_touching_peer_names",
+                )
+            }
+            assertEquals("Old Phone", harness.state.peer("phone-1")?.name)
+            assertEquals("Other Phone", harness.state.peer("phone-2")?.name)
+            val reopened = TvLinkStateStore(directory)
+            assertEquals("Old Phone", reopened.peer("phone-1")?.name)
+            assertEquals("Other Phone", reopened.peer("phone-2")?.name)
+        }
+    }
+
+    private fun waitUntil(timeoutMillis: Long = 3_000, condition: () -> Boolean) {
+        val deadline = System.nanoTime() + timeoutMillis * 1_000_000L
+        while (!condition()) {
+            if (System.nanoTime() >= deadline) {
+                throw AssertionError("Timed out waiting for condition")
+            }
+            Thread.sleep(10)
+        }
+    }
+
+    private class Harness(
+        directory: File,
+        wrapState: (ObservedTvLinkState) -> ObservedTvLinkState = { it },
+    ) : AutoCloseable {
+        private val baseState = observeTvLinkState(TvLinkStateStore(directory))
+        val state: ObservedTvLinkState = wrapState(baseState)
         val authorization = receiverLiveAuthorization()
         val dispatches = AtomicInteger()
         val stops = AtomicInteger()
@@ -238,7 +427,7 @@ class ReceiverRuntimeIntegrationTest {
         fun port(): Int = listenerPort.get(3, TimeUnit.SECONDS)
 
         /** Runs an authenticated XXpsk3 pairing for the already-trusted phone static key. */
-        fun pairTrustedPhone() {
+        fun pairTrustedPhone(displayName: String? = null) {
             runtime.setPairingScreenVisible(true)
             val offer = requireNotNull(runtime.issuePairingOffer())
             val psk = offer.token
@@ -258,6 +447,19 @@ class ReceiverRuntimeIntegrationTest {
                 phone.send(step.finalMessage)
                 transport.readMessage(requireNotNull(phone.take()))
                 phone.completeHandshake()
+                if (displayName != null) {
+                    phone.send(
+                        transport.writeMessage(
+                            WireCodec.encode(
+                                WireCodec.displayNameEnvelope(DisplayName(displayName), 1L),
+                            ).encodeToByteArray(),
+                        ),
+                    )
+                    val deadline = System.nanoTime() + 3_000_000_000L
+                    while (state.peer("phone-1")?.name != displayName && System.nanoTime() < deadline) {
+                        Thread.sleep(10)
+                    }
+                }
             } finally {
                 transport?.close()
                 exchange?.close()
@@ -349,6 +551,16 @@ class ReceiverRuntimeIntegrationTest {
         fun sendBye() {
             val bye = WireCodec.encode(WireCodec.byeEnvelope(Bye("closed"), 1)).encodeToByteArray()
             phone.send(transport.writeMessage(bye))
+        }
+
+        fun sendDisplayName(name: String) {
+            val encoded = WireCodec.encode(WireCodec.displayNameEnvelope(DisplayName(name), 2L))
+                .encodeToByteArray()
+            phone.send(transport.writeMessage(encoded))
+        }
+
+        fun sendRawPlaintext(text: String) {
+            phone.send(transport.writeMessage(text.encodeToByteArray()))
         }
 
         fun assertClosed(marker: String) {

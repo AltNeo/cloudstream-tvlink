@@ -179,6 +179,14 @@ data class Handoff(
             "preferredLink=$preferredLink, hasStartPosition=${startPositionMs != null})"
 }
 
+/** Optional authenticated phone display name. Never an identity; ignored by older peers. */
+@Serializable
+data class DisplayName(
+    val name: String,
+) {
+    override fun toString(): String = "DisplayName(nameLength=${name.length})"
+}
+
 @Serializable
 data class HandoffStatus(
     val id: String,
@@ -236,6 +244,8 @@ internal object HandoffWireRules {
     const val MAX_REASON_DETAIL_UTF8_BYTES = HandoffLimits.MAX_REASON_DETAIL_UTF8_BYTES
 
     fun validateHandoff(value: Handoff) = HandoffValidation.validateHandoff(value)
+
+    fun validateDisplayName(value: DisplayName) = HandoffValidation.validateDisplayName(value)
 
     fun validateStatus(value: HandoffStatus) = HandoffValidation.validateStatus(value)
 

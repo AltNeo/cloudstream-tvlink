@@ -49,6 +49,15 @@ class HandoffUiTextTest {
         val p = prompt(BindingConsentRole.TV)
         assertFalse(p.toString().contains("req-1"))
         assertFalse(p.toString().contains("Alex"))
+        val withPhone = BindingConsentPrompt(
+            "req-2", "Alex", "Living Room TV", "Family", BindingConsentRole.TV,
+            phoneName = "Pixel\u202E 9\u0000",
+        )
+        assertEquals("Pixel 9", withPhone.phoneName)
+        assertEquals("Play as Alex on Living Room TV, profile Family?", withPhone.text)
+        assertFalse(withPhone.toString().contains("Pixel"))
+        val withoutPhone = prompt(BindingConsentRole.TV)
+        assertEquals("", withoutPhone.phoneName)
     }
 
     @Test

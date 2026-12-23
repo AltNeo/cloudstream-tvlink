@@ -311,6 +311,7 @@ class ProductionHandoffLoopbackTest {
         )
         val phoneResumeStore = FakePhoneResumeStore(62_056L, 310_656L)
         val tvResumeStore = FakeTvResumeStore(38_068L, 310_656L)
+        var phoneDeviceName = "Pixel 9"
         val receiverPort = createProductionReceiverSessionPort(
             bindingStore = tvBindingStore,
             launcher = tvLauncher,
@@ -362,6 +363,7 @@ class ProductionHandoffLoopbackTest {
             ioDispatcher = Dispatchers.IO,
             discoveryHints = discoveryEndpointHints(),
             phoneStateSink = MutableStateFlow(TvLinkPhoneState()),
+            localDeviceName = { phoneDeviceName },
         )
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             val phoneCache = FakeCache()
@@ -393,7 +395,7 @@ class ProductionHandoffLoopbackTest {
                         eligibleLocalHost = true,
                         localAuthorized = true,
                         localProfile = ProfileSnapshot(2, "Phone Profile"),
-                        localDeviceName = "Pixel 9",
+                        localDeviceName = phoneDeviceName,
                     )
                 },
                 clockMillis = { System.nanoTime() / 1_000_000L },
@@ -416,6 +418,12 @@ class ProductionHandoffLoopbackTest {
             assertEquals(tvDeviceId, pairedTvId)
             val pairedPhoneId = tvStateStore.peers().single().deviceId
             assertTrue("TV pairing must preserve current-build peer-* store id", pairedPhoneId.startsWith("peer-"))
+            val nameDeadline = System.nanoTime() + 5_000_000_000L
+            while (tvStateStore.peer(pairedPhoneId)?.name != phoneDeviceName && System.nanoTime() < nameDeadline) {
+                delay(20)
+            }
+            assertEquals("TV pairing must store authenticated phone display name", phoneDeviceName, tvStateStore.peer(pairedPhoneId)?.name)
+            assertEquals(phoneDeviceName, TvLinkStateStore(tvDir).peer(pairedPhoneId)?.name)
             val alreadyPairedTvStore = TvLinkStateStore(tvDir)
             assertEquals(pairedPhoneId, alreadyPairedTvStore.peers().single().deviceId)
 
@@ -468,7 +476,9 @@ class ProductionHandoffLoopbackTest {
 
             val tvPrompt = awaitTvPrompt(receiverPort)
             assertEquals(pairedPhoneId, tvPrompt.authenticatedPeerId)
+            assertEquals("TV approval prompt must use the phone display name", phoneDeviceName, tvPrompt.prompt.phoneName)
             val phonePrompt = awaitPhonePrompt(wiring.backend)
+            assertEquals("phone approval prompt must carry the same display name", phoneDeviceName, phonePrompt.phoneName)
             val requestId = phonePrompt.requestId
             val phoneOperation = requireNotNull(wiring.backend.promptOwner(requestId))
 
@@ -510,6 +520,7 @@ class ProductionHandoffLoopbackTest {
             afterSuccessJob.join()
 
             // Disconnect after Playing ends the phone target; reconnect replaces the session.
+            phoneDeviceName = "Pixel 9 Pro"
             phoneRuntime.disconnect()
             val goneDeadline = System.nanoTime() + 5_000_000_000L
             while (phoneRuntime.targets.value.isNotEmpty() && System.nanoTime() < goneDeadline) {
@@ -585,6 +596,13 @@ class ProductionHandoffLoopbackTest {
             }
             awaitStatus(wiring.backend, "op-e2e-direct") { it is TvHandoffStatus.Playing }
             assertEquals("op-e2e-direct", wiring.backend.status.value.operationId)
+            val renameDeadline = System.nanoTime() + 5_000_000_000L
+            while (tvStateStore.peer(pairedPhoneId)?.name != "Pixel 9 Pro" && System.nanoTime() < renameDeadline) {
+                delay(20)
+            }
+            assertEquals("reconnect rename must update only the authenticated peer", "Pixel 9 Pro", tvStateStore.peer(pairedPhoneId)?.name)
+            assertEquals("reconnect rename must stay durable", "Pixel 9 Pro", TvLinkStateStore(tvDir).peer(pairedPhoneId)?.name)
+            assertEquals(1, tvStateStore.peers().size)
             assertTrue("TV must launch direct Handoff after automatic reconnect", tvHost.navigations.get() >= 3)
             directJob.join()
             assertProductionChooserShows(wiring, tvDeviceId, episode)
@@ -603,6 +621,8 @@ class ProductionHandoffLoopbackTest {
             val phoneFirstJob = scope.launch { wiring.backend.send(tvDeviceId, phoneFirstReq) }
             val pfPhonePrompt = awaitPhonePrompt(wiring.backend)
             val pfTvPrompt = awaitTvPrompt(receiverPort)
+            assertEquals("renamed phone name must reach approval prompt", "Pixel 9 Pro", pfTvPrompt.prompt.phoneName)
+            assertEquals("Pixel 9 Pro", pfPhonePrompt.phoneName)
             val pfHandle = requireNotNull(wiring.backend.promptOwner(pfPhonePrompt.requestId))
             assertTrue(withContext(Dispatchers.IO) { pfHandle.allow() })
             val beforePhoneFirst = tvHost.navigations.get()

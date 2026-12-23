@@ -23,6 +23,8 @@ data class ProfileConsentPrompt(
     val tvName: String,
     val tvProfile: String,
     val role: ProfileConsentRole,
+    /** Display-only phone name shown on TV approval; never identity. */
+    val phoneName: String = "",
 ) {
     val text: String get() = BindingConsentText.prompt(phoneProfile, tvName, tvProfile)
     override fun toString(): String =
@@ -63,6 +65,7 @@ internal fun phoneConsentProjection(
                         tvName = q.tvName,
                         tvProfile = q.tvProfileName,
                         role = ProfileConsentRole.PHONE,
+                        phoneName = q.phoneName,
                     ),
                 )
                 p.localApproved -> ProfileBindingConsentUiState.Sending(req, lastTvName.ifBlank { q?.tvName ?: "TV" })
@@ -98,6 +101,7 @@ internal fun tvConsentProjection(
                             tvName = p.op.tvName,
                             tvProfile = p.op.tvProfile.profileName,
                             role = ProfileConsentRole.TV,
+                            phoneName = p.op.offer.phoneName,
                         ),
                     )
                 } else ProfileBindingConsentUiState.WaitingForQuote(req)

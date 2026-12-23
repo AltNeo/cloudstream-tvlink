@@ -316,6 +316,37 @@ class TvLinkPairingModelTest {
     }
 
     @Test
+    fun tv_paired_list_duplicates_get_short_suffix_and_fit_status_labels() {
+        val peers = listOf(
+            TvLinkUiPeer("p-1", "Pixel 9"),
+            TvLinkUiPeer("p-2", "Pixel 9"),
+            TvLinkUiPeer("p-3", "Other Phone"),
+            TvLinkUiPeer("p-4", "x".repeat(500)),
+        )
+        val labels = tvLinkPairedNames(peers)
+        assertEquals(listOf("Pixel 9 (1)", "Pixel 9 (2)", "Other Phone", "x".repeat(64)), labels)
+        assertTrue(labels.all { it.codePointCount(0, it.length) <= BindingConsentText.MAX_NAME_CHARS })
+        val state = TvLinkUiState(TvLinkUiRole.TV, peers = peers, connectedPeerIds = setOf("p-1"))
+        assertEquals("Connected", tvLinkPhoneReadiness(state, peers[0]))
+        assertEquals("Not connected", tvLinkPhoneReadiness(state, peers[1]))
+
+        var changed = DefaultTvLinkUiReducer.reduce(state, TvLinkUiEvent.ConnectedPeersChanged(setOf("p-2"))).state
+        assertEquals(setOf("p-2"), changed.connectedPeerIds)
+        assertEquals("Not connected", tvLinkPhoneReadiness(changed, peers[0]))
+        assertEquals("Connected", tvLinkPhoneReadiness(changed, peers[1]))
+        val renamed = DefaultTvLinkUiReducer.reduce(
+            changed,
+            TvLinkUiEvent.PeersLoaded(listOf(TvLinkUiPeer("p-1", "Pixel 9 Pro"), TvLinkUiPeer("p-2", "Pixel 9"))),
+        ).state
+        assertEquals(listOf("Pixel 9 Pro", "Pixel 9"), renamed.peers.map { it.name })
+        changed = DefaultTvLinkUiReducer.reduce(
+            renamed.copy(pairedPhoneId = "p-2", pairedPhoneName = "Pixel 9"),
+            TvLinkUiEvent.PeersLoaded(listOf(TvLinkUiPeer("p-1", "Pixel 9 Pro"), TvLinkUiPeer("p-2", "Renamed"))),
+        ).state
+        assertEquals("Renamed", changed.pairedPhoneName)
+    }
+
+    @Test
     fun tv_paired_list_is_full_focusable_and_has_no_link_control() {
         val many = (1..9).map { TvLinkUiPeer("p$it", "Phone $it") }
         assertEquals((1..9).map { "Phone $it" }, tvLinkPairedNames(many))

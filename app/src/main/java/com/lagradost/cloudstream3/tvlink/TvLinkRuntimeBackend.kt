@@ -70,7 +70,15 @@ internal class TvLinkRuntimeBackend(
     override suspend fun collectPeerChanges(onChange: () -> Unit) {
         val state = withTimeoutOrNull(initTimeoutMillis) { TvLink.awaitState() }
             ?: throw IllegalStateException("TV Link state unavailable")
-        state.pairedPeerCount.collect { onChange() }
+        val events = Channel<Unit>(Channel.CONFLATED)
+        val listener = state.addPeerChangedListener { events.trySend(Unit) }
+        try {
+            events.trySend(Unit)
+            for (ignored in events) onChange()
+        } finally {
+            listener.close()
+            events.close()
+        }
     }
 
     override suspend fun collectPairingSuccess(onSuccess: (peerId: String, name: String) -> Unit) {
@@ -90,6 +98,20 @@ internal class TvLinkRuntimeBackend(
 
     override suspend fun collectPhoneState(onState: (TvLinkPhoneStatus, String?) -> Unit) {
         TvLink.phoneState.collect { onState(it.status, it.peerId) }
+    }
+
+    override suspend fun collectConnectedPeers(onChange: (Set<String>) -> Unit) {
+        val state = withTimeoutOrNull(initTimeoutMillis) { TvLink.awaitState() }
+            ?: throw IllegalStateException("TV Link state unavailable")
+        val events = Channel<Set<String>>(Channel.CONFLATED)
+        val listener = state.addConnectedPeersListener { events.trySend(it) }
+        try {
+            events.trySend(state.connectedPeers())
+            for (peerIds in events) onChange(peerIds)
+        } finally {
+            listener.close()
+            events.close()
+        }
     }
 
     override fun invalidateOffer() {

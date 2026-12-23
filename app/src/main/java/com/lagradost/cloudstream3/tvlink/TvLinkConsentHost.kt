@@ -391,6 +391,7 @@ internal class TvLinkReceiverSessionPort(
                         tvName = p.op.tvName,
                         tvProfile = p.op.tvProfile.profileName,
                         role = BindingConsentRole.TV,
+                        phoneName = p.op.offer.phoneName,
                     ),
                     authenticatedPeerId = p.op.origin.peerId,
                     sessionToken = handle.sessionToken,

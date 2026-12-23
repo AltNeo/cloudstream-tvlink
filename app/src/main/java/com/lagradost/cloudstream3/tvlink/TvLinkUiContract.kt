@@ -42,6 +42,10 @@ data class TvLinkUiState(
     val pairedPhoneName: String? = null,
     /** TV role: exact peer awaiting explicit Forget confirmation; null when closed. */
     val forgetConfirmPeerId: String? = null,
+    /** TV role: exact peer currently paired with this pairing success. */
+    val pairedPhoneId: String? = null,
+    /** TV role: authenticated live peers (display readiness only). */
+    val connectedPeerIds: Set<String> = emptySet(),
 )
 
 sealed interface TvLinkUiEvent {
@@ -65,6 +69,8 @@ sealed interface TvLinkUiEvent {
     class PeersLoaded(val peers: List<TvLinkUiPeer>) : TvLinkUiEvent
     /** TV role: an authenticated pairing exchange completed for [peerId]. */
     class PairingSucceeded(val peerId: String, val name: String) : TvLinkUiEvent
+    /** TV role: authenticated live-session peers changed. */
+    class ConnectedPeersChanged(val peerIds: Set<String>) : TvLinkUiEvent
     class PhoneStateChanged(val status: TvLinkPhoneStatus, val peerId: String?) : TvLinkUiEvent
     /** The five-minute offer for [generation] ended. */
     class QrExpired(val generation: Int) : TvLinkUiEvent

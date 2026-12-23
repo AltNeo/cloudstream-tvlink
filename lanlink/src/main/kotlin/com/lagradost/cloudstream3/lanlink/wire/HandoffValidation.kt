@@ -73,6 +73,18 @@ object HandoffValidation {
         }
     }
 
+    fun validateDisplayName(value: DisplayName) {
+        validateName("DisplayName.name", value.name)
+    }
+
+    fun isValidDisplayName(name: String): Boolean =
+        try {
+            validateName("DisplayName.name", name)
+            true
+        } catch (_: WireFormatException) {
+            false
+        }
+
     fun validateStatus(value: HandoffStatus) {
         validateOpaqueId("HandoffStatus.id", value.id)
         if (value.state == HandoffState.REJECTED) {

@@ -54,6 +54,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
@@ -204,6 +205,8 @@ private fun TvPairingContent(state: TvLinkUiState, dispatch: (TvLinkUiEvent) -> 
                                 Text(
                                     phones[index],
                                     style = MaterialTheme.typography.bodyLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.semantics {
                                         liveRegion = LiveRegionMode.Polite
                                     },
@@ -211,6 +214,8 @@ private fun TvPairingContent(state: TvLinkUiState, dispatch: (TvLinkUiEvent) -> 
                                 Text(
                                     tvLinkPhoneReadiness(state, peer),
                                     style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                             FocusButton(

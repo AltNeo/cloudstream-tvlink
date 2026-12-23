@@ -405,6 +405,7 @@ internal class TvLinkPhoneHandoff(
             tvName = prompt.tvName,
             tvProfile = prompt.tvProfile,
             role = com.lagradost.cloudstream3.tvlink.BindingConsentRole.PHONE,
+            phoneName = prompt.phoneName,
         )
     }
 

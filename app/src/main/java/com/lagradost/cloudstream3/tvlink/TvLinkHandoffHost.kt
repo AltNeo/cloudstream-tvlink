@@ -172,6 +172,7 @@ internal fun ProfileConsentPrompt.toUi(): BindingConsentPrompt = BindingConsentP
         ProfileConsentRole.PHONE -> BindingConsentRole.PHONE
         ProfileConsentRole.TV -> BindingConsentRole.TV
     },
+    phoneName = phoneName,
 )
 
 /**

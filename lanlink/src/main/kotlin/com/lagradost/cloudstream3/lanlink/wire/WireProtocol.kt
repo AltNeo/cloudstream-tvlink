@@ -79,6 +79,10 @@ object WireCodec {
         "Bye" to { body ->
             decodeBody(Bye.serializer(), body, "Bye").also(::validateBye)
         },
+        "DisplayName" to { body ->
+            decodeBody(DisplayName.serializer(), body, "DisplayName")
+                .also(HandoffWireRules::validateDisplayName)
+        },
         "Handoff" to { body ->
             decodeBody(Handoff.serializer(), body, "Handoff").also(HandoffWireRules::validateHandoff)
         },
@@ -107,6 +111,11 @@ object WireCodec {
     fun byeEnvelope(value: Bye, sequence: Long): WireEnvelope {
         validateBye(value)
         return envelope("Bye", sequence, Bye.serializer(), value)
+    }
+
+    fun displayNameEnvelope(value: DisplayName, sequence: Long): WireEnvelope {
+        HandoffWireRules.validateDisplayName(value)
+        return envelope("DisplayName", sequence, DisplayName.serializer(), value)
     }
 
     fun handoffEnvelope(value: Handoff, sequence: Long): WireEnvelope {

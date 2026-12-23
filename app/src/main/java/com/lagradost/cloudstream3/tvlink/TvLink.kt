@@ -296,6 +296,7 @@ internal object TvLink {
             noise = noise,
             discoveryHints = discoveryHints,
             phoneStateSink = phoneStateFlow,
+            localDeviceName = { TvLinkDeviceName.phone(appContext) },
         )
         phoneRuntime = phone
         val bindingStore = phoneBindingStore
@@ -314,7 +315,7 @@ internal object TvLink {
                 headerCache = UpstreamHeaderCachePort,
                 capabilities = productionProviderCapabilityLookup(),
                 scope = ioScope,
-                contextForTarget = { target -> phoneConsentContext(state, target) },
+                contextForTarget = { target -> phoneConsentContext(appContext, state, target) },
             )
             phoneHandoffBackend = wiring.backend
             handoffBackendDeferred.complete(wiring.backend)
@@ -467,6 +468,7 @@ internal object TvLink {
     }
 
     private fun phoneConsentContext(
+        context: Context,
         state: ObservedTvLinkState,
         target: TvLinkPhoneTarget,
     ): ProfileBindingSessionContext? {
@@ -505,7 +507,7 @@ internal object TvLink {
                 profileName = account.name,
                 locked = account.lockPin != null,
             ),
-            localDeviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Phone",
+            localDeviceName = TvLinkDeviceName.phone(context),
         )
     }
 

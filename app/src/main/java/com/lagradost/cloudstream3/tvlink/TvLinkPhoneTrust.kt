@@ -14,4 +14,11 @@ internal interface TvLinkPinnedTrustStore {
     ): Boolean
 
     fun trustPairingPeerIfCompatible(peer: TvLinkPeer): Boolean
+
+    /** Durable display-name update for one already-trusted exact peer; other peers preserved. */
+    fun updatePeerDisplayNameIfPinned(
+        deviceId: String,
+        staticPublicKey: ByteArray,
+        name: String,
+    ): Boolean
 }

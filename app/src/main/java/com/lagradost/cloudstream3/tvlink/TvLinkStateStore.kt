@@ -6,6 +6,7 @@ import com.lagradost.cloudstream3.lanlink.noise.NoiseException
 import com.lagradost.cloudstream3.lanlink.noise.NoiseHandshake
 import com.lagradost.cloudstream3.lanlink.noise.NoiseRole
 import com.lagradost.cloudstream3.lanlink.noise.QualifiedIdentityPublicKey
+import com.lagradost.cloudstream3.lanlink.wire.HandoffValidation
 import com.lagradost.cloudstream3.lanlink.session.PinnedIkReconnect
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -101,6 +102,29 @@ class TvLinkStateStore(
             val existing = trusted[deviceId] ?: return false
             if (!MessageDigest.isEqual(existing.staticPublicKey, staticPublicKey)) return false
             val entry = copyPeer(existing).copy(endpoint = endpoint)
+            val updated = LinkedHashMap(trusted)
+            updated[deviceId] = entry
+            return try {
+                persistTrust(updated)
+                trusted = updated
+                true
+            } catch (_: IOException) {
+                false
+            }
+        }
+    }
+
+    override fun updatePeerDisplayNameIfPinned(
+        deviceId: String,
+        staticPublicKey: ByteArray,
+        name: String,
+    ): Boolean {
+        if (staticPublicKey.size != KEY_SIZE || !HandoffValidation.isValidDisplayName(name)) return false
+        synchronized(lock) {
+            val existing = trusted[deviceId] ?: return false
+            if (!MessageDigest.isEqual(existing.staticPublicKey, staticPublicKey)) return false
+            if (existing.name == name) return true
+            val entry = copyPeer(existing).copy(name = name)
             val updated = LinkedHashMap(trusted)
             updated[deviceId] = entry
             return try {

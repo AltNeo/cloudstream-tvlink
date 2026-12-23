@@ -14,6 +14,7 @@ import com.lagradost.cloudstream3.lanlink.transport.InboundEnd
 import com.lagradost.cloudstream3.lanlink.transport.TransportAlarm
 import com.lagradost.cloudstream3.lanlink.transport.TransportDeadlineScheduler
 import com.lagradost.cloudstream3.lanlink.wire.Bye
+import com.lagradost.cloudstream3.lanlink.wire.DisplayName
 import com.lagradost.cloudstream3.lanlink.wire.Hello
 import com.lagradost.cloudstream3.lanlink.wire.WireCodec
 import com.lagradost.cloudstream3.lanlink.wire.WireEnvelope
@@ -23,13 +24,80 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.security.MessageDigest
+import java.util.HashMap
 import java.util.IdentityHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.Timer
 import java.util.UUID
 import java.util.TimerTask
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+
+/**
+ * Serializes live-session presence transitions per session: one connected event on first
+ * session for a peer, one disconnected event when its last session closes, and none after that.
+ * Mutations only enqueue under the mutation lock; publishPending invokes callbacks outside all
+ * presence locks in strict queue order.
+ */
+internal class ReceiverPeerPresence(
+    private val onConnected: (String) -> Unit,
+    private val onDisconnected: (String) -> Unit,
+) {
+    private data class Event(val connected: Boolean, val peerId: String)
+
+    private val lock = Any()
+    private val sessions = IdentityHashMap<Any, String>()
+    private val counts = HashMap<String, Int>()
+    private val pending = java.util.ArrayDeque<Event>()
+    private var draining = false
+
+    fun register(session: Any, peerId: String) {
+        synchronized(lock) {
+            if (sessions.containsKey(session)) return
+            sessions[session] = peerId
+            val next = (counts[peerId] ?: 0) + 1
+            counts[peerId] = next
+            if (next == 1) pending.addLast(Event(connected = true, peerId = peerId))
+        }
+    }
+
+    fun unregister(session: Any) {
+        synchronized(lock) {
+            val peerId = sessions.remove(session) ?: return
+            val next = (counts[peerId] ?: 1) - 1
+            if (next <= 0) {
+                counts.remove(peerId)
+                pending.addLast(Event(connected = false, peerId = peerId))
+            } else {
+                counts[peerId] = next
+            }
+        }
+    }
+
+    fun publishPending() {
+        while (true) {
+            synchronized(lock) {
+                if (draining || pending.isEmpty()) return
+                draining = true
+            }
+            try {
+                while (true) {
+                    val event = synchronized(lock) { pending.pollFirst() } ?: break
+                    if (event.connected) onConnected(event.peerId) else onDisconnected(event.peerId)
+                }
+            } finally {
+                val more = synchronized(lock) {
+                    draining = false
+                    pending.isNotEmpty()
+                }
+                if (!more) return
+            }
+        }
+    }
+
+    fun isRegistered(session: Any): Boolean = synchronized(lock) { sessions.containsKey(session) }
+}
 
 internal class TvLinkReceiverRuntime(
     private val state: ObservedTvLinkState,
@@ -60,6 +128,10 @@ internal class TvLinkReceiverRuntime(
     private var dispatchGateAuthorization: Any? = null
     private var sessionSequence = 0L
     private val liveSessions = IdentityHashMap<Any, LiveSession>()
+    private val presence = ReceiverPeerPresence(
+        onConnected = { state.onPeerConnected(it) },
+        onDisconnected = { state.onPeerDisconnected(it) },
+    )
 
     private val scheduler = object : TransportDeadlineScheduler {
         override fun nowNanos(): Long = System.nanoTime()
@@ -233,6 +305,7 @@ internal class TvLinkReceiverRuntime(
             val first = socket.take() ?: return
             val offer = synchronized(lock) { currentOffer?.copyOf() }
             var authenticatedPeerId: String? = null
+            var authenticatedStaticKey: ByteArray? = null
             var pairedPeerId: String? = null
             val negotiated = try {
                 when {
@@ -245,8 +318,9 @@ internal class TvLinkReceiverRuntime(
                         val accepted = if (expired) {
                             TvLinkPairingLog.tv("offer_expired", "expired")
                             null
-                        } else acceptPairing(socket, first, offer!!, attempt) {
-                            authenticatedPeerId = it
+                        } else acceptPairing(socket, first, offer!!, attempt) { peerId, staticKey ->
+                            authenticatedPeerId = peerId
+                            authenticatedStaticKey = staticKey
                         }
                         if (accepted != null) {
                             pairedPeerId = authenticatedPeerId
@@ -255,7 +329,10 @@ internal class TvLinkReceiverRuntime(
                         accepted
                     }
                     first.size == IK_FIRST_MESSAGE_SIZE ->
-                        acceptReconnect(socket, first, attempt) { authenticatedPeerId = it }
+                        acceptReconnect(socket, first, attempt) { peerId, staticKey ->
+                            authenticatedPeerId = peerId
+                            authenticatedStaticKey = staticKey
+                        }
                     else -> {
                         TvLinkPairingLog.tv("handshake_failed", "unknown_first")
                         null
@@ -267,6 +344,7 @@ internal class TvLinkReceiverRuntime(
             val live = negotiated ?: return
             transport = live
             val peerId = authenticatedPeerId ?: return
+            val peerStaticKey = authenticatedStaticKey ?: return
             val liveSession = Any()
             val keep = synchronized(lock) {
                 if (!active || authorization.current() !== attempt || state.peer(peerId) == null) {
@@ -284,14 +362,16 @@ internal class TvLinkReceiverRuntime(
                     }
                     dispatchGate.registerAuthenticatedSession(gateAuthorization, liveSession, peerId)
                     transports += live
-                    val entry = LiveSession(liveSession, peerId, live, socket)
+                    val entry = LiveSession(liveSession, peerId, peerStaticKey, live, socket, attempt)
                     liveSessions[liveSession] = entry
                     liveEntry = entry
                     session = liveSession
+                    presence.register(entry, peerId)
                     true
                 }
             }
             if (!keep) return
+            presence.publishPending()
             val entry = liveEntry ?: return
             val generation = synchronized(lock) { ++sessionSequence }
             val adapter = ReceiverSessionTransport(
@@ -366,7 +446,18 @@ internal class TvLinkReceiverRuntime(
     }
 
     private fun closeLiveSession(live: LiveSession) {
-        live.open = false
+        val firstClose = synchronized(lock) {
+            if (!live.open) {
+                false
+            } else {
+                live.open = false
+                presence.unregister(live)
+                liveSessions.remove(live.session)
+                true
+            }
+        }
+        presence.publishPending()
+        if (!firstClose) return
         val adapter = live.adapter
         if (adapter != null && adapter.markClosed()) {
             try {
@@ -376,7 +467,6 @@ internal class TvLinkReceiverRuntime(
             }
         }
         dispatchGate.closeSession(live.session)
-        synchronized(lock) { liveSessions.remove(live.session) }
         closeQuietly(live.transport)
         closeQuietly(live.socket)
     }
@@ -403,7 +493,20 @@ internal class TvLinkReceiverRuntime(
             when (message) {
                 is WireMessage.Known -> {
                     val body = message.payload
-                    if (body is Hello || body is Bye) {
+                    if (body is DisplayName) {
+                        val stillAuthorized = synchronized(lock) {
+                            active && live.open && liveSessions[live.session] === live &&
+                                authorization.current() === live.attempt
+                        }
+                        if (!stillAuthorized) return
+                        if (live.acceptDisplayNameOnce()) {
+                            state.updatePeerDisplayNameIfPinned(
+                                live.peerId,
+                                live.authenticatedStaticKey,
+                                body.name,
+                            )
+                        }
+                    } else if (body is Hello || body is Bye) {
                         var close = body is Bye
                         val allowed = dispatchGate.dispatch(session) {
                             if (body is Bye) close = true
@@ -434,7 +537,7 @@ internal class TvLinkReceiverRuntime(
         first: ByteArray,
         token: ByteArray,
         attempt: Any,
-        onPeer: (String) -> Unit,
+        onPeer: (String, ByteArray) -> Unit,
     ): NoiseTransport? {
         val source = PairingHandshakeSource { role, secret ->
             noise.createHandshake(PAIRING_PROTOCOL, role, PAIRING_PROLOGUE, listOf(secret))
@@ -446,7 +549,9 @@ internal class TvLinkReceiverRuntime(
             return null
         }
         val accepted = try {
-            acceptTvLinkPairing(socket, exchange, first) { admitPairing(attempt, it, onPeer) }
+            acceptTvLinkPairing(socket, exchange, first) { static ->
+                admitPairing(attempt, static) { peerId -> onPeer(peerId, static.copyOf()) }
+            }
         } finally {
             exchange.close()
         }
@@ -462,15 +567,15 @@ internal class TvLinkReceiverRuntime(
         socket: TvLinkSocket,
         first: ByteArray,
         attempt: Any,
-        onPeer: (String) -> Unit,
+        onPeer: (String, ByteArray) -> Unit,
     ): NoiseTransport? {
         val handshake = try {
             noise.createHandshake(RECONNECT_PROTOCOL, NoiseRole.RESPONDER, RECONNECT_PROLOGUE)
         } catch (_: Exception) {
             return null
         }
-        return acceptTvLinkReconnect(socket, handshake, first) {
-            admitReconnect(attempt, it, onPeer)
+        return acceptTvLinkReconnect(socket, handshake, first) { static ->
+            admitReconnect(attempt, static) { peerId -> onPeer(peerId, static.copyOf()) }
         }
     }
 
@@ -568,6 +673,7 @@ internal class TvLinkReceiverRuntime(
             closing = matches
         }
         closing.forEach { live -> closeLiveSession(live) }
+        presence.publishPending()
     }
 
     fun fenceDispatchAuthorization() {
@@ -580,6 +686,7 @@ internal class TvLinkReceiverRuntime(
             liveSessions.clear()
         }
         closing.forEach { live -> closeLiveSession(live) }
+        presence.publishPending()
     }
 
     fun invalidateOffer() {
@@ -623,6 +730,7 @@ internal class TvLinkReceiverRuntime(
             alarms = null
         }
         ownedSessions.forEach { live -> closeLiveSession(live) }
+        presence.publishPending()
         ownedListener?.close()
         ownedSockets.forEach(::closeQuietly)
         ownedTransports.forEach(::closeQuietly)
@@ -637,14 +745,19 @@ internal class TvLinkReceiverRuntime(
     private class LiveSession(
         val session: Any,
         val peerId: String,
+        val authenticatedStaticKey: ByteArray,
         val transport: NoiseTransport,
         val socket: TvLinkSocket,
+        val attempt: Any,
     ) {
         val transportLock = Any()
         @Volatile
         var open: Boolean = true
         @Volatile
         var adapter: ReceiverSessionTransport? = null
+        private val displayNameAccepted = AtomicBoolean(false)
+
+        fun acceptDisplayNameOnce(): Boolean = displayNameAccepted.compareAndSet(false, true)
     }
 
     private companion object {

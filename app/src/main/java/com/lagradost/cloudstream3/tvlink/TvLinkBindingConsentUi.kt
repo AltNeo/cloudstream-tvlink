@@ -51,10 +51,12 @@ internal class BindingConsentPrompt(
     tvName: String,
     tvProfile: String,
     val role: BindingConsentRole,
+    phoneName: String = "",
 ) {
     val phoneProfile: String = BindingConsentText.clean(phoneProfile, "Profile")
     val tvName: String = BindingConsentText.clean(tvName, "TV")
     val tvProfile: String = BindingConsentText.clean(tvProfile, "Profile")
+    val phoneName: String = if (phoneName.isBlank()) "" else BindingConsentText.clean(phoneName, "Phone")
 
     val text: String get() = BindingConsentText.prompt(phoneProfile, tvName, tvProfile)
 
@@ -147,6 +149,16 @@ internal fun TvLinkBindingConsent(
             verticalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
+            if (tv && prompt.phoneName.isNotEmpty()) {
+                Text(
+                    text = prompt.phoneName,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.headlineSmall,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             Text(
                 text = prompt.text,
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },

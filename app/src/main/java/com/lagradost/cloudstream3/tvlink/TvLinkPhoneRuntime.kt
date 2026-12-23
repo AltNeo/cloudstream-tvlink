@@ -12,6 +12,7 @@ import com.lagradost.cloudstream3.lanlink.pairing.PhonePairingExchange
 import com.lagradost.cloudstream3.lanlink.transport.TransportAlarm
 import com.lagradost.cloudstream3.lanlink.transport.TransportDeadlineScheduler
 import com.lagradost.cloudstream3.lanlink.wire.Bye
+import com.lagradost.cloudstream3.lanlink.wire.DisplayName
 import com.lagradost.cloudstream3.lanlink.wire.Handoff
 import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
 import com.lagradost.cloudstream3.lanlink.wire.Hello
@@ -65,6 +66,7 @@ internal class TvLinkPhoneRuntime(
     phoneStateSink: MutableStateFlow<TvLinkPhoneState> = MutableStateFlow(TvLinkPhoneState()),
     private val initialRetryMillis: Long = 1_000L,
     private val maxRetryMillis: Long = 30_000L,
+    private val localDeviceName: () -> String = { TvLinkDeviceName.FALLBACK },
 ) : TvLinkPairingActions, TvLinkPhoneActions, TvLinkPhoneLiveGateway, AutoCloseable {
     private val mutablePhoneState = phoneStateSink
     override val phoneState: StateFlow<TvLinkPhoneState> = mutablePhoneState
@@ -541,6 +543,7 @@ internal class TvLinkPhoneRuntime(
                 publishPersistedPeerUnavailable(peer.deviceId)
                 return if (trustStillPersisted(peer)) peer.deviceId else null
             }
+            session.sendDisplayName(localDeviceName())
             onSchedulerTransferred()
             keepLive = true
             return session.peerId
@@ -703,6 +706,7 @@ internal class TvLinkPhoneRuntime(
                 handle,
                 token,
             ) ?: return false
+            session.sendDisplayName(localDeviceName())
             transferredScheduler = true
             keepLive = true
             return true
@@ -1058,6 +1062,15 @@ internal class TvLinkPhoneRuntime(
 
         fun nextSequence(): Long = sequence.incrementAndGet()
 
+        fun sendDisplayName(rawName: String) {
+            sendEnvelope(
+                WireCodec.displayNameEnvelope(
+                    DisplayName(TvLinkDeviceName.clean(rawName)),
+                    nextSequence(),
+                ),
+            )
+        }
+
         fun sendEnvelope(envelope: WireEnvelope): Boolean {
             if (closed.get()) return false
             val encoded = try {
@@ -1282,6 +1295,7 @@ internal fun productionTvLinkPhoneRuntime(
     phoneStateSink: MutableStateFlow<TvLinkPhoneState> = MutableStateFlow(TvLinkPhoneState()),
     initialRetryMillis: Long = 1_000L,
     maxRetryMillis: Long = 30_000L,
+    localDeviceName: () -> String = { TvLinkDeviceName.FALLBACK },
 ): TvLinkPhoneRuntime = TvLinkPhoneRuntime(
     state,
     noise,
@@ -1290,6 +1304,7 @@ internal fun productionTvLinkPhoneRuntime(
     phoneStateSink,
     initialRetryMillis,
     maxRetryMillis,
+    localDeviceName,
 )
 
 private class RealtimePhonePairingScheduler : TransportDeadlineScheduler, AutoCloseable {
