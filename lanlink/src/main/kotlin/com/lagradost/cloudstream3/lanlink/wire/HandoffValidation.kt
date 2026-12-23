@@ -153,10 +153,8 @@ object HandoffValidation {
         UrlViolation.BLANK -> "must not be blank"
         UrlViolation.TOO_LONG -> "exceeds ${HandoffLimits.MAX_URL_UTF8_BYTES} bytes"
         UrlViolation.DISALLOWED_CHARACTERS -> "contains disallowed characters"
-        UrlViolation.UNSUPPORTED_SCHEME -> "must use http or https"
         UrlViolation.INVALID_PORT -> "must have a valid port"
         UrlViolation.LOCAL_HOST -> "must not use a local or loopback host"
-        UrlViolation.USERINFO -> "must not contain authority userinfo"
         UrlViolation.INVALID_URL -> "must be a valid http(s) URL"
     }
 
@@ -182,14 +180,9 @@ object HandoffValidation {
             if (utf8Size(value) > HandoffLimits.MAX_HEADER_VALUE_UTF8_BYTES) {
                 throw WireFormatException("$field header value exceeds 4096 bytes")
             }
-            if (SharedMediaUrlPolicy.containsForbiddenText(value)) {
-                throw WireFormatException("$field header value contains disallowed characters")
-            }
-            if (normalizedName == "referer" || normalizedName == "origin") {
-                SharedMediaUrlPolicy.checkReferer(value)?.let {
-                    throw WireFormatException("$field $normalizedName header ${violationText(it)}")
-                }
-            }
+        }
+        SharedMediaUrlPolicy.checkHeaders(headers)?.let {
+            throw WireFormatException("$field header value ${violationText(it)}")
         }
     }
 
