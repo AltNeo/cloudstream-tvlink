@@ -17,6 +17,7 @@ const val PROFILE_PLAY_START_TIMEOUT_MS = 10_000L
  */
 data class ProfileBindingSessionContext(
     val authenticatedPeerId: String,
+    val localDeviceId: String,
     val sessionToken: String,
     val sessionGeneration: Long,
     val pinned: Boolean,
@@ -29,6 +30,7 @@ data class ProfileBindingSessionContext(
 ) {
     fun isValid(): Boolean =
         ProfileBindingBounds.isValidText(authenticatedPeerId, ProfileBindingBounds.MAX_PEER_ID_BYTES) &&
+            ProfileBindingBounds.isValidText(localDeviceId, ProfileBindingBounds.MAX_PEER_ID_BYTES) &&
             ProfileBindingBounds.isValidText(sessionToken, ProfileBindingBounds.MAX_PEER_ID_BYTES) &&
             sessionGeneration >= 1L &&
             ProfileBindingBounds.isValidText(localDeviceName, ProfileBindingBounds.MAX_PROFILE_NAME_BYTES) &&
@@ -48,6 +50,7 @@ data class ProfileBindingSessionContext(
 
     override fun toString(): String =
         "ProfileBindingSessionContext(peerPresent=${authenticatedPeerId.isNotBlank()}, " +
+            "localDeviceIdPresent=${localDeviceId.isNotBlank()}, " +
             "tokenPresent=${sessionToken.isNotBlank()}, sessionGeneration=$sessionGeneration, " +
             "pinned=$pinned, authenticated=$authenticated, playGranted=$playGranted, " +
             "eligibleLocalHost=$eligibleLocalHost, localAuthorized=$localAuthorized, " +

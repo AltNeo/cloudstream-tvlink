@@ -357,8 +357,38 @@ class TvLinkProfileConsent(
     }
 
     /**
+     * Builds the outgoing handoff ref on the phone using the trusted local device id
+     * injected in [session] as wire `peerId` (the TV's authenticated phone peer).
+     * The phone store itself is keyed by the remote TV peer id; never reuse that key
+     * as the wire ref's `peerId`. Returns null unless the stored binding matches the
+     * current unlocked phone profile and bound remote TV session.
+     */
+    fun outgoingHandoffRef(session: ProfileBindingSessionContext): ProfileBindingRef? {
+        if (role != ProfileConsentRole.PHONE || !session.isConsentEligible()) return null
+        val active = session.localProfile ?: return null
+        val stored = store.bindingFor(session.authenticatedPeerId) ?: return null
+        if (!ProfileBindingBounds.isValidBinding(stored)) return null
+        val matches = stored.peerId == session.authenticatedPeerId &&
+            stored.phoneAccountKeyIndex == active.accountKeyIndex &&
+            stored.phoneProfileName == active.profileName &&
+            !active.locked
+        if (!matches) {
+            store.revokeIfLocalProfileChanged(session.authenticatedPeerId, ProfileBindingSide.PHONE, active)
+            return null
+        }
+        return ProfileBindingRef(
+            peerId = session.localDeviceId,
+            phoneAccountKeyIndex = stored.phoneAccountKeyIndex,
+            tvAccountKeyIndex = stored.tvAccountKeyIndex,
+            bindingId = stored.bindingId,
+        )
+    }
+
+    /**
      * Reuses an already-approved stored binding for matching id/profile without a prompt.
      * A different/deleted/locked current profile invalidates (deletes) the binding entry.
+     * TV always derives its store lookup from the authenticated session peer; the wire
+     * ref peer id is only compared, never used to select a store entry.
      */
     fun authorizeExistingHandoff(
         ref: ProfileBindingRef,
@@ -386,7 +416,7 @@ class TvLinkProfileConsent(
         if (stored == null) {
             return ProfileGateResult(ProfileGateOutcome.profile_mismatch)
         }
-        val matches = ref.peerId == session.authenticatedPeerId &&
+        val matches = ref.peerId == session.localDeviceId &&
             stored.peerId == session.authenticatedPeerId &&
             ref.phoneAccountKeyIndex == stored.phoneAccountKeyIndex &&
             ref.tvAccountKeyIndex == stored.tvAccountKeyIndex &&

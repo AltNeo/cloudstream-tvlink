@@ -61,7 +61,8 @@ class ProfileBindingHandlerTest {
     }
 
     private fun session(
-        peer: String = "peer-a",
+        peer: String = "phone-1",
+        localDeviceId: String = "tv-1",
         token: String = "session-token-1",
         generation: Long = 1L,
         pinned: Boolean = true,
@@ -73,6 +74,7 @@ class ProfileBindingHandlerTest {
         name: String = "Living Room TV",
     ) = ProfileBindingSessionContext(
         authenticatedPeerId = peer,
+        localDeviceId = localDeviceId,
         sessionToken = token,
         sessionGeneration = generation,
         pinned = pinned,
@@ -106,7 +108,7 @@ class ProfileBindingHandlerTest {
             assertFalse(fx.handler.onOffer(offer("request-$index"), context))
             assertTrue(fx.transport.quotes.isEmpty())
             assertTrue(fx.prompts.isEmpty())
-            assertNull(fx.store.bindingFor("peer-a"))
+            assertNull(fx.store.bindingFor("phone-1"))
         }
     }
 
@@ -129,12 +131,12 @@ class ProfileBindingHandlerTest {
         assertTrue(fx.handler.onTvPromptVisible("request-1"))
         assertTrue(fx.handler.hasVisiblePrompt)
         assertTrue(fx.handler.onTvOk("request-1", context))
-        assertNull(fx.store.bindingFor("peer-a"))
+        assertNull(fx.store.bindingFor("phone-1"))
         assertTrue(fx.transport.decisions.none { it.approved })
 
         // Phone approval is a separate independently sourced wire decision.
         assertTrue(fx.handler.onPhoneDecision(phoneDecision, context))
-        val saved = fx.store.bindingFor("peer-a")
+        val saved = fx.store.bindingFor("phone-1")
         assertNotNull(saved)
         assertEquals(id1, saved!!.bindingId)
         assertEquals(1, fx.transport.decisions.count { it.approved && it.bindingId == id1 })
@@ -157,9 +159,9 @@ class ProfileBindingHandlerTest {
             ProfileBindingDecision("request-1", approved = true, bindingId = id2),
             context,
         ))
-        assertNull(fx.store.bindingFor("peer-a"))
+        assertNull(fx.store.bindingFor("phone-1"))
         assertTrue(fx.handler.onTvOk("request-1", context))
-        assertNull(fx.store.bindingFor("peer-a"))
+        assertNull(fx.store.bindingFor("phone-1"))
 
         // Next quote always uses a fresh generated id and invalidates the old prompt/request.
         assertTrue(fx.handler.onOffer(offer("request-2"), context))
@@ -169,7 +171,7 @@ class ProfileBindingHandlerTest {
             ProfileBindingDecision("request-1", approved = true, bindingId = id1),
             context,
         ))
-        assertNull(fx.store.bindingFor("peer-a"))
+        assertNull(fx.store.bindingFor("phone-1"))
     }
 
     @Test
@@ -194,7 +196,7 @@ class ProfileBindingHandlerTest {
             ProfileBindingDecision("request-1", approved = true, bindingId = id1),
             session(peer = "peer-b"),
         ))
-        assertNull(fx.store.bindingFor("peer-a"))
+        assertNull(fx.store.bindingFor("phone-1"))
         assertNull(fx.prompts.last())
         assertNull(handler.activeRequestId)
 
@@ -206,7 +208,7 @@ class ProfileBindingHandlerTest {
         assertNull(handler.activeRequestId)
         assertFalse(handler.onLocalStateChanged(session(eligible = false)))
         assertNull(fx.prompts.last())
-        assertNull(fx.store.bindingFor("peer-a"))
+        assertNull(fx.store.bindingFor("phone-1"))
 
         // Consent timeout: 10 s play timeout does not fire; 60 s consent timeout does.
         assertTrue(handler.onOffer(offer("request-3"), context))
@@ -215,6 +217,6 @@ class ProfileBindingHandlerTest {
         assertNull(handler.activeRequestId)
         assertNull(fx.prompts.last())
         assertEquals(ProfileBindingOutcome.TIMED_OUT, fx.results.last().outcome)
-        assertNull(fx.store.bindingFor("peer-a"))
+        assertNull(fx.store.bindingFor("phone-1"))
     }
 }

@@ -19,6 +19,8 @@ import org.junit.Test
 class ProfileBindingConsentRuntimeTest {
     private val id1 = "0123456789abcdef0123456789abcdef"
     private val id2 = "fedcba9876543210fedcba9876543210"
+    private val PHONE_ID = "phone-1"
+    private val TV_ID = "tv-1"
 
     private class Fixture {
         val root: File = Files.createTempDirectory("tvlink-consent-test").toFile()
@@ -63,7 +65,8 @@ class ProfileBindingConsentRuntimeTest {
     }
 
     private fun phoneSession(
-        peer: String = "peer-a",
+        peer: String = TV_ID,
+        localDeviceId: String = PHONE_ID,
         token: String = "session-token-1",
         generation: Long = 1L,
         pinned: Boolean = true,
@@ -75,6 +78,7 @@ class ProfileBindingConsentRuntimeTest {
         deviceName: String = "Pixel 9",
     ) = ProfileBindingSessionContext(
         authenticatedPeerId = peer,
+        localDeviceId = localDeviceId,
         sessionToken = token,
         sessionGeneration = generation,
         pinned = pinned,
@@ -87,7 +91,8 @@ class ProfileBindingConsentRuntimeTest {
     )
 
     private fun tvSession(
-        peer: String = "peer-a",
+        peer: String = PHONE_ID,
+        localDeviceId: String = TV_ID,
         token: String = "session-token-1",
         generation: Long = 1L,
         pinned: Boolean = true,
@@ -99,6 +104,7 @@ class ProfileBindingConsentRuntimeTest {
         deviceName: String = "Living Room TV",
     ) = ProfileBindingSessionContext(
         authenticatedPeerId = peer,
+        localDeviceId = localDeviceId,
         sessionToken = token,
         sessionGeneration = generation,
         pinned = pinned,
@@ -180,7 +186,7 @@ class ProfileBindingConsentRuntimeTest {
         invalidSessions.forEachIndexed { index, context ->
             assertFalse("invalid TV context $index must reject offer", tv.onOffer(offer("request-$index"), context))
             assertTrue("invalid TV context $index must not send quote", tvFixture.transport.quotes.isEmpty())
-            assertNull(tvFixture.store.bindingFor("peer-a"))
+            assertNull(tvFixture.store.bindingFor(PHONE_ID))
             assertFalse(tv.state.value is ProfileBindingConsentUiState.Prompt)
         }
 
@@ -201,7 +207,7 @@ class ProfileBindingConsentRuntimeTest {
                 context,
             ) { })
             assertTrue(phoneFixture.transport.offers.isEmpty())
-            assertNull(phoneFixture.store.bindingFor("peer-a"))
+            assertNull(phoneFixture.store.bindingFor(TV_ID))
         }
     }
 
@@ -230,23 +236,23 @@ class ProfileBindingConsentRuntimeTest {
         assertFalse(tv.onTvOk("request-1", tvCtx))
         assertTrue(tv.onTvPromptVisible("request-1"))
         assertTrue(tv.onTvOk("request-1", tvCtx))
-        assertNull(tvFixture.store.bindingFor("peer-a"))
+        assertNull(tvFixture.store.bindingFor(PHONE_ID))
         assertTrue(tvFixture.transport.decisions.none { it.approved })
-        assertNull(phoneFixture.store.bindingFor("peer-a"))
+        assertNull(phoneFixture.store.bindingFor(TV_ID))
 
         // Phone Allow alone is not enough either; both durable stores happen only after TV OK.
         assertTrue(phone.onPhoneAllow("request-1", phoneCtx))
-        assertNull(phoneFixture.store.bindingFor("peer-a"))
+        assertNull(phoneFixture.store.bindingFor(TV_ID))
         val phoneDecision = phoneFixture.transport.decisions.single()
         assertTrue(phoneDecision.approved)
         assertEquals(id1, phoneDecision.bindingId)
         assertTrue(tv.onPhoneDecision(phoneDecision, tvCtx))
-        assertEquals(id1, tvFixture.store.bindingFor("peer-a")?.bindingId)
+        assertEquals(id1, tvFixture.store.bindingFor(PHONE_ID)?.bindingId)
         val ack = tvFixture.transport.decisions.last()
         assertTrue(ack.approved)
         assertEquals(id1, ack.bindingId)
         assertTrue(phone.onTvDecision(ack, phoneCtx))
-        assertEquals(id1, phoneFixture.store.bindingFor("peer-a")?.bindingId)
+        assertEquals(id1, phoneFixture.store.bindingFor(TV_ID)?.bindingId)
     }
 
     @Test
@@ -270,14 +276,14 @@ class ProfileBindingConsentRuntimeTest {
         assertTrue(phone.onPhoneAllow("request-1", phoneCtx))
         assertTrue(tv.onPhoneDecision(phoneFixture.transport.decisions.single(), tvCtx))
         // TV persisted before its approved ack is sent.
-        assertEquals(id1, tvFixture.store.bindingFor("peer-a")?.bindingId)
+        assertEquals(id1, tvFixture.store.bindingFor(PHONE_ID)?.bindingId)
         val ack = tvFixture.transport.decisions.last()
         assertTrue(ack.approved)
         assertEquals(id1, ack.bindingId)
         assertTrue(phone.onTvDecision(ack, phoneCtx))
 
-        val savedPhone = phoneFixture.store.bindingFor("peer-a")
-        val savedTv = tvFixture.store.bindingFor("peer-a")
+        val savedPhone = phoneFixture.store.bindingFor(TV_ID)
+        val savedTv = tvFixture.store.bindingFor(PHONE_ID)
         assertNotNull(savedPhone)
         assertNotNull(savedTv)
         assertEquals(id1, savedPhone!!.bindingId)
@@ -303,13 +309,13 @@ class ProfileBindingConsentRuntimeTest {
         assertTrue(phone.onQuote(tvFixture.transport.quotes.single(), phoneCtx))
         assertTrue(phone.onPhoneCancel("request-1", phoneCtx))
         assertFalse(phoneFixture.transport.decisions.last().approved)
-        assertNull(phoneFixture.store.bindingFor("peer-a"))
+        assertNull(phoneFixture.store.bindingFor(TV_ID))
         assertEquals(
             ProfileBindingConsentUiState.Status("Profile binding declined", "request-1"),
             phone.state.value,
         )
         assertTrue(tv.onPhoneDecision(phoneFixture.transport.decisions.last(), tvCtx))
-        assertNull(tvFixture.store.bindingFor("peer-a"))
+        assertNull(tvFixture.store.bindingFor(PHONE_ID))
         assertEquals(
             ProfileBindingConsentUiState.Status("Profile binding declined", "request-1"),
             tv.state.value,
@@ -327,8 +333,8 @@ class ProfileBindingConsentRuntimeTest {
         assertTrue(tv2.onTvCancel("request-2", tvCtx))
         assertFalse(tv2.state.value is ProfileBindingConsentUiState.Prompt)
         assertFalse(tvFixture2.transport.decisions.last().approved)
-        assertNull(tvFixture2.store.bindingFor("peer-a"))
-        assertNull(phoneFixture2.store.bindingFor("peer-a"))
+        assertNull(tvFixture2.store.bindingFor(PHONE_ID))
+        assertNull(phoneFixture2.store.bindingFor(TV_ID))
 
         // PIN-locked TV/offers excluded with exact message, no quote/prompt/store.
         val lockedTvFixture = Fixture()
@@ -339,8 +345,75 @@ class ProfileBindingConsentRuntimeTest {
             lockedTv.state.value,
         )
         assertTrue(lockedTvFixture.transport.quotes.isEmpty())
-        assertNull(lockedTvFixture.store.bindingFor("peer-a"))
+        assertNull(lockedTvFixture.store.bindingFor(PHONE_ID))
         assertEquals(0, callbacks)
+    }
+
+    @Test
+    fun binding_distinct_phone_tv_peer_keys_and_handoff_ref_bound_to_authenticated_phone() {
+        val phoneFixture = Fixture()
+        val tvFixture = Fixture()
+        fullApprove(
+            phoneFixture = phoneFixture,
+            tvFixture = tvFixture,
+            requestId = "request-1",
+            bindingId = id1,
+            phoneCtx = phoneSession(peer = TV_ID, localDeviceId = PHONE_ID),
+            tvCtx = tvSession(peer = PHONE_ID, localDeviceId = TV_ID),
+        )
+        // Each device store is keyed by its remote peer id, not the shared local key.
+        val phoneBinding = phoneFixture.store.bindingFor(TV_ID)
+        val tvBinding = tvFixture.store.bindingFor(PHONE_ID)
+        assertNotNull(phoneBinding)
+        assertNotNull(tvBinding)
+        assertEquals(TV_ID, phoneBinding!!.peerId)
+        assertEquals(PHONE_ID, tvBinding!!.peerId)
+        assertNull(phoneFixture.store.bindingFor(PHONE_ID))
+        assertNull(tvFixture.store.bindingFor(TV_ID))
+
+        val phoneCtx = phoneSession(peer = TV_ID, localDeviceId = PHONE_ID)
+        val tvCtx = tvSession(peer = PHONE_ID, localDeviceId = TV_ID)
+        val phone = phoneRuntime(phoneFixture)
+        val tv = tvRuntime(tvFixture)
+        val ref = phone.outgoingHandoffRef(phoneCtx)
+        assertNotNull(ref)
+        // Wire ref peerId is the trusted phone-local device id (TV's authenticated peer),
+        // never the phone store's remote-TV key.
+        assertEquals(PHONE_ID, ref!!.peerId)
+        assertFalse(ref.peerId == TV_ID)
+        assertEquals(2, ref.phoneAccountKeyIndex)
+        assertEquals(4, ref.tvAccountKeyIndex)
+        assertEquals(id1, ref.bindingId)
+
+        assertEquals(ProfileGateOutcome.APPROVED, tv.authorizeExistingHandoff(ref, tvCtx).outcome)
+        assertEquals(ProfileGateOutcome.APPROVED, phone.authorizeExistingHandoff(ref, phoneCtx).outcome)
+        assertTrue(tv.state.value !is ProfileBindingConsentUiState.Prompt)
+        assertTrue(phone.state.value !is ProfileBindingConsentUiState.Prompt)
+
+        // Cross-peer wire values never select another authenticated phone's binding.
+        assertTrue(tvFixture.store.recordApprovedBinding(
+            "phone-2", "other-phone-request", id2,
+            ProfileSnapshot(2, "Phone Profile"), ProfileSnapshot(4, "Living Room Profile"),
+            ProfileBindingDecision("other-phone-request", true, id2),
+            ProfileBindingDecision("other-phone-request", true, id2),
+        ))
+        val otherRef = ProfileBindingRef("phone-2", 2, 4, id2)
+        assertEquals(
+            ProfileGateOutcome.profile_mismatch,
+            tv.authorizeExistingHandoff(otherRef, tvCtx).outcome,
+        )
+        assertEquals(
+            ProfileGateOutcome.profile_mismatch,
+            tv.authorizeExistingHandoff(ref.copy(peerId = TV_ID), tvCtx).outcome,
+        )
+        // The authenticated phone-1 session's binding and the other peer's entry are preserved.
+        assertNotNull(tvFixture.store.bindingFor(PHONE_ID))
+        assertNotNull(tvFixture.store.bindingFor("phone-2"))
+        // Only a session actually authenticated as phone-2 matches phone-2's entry.
+        assertEquals(
+            ProfileGateOutcome.APPROVED,
+            tv.authorizeExistingHandoff(otherRef, tvCtx.copy(authenticatedPeerId = "phone-2")).outcome,
+        )
     }
 
     @Test
@@ -350,7 +423,7 @@ class ProfileBindingConsentRuntimeTest {
         fullApprove(phoneFixture, tvFixture)
         val phone = phoneRuntime(phoneFixture)
         val tv = tvRuntime(tvFixture)
-        val matchingRef = ProfileBindingRef("peer-a", 2, 4, id1)
+        val matchingRef = ProfileBindingRef(PHONE_ID, 2, 4, id1)
 
         // Already-approved matching binding is reusable without any TV prompt.
         assertEquals(
@@ -365,38 +438,38 @@ class ProfileBindingConsentRuntimeTest {
         assertTrue(phone.state.value !is ProfileBindingConsentUiState.Prompt)
 
         // Changed/deleted/locked local profiles delete the stored binding entry.
-        assertFalse(phone.onLocalProfileChanged("peer-a", ProfileSnapshot(2, "Phone Profile", locked = false)))
-        assertNotNull(phoneFixture.store.bindingFor("peer-a"))
-        assertTrue(phone.onLocalProfileChanged("peer-a", ProfileSnapshot(2, "Changed Phone", locked = false)))
-        assertNull(phoneFixture.store.bindingFor("peer-a"))
+        assertFalse(phone.onLocalProfileChanged(TV_ID, ProfileSnapshot(2, "Phone Profile", locked = false)))
+        assertNotNull(phoneFixture.store.bindingFor(TV_ID))
+        assertTrue(phone.onLocalProfileChanged(TV_ID, ProfileSnapshot(2, "Changed Phone", locked = false)))
+        assertNull(phoneFixture.store.bindingFor(TV_ID))
         assertTrue(phoneFixture.store.recordApprovedBinding(
-            "peer-a", "re-add", id2,
+            TV_ID, "re-add", id2,
             ProfileSnapshot(2, "Phone Profile"), ProfileSnapshot(4, "Living Room Profile"),
             ProfileBindingDecision("re-add", true, id2), ProfileBindingDecision("re-add", true, id2),
         ))
-        assertTrue(phone.onLocalProfileChanged("peer-a", ProfileSnapshot(2, "Phone Profile", locked = true)))
-        assertNull(phoneFixture.store.bindingFor("peer-a"))
+        assertTrue(phone.onLocalProfileChanged(TV_ID, ProfileSnapshot(2, "Phone Profile", locked = true)))
+        assertNull(phoneFixture.store.bindingFor(TV_ID))
         assertTrue(phoneFixture.store.recordApprovedBinding(
-            "peer-a", "re-add-2", id1,
+            TV_ID, "re-add-2", id1,
             ProfileSnapshot(2, "Phone Profile"), ProfileSnapshot(4, "Living Room Profile"),
             ProfileBindingDecision("re-add-2", true, id1), ProfileBindingDecision("re-add-2", true, id1),
         ))
-        assertTrue(phone.onLocalProfileChanged("peer-a", null))
-        assertNull(phoneFixture.store.bindingFor("peer-a"))
+        assertTrue(phone.onLocalProfileChanged(TV_ID, null))
+        assertNull(phoneFixture.store.bindingFor(TV_ID))
 
-        assertTrue(tv.onLocalProfileChanged("peer-a", ProfileSnapshot(4, "Changed TV", locked = false)))
-        assertNull(tvFixture.store.bindingFor("peer-a"))
+        assertTrue(tv.onLocalProfileChanged(PHONE_ID, ProfileSnapshot(4, "Changed TV", locked = false)))
+        assertNull(tvFixture.store.bindingFor(PHONE_ID))
         assertTrue(tvFixture.store.recordApprovedBinding(
-            "peer-a", "re-add-tv", id2,
+            PHONE_ID, "re-add-tv", id2,
             ProfileSnapshot(2, "Phone Profile"), ProfileSnapshot(4, "Living Room Profile"),
             ProfileBindingDecision("re-add-tv", true, id2), ProfileBindingDecision("re-add-tv", true, id2),
         ))
-        assertTrue(tv.onLocalProfileChanged("peer-a", ProfileSnapshot(4, "Living Room Profile", locked = true)))
-        assertNull(tvFixture.store.bindingFor("peer-a"))
+        assertTrue(tv.onLocalProfileChanged(PHONE_ID, ProfileSnapshot(4, "Living Room Profile", locked = true)))
+        assertNull(tvFixture.store.bindingFor(PHONE_ID))
 
         // Different current profile in existing-handoff authorization also deletes binding.
         assertTrue(tvFixture.store.recordApprovedBinding(
-            "peer-a", "re-add-tv2", id1,
+            PHONE_ID, "re-add-tv2", id1,
             ProfileSnapshot(2, "Phone Profile"), ProfileSnapshot(4, "Living Room Profile"),
             ProfileBindingDecision("re-add-tv2", true, id1), ProfileBindingDecision("re-add-tv2", true, id1),
         ))
@@ -404,16 +477,16 @@ class ProfileBindingConsentRuntimeTest {
             ProfileGateOutcome.profile_mismatch,
             tv.authorizeExistingHandoff(matchingRef, tvSession(profile = ProfileSnapshot(4, "Different TV Profile"))).outcome,
         )
-        assertNull(tvFixture.store.bindingFor("peer-a"))
+        assertNull(tvFixture.store.bindingFor(PHONE_ID))
 
         // Forgetting peer deletes binding.
         assertTrue(tvFixture.store.recordApprovedBinding(
-            "peer-a", "forget", id1,
+            PHONE_ID, "forget", id1,
             ProfileSnapshot(2, "Phone Profile"), ProfileSnapshot(4, "Living Room Profile"),
             ProfileBindingDecision("forget", true, id1), ProfileBindingDecision("forget", true, id1),
         ))
-        assertTrue(tv.forgetPeer("peer-a"))
-        assertNull(tvFixture.store.bindingFor("peer-a"))
+        assertTrue(tv.forgetPeer(PHONE_ID))
+        assertNull(tvFixture.store.bindingFor(PHONE_ID))
     }
 
     @Test
@@ -451,8 +524,8 @@ class ProfileBindingConsentRuntimeTest {
         assertFalse(phone.onPhoneAllow("request-1", phoneCtx))
         assertFalse(phone.onQuote(quote, phoneCtx))
         assertEquals(1, callbacks)
-        assertEquals(id1, phoneFixture.store.bindingFor("peer-a")?.bindingId)
-        assertEquals(id1, tvFixture.store.bindingFor("peer-a")?.bindingId)
+        assertEquals(id1, phoneFixture.store.bindingFor(TV_ID)?.bindingId)
+        assertEquals(id1, tvFixture.store.bindingFor(PHONE_ID)?.bindingId)
 
         // Cross-peer / stale-session decision cannot approve TV.
         val tvFixture2 = Fixture()
@@ -467,12 +540,12 @@ class ProfileBindingConsentRuntimeTest {
         assertTrue(phone2.onPhoneAllow("request-2", phoneCtx))
         val phoneDecision2 = phoneFixture2.transport.decisions.single()
         // Cross-peer.
-        assertFalse(tv2.onPhoneDecision(phoneDecision2, tvCtx.copy(authenticatedPeerId = "peer-b")))
-        assertNull(tvFixture2.store.bindingFor("peer-a"))
+        assertFalse(tv2.onPhoneDecision(phoneDecision2, tvCtx.copy(authenticatedPeerId = "phone-b")))
+        assertNull(tvFixture2.store.bindingFor(PHONE_ID))
         assertFalse(tv2.state.value is ProfileBindingConsentUiState.Prompt)
         // Stale session generation on phone ack.
         assertTrue(tvFixture2.store.recordApprovedBinding(
-            "peer-a", "request-2", id2,
+            PHONE_ID, "request-2", id2,
             ProfileSnapshot(2, "Phone Profile"), ProfileSnapshot(4, "Living Room Profile"),
             ProfileBindingDecision("request-2", true, id2), ProfileBindingDecision("request-2", true, id2),
         ))
@@ -521,8 +594,8 @@ class ProfileBindingConsentRuntimeTest {
             ProfileBindingConsentUiState.Status("Profile consent timed out", "timeout-request"),
             timeoutTv.state.value,
         )
-        assertNull(timeoutFixture.store.bindingFor("peer-a"))
-        assertNull(tvTimeoutFixture.store.bindingFor("peer-a"))
+        assertNull(timeoutFixture.store.bindingFor(TV_ID))
+        assertNull(tvTimeoutFixture.store.bindingFor(PHONE_ID))
         assertEquals(0, timeoutCallbacks)
         assertFalse(timeoutPhone.checkTimeout(now + PROFILE_CONSENT_TIMEOUT_MS + 1_000L))
     }
@@ -548,7 +621,7 @@ class ProfileBindingConsentRuntimeTest {
         val pending = File(tvFixture.dir, ProfileBindingStore.FILE_NAME + ".new")
         assertTrue(pending.mkdir())
         assertFalse(tv.onPhoneDecision(phoneDecision, tvCtx))
-        assertNull(tvFixture.store.bindingFor("peer-a"))
+        assertNull(tvFixture.store.bindingFor(PHONE_ID))
         assertEquals(
             ProfileBindingConsentUiState.Status("Couldn't save profile binding", "request-1"),
             tv.state.value,
@@ -558,7 +631,7 @@ class ProfileBindingConsentRuntimeTest {
         assertTrue(tvDecisions.none { it.approved })
         assertFalse(tvDecisions.last().approved)
         assertTrue(phone.onTvDecision(tvDecisions.last(), phoneCtx))
-        assertNull(phoneFixture.store.bindingFor("peer-a"))
+        assertNull(phoneFixture.store.bindingFor(TV_ID))
         assertEquals(
             ProfileBindingConsentUiState.Status("Profile binding declined", "request-1"),
             phone.state.value,
@@ -580,7 +653,7 @@ class ProfileBindingConsentRuntimeTest {
         assertEquals(id2, ack2.bindingId)
         assertTrue(phone.onTvDecision(ack2, phoneCtx))
         assertEquals(1, callbacks)
-        assertEquals(id2, phoneFixture.store.bindingFor("peer-a")?.bindingId)
-        assertEquals(id2, tvFixture.store.bindingFor("peer-a")?.bindingId)
+        assertEquals(id2, phoneFixture.store.bindingFor(TV_ID)?.bindingId)
+        assertEquals(id2, tvFixture.store.bindingFor(PHONE_ID)?.bindingId)
     }
 }
