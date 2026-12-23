@@ -93,6 +93,7 @@ internal object TvLink {
                 openTvLinkRuntime(appContext)
             } catch (error: Throwable) {
                 stateDeferred.completeExceptionally(error)
+                phoneActionsDeferred.completeExceptionally(error)
                 mainHandler.post { TvLinkReceiverBridge.configureFailed(appContext) }
                 return@launch
             }
@@ -100,6 +101,7 @@ internal object TvLink {
                 observeTvLinkState(opened.state)
             } catch (error: Throwable) {
                 stateDeferred.completeExceptionally(error)
+                phoneActionsDeferred.completeExceptionally(error)
                 mainHandler.post { TvLinkReceiverBridge.configureFailed(appContext) }
                 return@launch
             }

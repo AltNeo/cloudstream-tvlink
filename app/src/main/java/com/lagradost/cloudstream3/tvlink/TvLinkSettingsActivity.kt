@@ -4,11 +4,14 @@ import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import com.lagradost.cloudstream3.R
@@ -21,6 +24,7 @@ import com.mihon.presentation.settings.widget.TextPreferenceWidget
 
 class TvLinkSettingsActivity : ComponentActivity() {
     private var tvRole = false
+    private var controller: TvLinkUiController? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -28,9 +32,14 @@ class TvLinkSettingsActivity : ComponentActivity() {
         TvLink.attach(this)
         val role = if (isLayout(TV)) TvLinkUiRole.TV else TvLinkUiRole.PHONE
         tvRole = role == TvLinkUiRole.TV
+        val model = ViewModelProvider(
+            this,
+            viewModelFactory { initializer { TvLinkUiViewModel(role) } },
+        )[TvLinkUiViewModel::class.java]
+        controller = model.controller
         setContent {
             CloudStreamThemeAppSettings {
-                TvLinkSettingsRoute(role = role)
+                TvLinkSettingsRoute(model.controller)
             }
         }
     }
@@ -41,7 +50,11 @@ class TvLinkSettingsActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        if (tvRole) TvLinkReceiverBridge.setPairingScreenVisible(false)
+        if (tvRole) {
+            // Leaving or hiding the screen invalidates the offer and clears the QR.
+            controller?.dispatch(TvLinkUiEvent.Hidden)
+            TvLinkReceiverBridge.setPairingScreenVisible(false)
+        }
         super.onStop()
     }
 
@@ -65,37 +78,20 @@ fun TvLinkSettingsEntry() {
 }
 
 @Composable
-internal fun TvLinkSettingsRoute(
-    role: TvLinkUiRole,
-    reducer: TvLinkUiReducer = DefaultTvLinkUiReducer,
-    onEffect: (TvLinkUiEffect) -> Unit = TvLinkRuntimeEffects::handle,
-) {
-    var state by remember(role) { mutableStateOf(TvLinkUiState(role)) }
-    TvLinkPairingScreen(
-        state = state,
-        dispatch = { event ->
-            val update = reducer.reduce(state, event)
-            state = update.state
-            update.effect?.let { effect ->
-                onEffect(effect)
-                if (effect is TvLinkUiEffect.RequestQr) {
-                    val issued = TvLinkRuntimeEffects.issueQr(effect.generation)
-                    if (issued != null) {
-                        state = reducer.reduce(state, issued).state
-                    }
-                }
-            }
-        },
-    )
+internal fun TvLinkSettingsRoute(controller: TvLinkUiController) {
+    val state by controller.state.collectAsState()
+    TvLinkPairingScreen(state = state, dispatch = controller::dispatch)
 }
 
-internal object TvLinkRuntimeEffects {
-    fun handle(effect: TvLinkUiEffect) {
-        // The settings route handles RequestQr and dispatches QrIssued itself.
-    }
+/** Survives rotation; cancels in-flight work and invalidates any TV offer when finished. */
+internal class TvLinkUiViewModel(role: TvLinkUiRole) : ViewModel() {
+    val controller = TvLinkUiController(
+        role = role,
+        backend = TvLinkRuntimeBackend(),
+        scope = viewModelScope,
+    ).also { it.start() }
 
-    fun issueQr(generation: Int): TvLinkUiEvent? {
-        val uri = TvLinkReceiverBridge.issuePairingOfferUri() ?: return null
-        return TvLinkUiEvent.QrIssued(generation, TvLinkQrPayload(uri))
+    override fun onCleared() {
+        controller.close()
     }
 }

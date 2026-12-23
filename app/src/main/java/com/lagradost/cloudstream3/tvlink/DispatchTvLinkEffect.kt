@@ -49,5 +49,11 @@ internal suspend fun dispatchTvLinkEffect(
             val ready = actions.reconnect(effect.peerId, effect.endpoint)
             TvLinkUiEvent.ReconnectFinished(ready)
         }
+
+        // Handled by TvLinkUiController, which owns the saved-peer actions.
+        is TvLinkUiEffect.ReconnectSaved,
+        is TvLinkUiEffect.ForgetPeer,
+        TvLinkUiEffect.InvalidateOffer,
+        -> null
     }
 }

@@ -64,3 +64,79 @@ class TvLinkUiReducerTest {
         assertTrue(DefaultTvLinkUiReducer.reduce(connecting.state, TvLinkUiEvent.ReconnectFinished(true)).state.status == TvLinkUiStatus.READY)
     }
 }
+
+class TvLinkUiReducerPhase3Test {
+    private val peers = listOf(TvLinkUiPeer("tv-1", "Living Room TV"))
+
+    @Test
+    fun expired_offer_clears_qr_and_ignores_stale_generation() {
+        val issued = DefaultTvLinkUiReducer.reduce(TvLinkUiState(TvLinkUiRole.TV), TvLinkUiEvent.IssueQr).state
+        val shown = DefaultTvLinkUiReducer.reduce(issued, TvLinkUiEvent.QrIssued(1, TvLinkQrPayload("a"))).state
+        val reissued = DefaultTvLinkUiReducer.reduce(shown, TvLinkUiEvent.IssueQr).state
+        val staleExpiry = DefaultTvLinkUiReducer.reduce(reissued, TvLinkUiEvent.QrExpired(1))
+        assertEquals(reissued, staleExpiry.state)
+        val second = DefaultTvLinkUiReducer.reduce(reissued, TvLinkUiEvent.QrIssued(2, TvLinkQrPayload("b"))).state
+        val expired = DefaultTvLinkUiReducer.reduce(second, TvLinkUiEvent.QrExpired(2))
+        assertNull(expired.state.qr)
+        assertTrue(expired.state.qrExpired)
+        assertTrue(expired.effect === TvLinkUiEffect.InvalidateOffer)
+        val again = DefaultTvLinkUiReducer.reduce(expired.state, TvLinkUiEvent.IssueQr)
+        assertFalse(again.state.qrExpired)
+    }
+
+    @Test
+    fun hidden_clears_qr_invalidates_and_discards_in_flight_issue() {
+        val issued = DefaultTvLinkUiReducer.reduce(TvLinkUiState(TvLinkUiRole.TV), TvLinkUiEvent.IssueQr).state
+        val hidden = DefaultTvLinkUiReducer.reduce(issued, TvLinkUiEvent.Hidden)
+        assertTrue(hidden.effect === TvLinkUiEffect.InvalidateOffer)
+        val late = DefaultTvLinkUiReducer.reduce(hidden.state, TvLinkUiEvent.QrIssued(1, TvLinkQrPayload("late")))
+        assertNull(late.state.qr)
+    }
+
+    @Test
+    fun peers_and_live_state_drive_truthful_status() {
+        var s = TvLinkUiState(TvLinkUiRole.PHONE)
+        s = DefaultTvLinkUiReducer.reduce(s, TvLinkUiEvent.PeersLoaded(peers)).state
+        assertEquals("tv-1", s.pairedPeerId)
+        s = DefaultTvLinkUiReducer.reduce(s, TvLinkUiEvent.PhoneStateChanged(TvLinkPhoneStatus.READY, "tv-1")).state
+        assertEquals(TvLinkUiStatus.READY, s.status)
+        s = DefaultTvLinkUiReducer.reduce(s, TvLinkUiEvent.PhoneStateChanged(TvLinkPhoneStatus.UNAVAILABLE, "tv-1")).state
+        assertEquals(TvLinkUiStatus.IDLE, s.status)
+    }
+
+    @Test
+    fun forget_and_reconnect_saved_require_known_peer_and_idle() {
+        val s = DefaultTvLinkUiReducer.reduce(TvLinkUiState(TvLinkUiRole.PHONE), TvLinkUiEvent.PeersLoaded(peers)).state
+        assertNull(DefaultTvLinkUiReducer.reduce(s, TvLinkUiEvent.ForgetPeer("other")).effect)
+        val forgetting = DefaultTvLinkUiReducer.reduce(s, TvLinkUiEvent.ForgetPeer("tv-1"))
+        assertEquals(TvLinkUiPending.FORGET, forgetting.state.pending)
+        assertNull(DefaultTvLinkUiReducer.reduce(forgetting.state, TvLinkUiEvent.ReconnectSaved("tv-1")).effect)
+        val done = DefaultTvLinkUiReducer.reduce(forgetting.state, TvLinkUiEvent.ForgetFinished("tv-1", true)).state
+        assertTrue(done.peers.isEmpty())
+        assertNull(done.pairedPeerId)
+    }
+
+    @Test
+    fun manual_address_only_targets_saved_peer_and_busy_blocks_duplicates() {
+        val s = DefaultTvLinkUiReducer.reduce(TvLinkUiState(TvLinkUiRole.PHONE), TvLinkUiEvent.PeersLoaded(peers)).state
+        val first = DefaultTvLinkUiReducer.reduce(s, TvLinkUiEvent.ConnectManual("192.0.2.3"))
+        assertEquals("tv-1", (first.effect as TvLinkUiEffect.Reconnect).peerId)
+        assertNull(DefaultTvLinkUiReducer.reduce(first.state, TvLinkUiEvent.ConnectManual("192.0.2.4")).effect)
+        val pair = DefaultTvLinkUiReducer.reduce(s, TvLinkUiEvent.SubmitPairUri("x"))
+        assertNull(DefaultTvLinkUiReducer.reduce(pair.state, TvLinkUiEvent.SubmitPairUri("y")).effect)
+    }
+
+    @Test
+    fun focus_order_and_enabled_flags() {
+        assertEquals(listOf("pair-phone"), tvLinkControls(TvLinkUiState(TvLinkUiRole.TV)).map { it.id })
+        var s = DefaultTvLinkUiReducer.reduce(TvLinkUiState(TvLinkUiRole.PHONE), TvLinkUiEvent.PeersLoaded(peers)).state
+        assertEquals(
+            listOf("reconnect:tv-1", "forget:tv-1", "pair-uri", "pair-tv", "address", "connect-address"),
+            tvLinkControls(s).map { it.id },
+        )
+        s = s.copy(pending = TvLinkUiPending.PAIR)
+        assertTrue(tvLinkControls(s).filter { it.id != "forget:tv-1" }.none { it.enabled })
+        val failed = DefaultTvLinkUiReducer.reduce(s, TvLinkUiEvent.RuntimeFailed).state
+        assertTrue(tvLinkControls(failed).none { it.enabled })
+    }
+}
