@@ -16,6 +16,7 @@ object HandoffLimits {
     const val MAX_URL_UTF8_BYTES = 8192
     const val MAX_NAME_UTF8_BYTES = 256
     const val MAX_ID_UTF8_BYTES = 128
+    const val MAX_PEER_ID_UTF8_BYTES = 256
     const val MAX_REASON_DETAIL_UTF8_BYTES = 64
     const val MAX_HANDOFF_BODY_UTF8_BYTES = 60_000
     const val MAX_ENVELOPE_PLAINTEXT_UTF8_BYTES = 65_519
@@ -211,7 +212,7 @@ object HandoffValidation {
             "ProfileBindingRef.peerId",
             value.peerId,
             allowBlank = false,
-            maxBytes = HandoffLimits.MAX_ID_UTF8_BYTES,
+            maxBytes = HandoffLimits.MAX_PEER_ID_UTF8_BYTES,
         )
         requireNonNegative(value.phoneAccountKeyIndex, "ProfileBindingRef.phoneAccountKeyIndex")
         requireNonNegative(value.tvAccountKeyIndex, "ProfileBindingRef.tvAccountKeyIndex")
@@ -277,6 +278,9 @@ object HandoffValidation {
         }
         if (containsForbiddenText(value)) {
             throw WireFormatException("$field contains disallowed characters")
+        }
+        if (hasAuthorityUserInfo(value)) {
+            throw WireFormatException("$field must not contain authority userinfo")
         }
     }
 
@@ -352,24 +356,32 @@ object HandoffValidation {
             type == Character.SURROGATE.toInt()
     }
 
-    private val URL_SCHEME_NAMES = setOf(
-        "http", "https", "ftp", "ftps", "file", "content", "data",
-        "javascript", "rtsp", "rtmp", "ws", "wss", "magnet", "mailto",
-        "tel", "blob", "android-app",
-    )
-
     private fun looksLikeUrl(value: String): Boolean {
         if (value.contains("://")) return true
-        if (value.startsWith("//")) return true
-        if (value.startsWith("www.", ignoreCase = true) ||
-            value.contains(" www.", ignoreCase = true)
-        ) {
-            return true
+        return value.trimStart().startsWith("//")
+    }
+
+    private fun hasAuthorityUserInfo(value: String): Boolean {
+        val trimmed = value.trimStart()
+        if (trimmed.startsWith("//") && authorityContainsAt(trimmed, 2)) return true
+        var searchIndex = 0
+        while (true) {
+            val separator = value.indexOf("://", searchIndex)
+            if (separator < 0) break
+            if (authorityContainsAt(value, separator + 3)) return true
+            searchIndex = separator + 3
         }
-        val colon = value.indexOf(':')
-        if (colon > 0) {
-            val prefix = value.substring(0, colon).lowercase(Locale.ROOT)
-            if (prefix in URL_SCHEME_NAMES) return true
+        return false
+    }
+
+    private fun authorityContainsAt(value: String, start: Int): Boolean {
+        var index = start
+        while (index < value.length) {
+            when (value[index]) {
+                '/', '?', '#' -> return false
+                '@' -> return true
+            }
+            index++
         }
         return false
     }

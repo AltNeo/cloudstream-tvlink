@@ -80,13 +80,34 @@ class HandoffValidationTest {
         assertRejected(
             sample.copy(subs = listOf(sample.subs[0].copy(url = "file:///tmp/sub.vtt"))),
         )
+        assertRejected(
+            sample.copy(header = sample.header.copy(url = "https://user:pass@media.example/show")),
+        )
+        assertRejected(
+            sample.copy(header = sample.header.copy(poster = "https://user@media.example/poster.png")),
+        )
+        assertRejected(
+            sample.copy(episode = sample.episode.copy(poster = "https://user@media.example/episode.png")),
+        )
+        assertRejected(
+            sample.copy(
+                links = listOf(
+                    link.copy(audio = listOf(WireAudio("https://user:pass@media.example/audio", emptyMap()))),
+                ) + sample.links.drop(1),
+            ),
+        )
+        assertRejected(
+            sample.copy(subs = listOf(sample.subs[0].copy(url = "https://user@media.example/sub.vtt"))),
+        )
 
-        // Referer is metadata, not a fetched URL: non-http/local/userinfo values stay as safe text.
+        // Referer is metadata, not a fetched URL: safe non-http/local values stay as text,
+        // while URI authority userinfo is rejected (credential prevention).
         val referers = listOf(
             "android-app://com.example/page",
             "http://localhost/page",
-            "https://user:pass@media.example/page",
             "https://media.example/page",
+            "https://media.example/path?email=user@media.example",
+            "file:///local/referer.html",
         )
         for (referer in referers) {
             val withReferer = sample.copy(
@@ -102,6 +123,12 @@ class HandoffValidationTest {
             "https://media.example/page\u0000tail",
             "https://media.example/page\u202Etail",
             "a".repeat(8_193),
+            "https://user:pass@media.example/page",
+            "https://user@media.example/page",
+            "https://@media.example/page",
+            "HTTPS://USER@media.example/page",
+            "//user@media.example/page",
+            "//@media.example/page",
         )) {
             assertRejected(
                 sample.copy(
@@ -459,8 +486,11 @@ class HandoffValidationTest {
                 )
             }
         }
-        assertRejected(sample.copy(profile = sample.profile.copy(peerId = id128 + "a")))
-        assertAccepted(sample.copy(profile = sample.profile.copy(peerId = id128)))
+        val peer256 = "é".repeat(128)
+        val peer257 = peer256 + "a"
+        assertEquals(256, HandoffValidation.utf8Size(peer256))
+        assertAccepted(sample.copy(profile = sample.profile.copy(peerId = peer256)))
+        assertRejected(sample.copy(profile = sample.profile.copy(peerId = peer257)))
         assertAccepted(sample.copy(profile = sample.profile.copy(peerId = "peer 客厅-1")))
         assertRejected(sample.copy(profile = sample.profile.copy(peerId = "peer\u0000id")))
         val peerText = sample.copy(profile = sample.profile.copy(peerId = "peer 客厅-1"))
@@ -595,6 +625,29 @@ class HandoffValidationTest {
                 ) + sample.links.drop(1),
             ),
         )
+        assertRejected(
+            sample.copy(
+                subs = listOf(
+                    sample.subs[0].copy(
+                        headers = mapOf("X-Sub" to "one", "x-sub" to "two"),
+                    ),
+                ),
+            ),
+        )
+        assertRejected(
+            sample.copy(
+                links = listOf(
+                    link.copy(
+                        audio = listOf(
+                            WireAudio(
+                                "https://media.example/audio/1",
+                                mapOf("X-Audio" to "one", "x-audio" to "two"),
+                            ),
+                        ),
+                    ),
+                ) + sample.links.drop(1),
+            ),
+        )
 
         // Non-credential names remain accepted and preserve original casing/value.
         val allowed = mapOf(
@@ -680,15 +733,26 @@ class HandoffValidationTest {
         assertTrue(
             WireCodec.handoffStatusEnvelope(rejected.copy(reasonDetail = null), 89).t == "HandoffStatus",
         )
-        val colonName = WireCodec.decode(
-            WireCodec.encode(
-                WireCodec.handoffStatusEnvelope(rejected.copy(reasonDetail = "Kids: A"), 93),
-            ),
-        ) as WireMessage.Known
-        assertEquals("Kids: A", (colonName.payload as HandoffStatus).reasonDetail)
+        for ((index, name) in listOf(
+            "Kids: A",
+            "Tel: A",
+            "File: A",
+            "The www Show",
+        ).withIndex()) {
+            val colonName = WireCodec.decode(
+                WireCodec.encode(
+                    WireCodec.handoffStatusEnvelope(
+                        rejected.copy(reasonDetail = name),
+                        93 + index,
+                    ),
+                ),
+            ) as WireMessage.Known
+            assertEquals(name, (colonName.payload as HandoffStatus).reasonDetail)
+        }
         val badDetails = listOf(
             "a\u0000b", "a\nb", "a\rb", "a\u202Eb", "a\u2028b", "a\u2029b",
-            "https://evil.example/profile", "//evil.example/profile", "www.evil.example",
+            "https://evil.example/profile", "https://user@evil.example/profile",
+            "//evil.example/profile", "  //evil.example/profile",
             "é".repeat(33),
         )
         for (bad in badDetails) {
