@@ -89,6 +89,7 @@ internal class TvLinkPhoneHandoff(
 
     private var preparationId = 0L
     private var preparing = false
+    private var preparingOperationId: String? = null
     @Volatile private var selectedPeer: String? = null
 
     private fun currentSession(): ProfileBindingSessionContext? = selectedPeer?.let { sessionPort.currentSessionForPeer(it) }
@@ -106,6 +107,7 @@ internal class TvLinkPhoneHandoff(
                 return@submit
             }
             preparing = true
+            preparingOperationId = request.operationId
             selectedPeer = peerId
             val ticket = ++preparationId
             val issuedAt = clockMillis()
@@ -142,19 +144,32 @@ internal class TvLinkPhoneHandoff(
         }
         if (!accepted) waiter.cancel()
         try { waiter.await() } catch (cancel: CancellationException) {
-            submit {
-                if (waiters[request.operationId] === waiter) {
-                    waiters.remove(request.operationId)
-                    if (preparing) { preparing = false; preparationId++ }
-                    val phase = state.phase
-                    if (phase is PhoneConsenting && phase.op.uiOperationId == request.operationId) {
-                        reduceAndApply(PhoneCancel(PhoneHandle(phase.op.origin, phase.op.actorOpId), clockMillis()))
-                    }
-                }
-            }
+            cancel(request.operationId)
             throw cancel
         } finally {
             pendingSends.remove(waiter)
+        }
+    }
+
+    override fun cancel(operationId: String) {
+        submit {
+            if (preparing && preparingOperationId == operationId) {
+                preparing = false
+                preparingOperationId = null
+                preparationId++
+                mappedRequests.clear()
+                waiters.remove(operationId)?.cancel()
+                mutableStatus.value = TvHandoffUpdate(operationId, TvHandoffStatus.Idle)
+                return@submit
+            }
+            val id = currentActiveId()
+            val origin = currentActiveOrigin() ?: return@submit
+            if (operationsByActor[id] != operationId) return@submit
+            val event: PhoneEvent = if (isActivePhase(state.phase))
+                PhoneCancel(PhoneHandle(origin, id), clockMillis())
+            else PhoneDismiss(origin, id, clockMillis())
+            reduceAndApply(event)
+            waiters.remove(operationId)?.cancel()
         }
     }
 

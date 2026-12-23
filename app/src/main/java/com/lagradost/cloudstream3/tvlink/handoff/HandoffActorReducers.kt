@@ -791,10 +791,12 @@ private class PhoneRun(initial: PhoneActorState) {
                 return this
             }
             is PhoneCancel -> {
-                val p = st.phase as? PhoneConsenting ?: return drop("phone-cancel-state", event.at)
-                val op = p.op
+                val phase = st.phase
+                if (phase !is PhoneConsenting && phase !is PhoneConnecting && phase !is PhoneCheckBinding && phase !is PhoneSending)
+                    return drop("phone-cancel-state", event.at)
+                val op = activeOp() ?: return drop("phone-cancel-state", event.at)
                 if (!eventOwnsOp(event)) return drop("phone-foreign-cancel", event.at)
-                decline(p.requestId, op.origin, op.actorOpId, event.at)
+                decline((phase as? PhoneConsenting)?.requestId, op.origin, op.actorOpId, event.at)
                 st = st.copy(phase = PhoneCancelled(op), status = TvHandoffStatus.Declined, inFlight = emptyMap())
                 return this
             }

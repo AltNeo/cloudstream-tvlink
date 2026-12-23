@@ -97,6 +97,9 @@ internal interface TvLinkHandoffBackend {
      * owner; progress and result arrive on [status]. Must not run on the main thread.
      */
     suspend fun send(peerId: String, request: SendToTvRequest)
+
+    /** Cancels/dismisses this UI operation only; stale operation ids have no effect. */
+    fun cancel(operationId: String) {}
 }
 
 /** Exact phone copy. Consent words are shared with [BindingConsentText]. */
@@ -309,6 +312,7 @@ internal class SendToTvController(
     }
 
     private fun invalidate() {
+        currentOp?.let(backend::cancel)
         sendJob?.cancel()
         sendJob = null
         currentOp = null
