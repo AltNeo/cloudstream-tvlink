@@ -43,7 +43,7 @@ internal object TvLink {
     private val stateDeferred = CompletableDeferred<ObservedTvLinkState>()
     private val phoneActionsDeferred = CompletableDeferred<TvLinkPhoneActions>()
     private val phoneStateFlow = MutableStateFlow(TvLinkPhoneState())
-    private val handoffBackendDeferred = CompletableDeferred<TvLinkHandoffBackend>()
+    private val handoffBackendDeferred = CompletableDeferred<TvLinkPhoneHandoff>()
     private var phoneRuntime: TvLinkPhoneRuntime? = null
     private var phoneBindingStore: ProfileBindingStore? = null
     @Volatile
@@ -104,7 +104,52 @@ internal object TvLink {
 
     suspend fun awaitHandoffBackend(): TvLinkHandoffBackend = handoffBackendDeferred.await()
 
+    suspend fun awaitPhoneHandoff(): TvLinkPhoneHandoff = handoffBackendDeferred.await()
+
     internal fun currentHandoffBackend(): TvLinkHandoffBackend? = phoneHandoffBackend
+
+    internal fun currentPhoneHandoff(): TvLinkPhoneHandoff? = phoneHandoffBackend
+
+    /** Queue phone consent Allow on the IO owner; fresh session context is read by backend. */
+    internal fun queuePhoneConsentAllow(requestId: String): Boolean {
+        val backend = phoneHandoffBackend ?: return false
+        return try {
+            ioScope.launch { backend.onPhoneAllow(requestId) }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** Queue phone consent Cancel on the IO owner. */
+    internal fun queuePhoneConsentCancel(requestId: String): Boolean {
+        val backend = phoneHandoffBackend ?: return false
+        return try {
+            ioScope.launch { backend.onPhoneCancel(requestId) }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** Real TV consent host port for the future UI host (Sonnet 7ff). */
+    internal fun receiverConsentPort(): TvLinkReceiverSessionPort? =
+        receiverSessionPort as? TvLinkReceiverSessionPort
+
+    internal val receiverConsentPrompt: StateFlow<TvLinkOwnedPrompt?>?
+        get() = receiverConsentPort()?.prompt
+
+    internal fun queueReceiverConsentRendered(requestId: String, resumed: Boolean): Boolean =
+        receiverConsentPort()?.queuePromptRendered(requestId, resumed) ?: false
+
+    internal fun queueReceiverConsentApprove(requestId: String): Boolean =
+        receiverConsentPort()?.queueApprove(requestId) ?: false
+
+    internal fun queueReceiverConsentCancel(requestId: String): Boolean =
+        receiverConsentPort()?.queueCancel(requestId) ?: false
+
+    internal fun queueReceiverConsentHostStateChanged(): Boolean =
+        receiverConsentPort()?.queueHostStateChanged() ?: false
 
     /** Attaches an eligible app activity once on the main thread. */
     fun attach(activity: ComponentActivity) {
@@ -173,6 +218,7 @@ internal object TvLink {
             } catch (error: Throwable) {
                 stateDeferred.completeExceptionally(error)
                 phoneActionsDeferred.completeExceptionally(error)
+                handoffBackendDeferred.completeExceptionally(error)
                 mainHandler.post { TvLinkReceiverBridge.configureFailed(appContext) }
                 return@launch
             }
@@ -181,6 +227,7 @@ internal object TvLink {
             } catch (error: Throwable) {
                 stateDeferred.completeExceptionally(error)
                 phoneActionsDeferred.completeExceptionally(error)
+                handoffBackendDeferred.completeExceptionally(error)
                 mainHandler.post { TvLinkReceiverBridge.configureFailed(appContext) }
                 return@launch
             }
@@ -246,6 +293,11 @@ internal object TvLink {
         TvLinkPhoneBridge.install(phone)
         phoneActionsDeferred.complete(phone)
         val bindingStore = phoneBindingStore
+        if (bindingStore == null) {
+            handoffBackendDeferred.completeExceptionally(
+                IllegalStateException("TV Link handoff store unavailable"),
+            )
+        }
         if (bindingStore != null) {
             val adapter = PhoneLiveHandoffAdapter(phone) { target ->
                 phoneConsentContext(state, phone, target)
