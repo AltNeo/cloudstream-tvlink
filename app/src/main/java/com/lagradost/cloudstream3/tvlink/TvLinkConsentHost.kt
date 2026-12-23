@@ -464,6 +464,8 @@ internal class TvLinkReceiverSessionPort(
     }
 
     private fun runNotification(effect: TvEffect, send: (ReceiverSessionTransport) -> Boolean) {
+        // Preflight rejection has no allocated operation, but still belongs to this exact session.
+        if (effect.actorOpId == 0L) core.allowNotification(effect.origin, 0L)
         val capturedProfile = contextsByOrigin[effect.origin]?.localProfile
         fun eligible(): Boolean {
             if (effect !is TvSendStatus || effect.status.state != HandoffState.STARTED) return true
