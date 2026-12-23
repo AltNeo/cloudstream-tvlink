@@ -1,5 +1,6 @@
 # TV Link backlog
 
+- **TV resume rewind limitation (known, P4 sync).** TV handoff resumes from the farther of the phone position and the TV's saved position so playback never rewinds the TV. Rewatching an episode from an earlier position cannot rewind the TV until P4 sync/portable watch state exists.
 - **Transport follow-up.** Defer P0.1b.3 terminal hardening and single-receiver ownership. Cover abnormal receiver or keepalive setup exit, distinct socket I/O failure, duplicate receiver ownership, deadline-after-close, and exact reads at timed queue capacity in focused behavioral tests before any fix.
 - **Device checks (parked by Director).** Real LAN address change (manual), PIN-profile device check, and API 23 component heap remain open. The full-process heap comparison is not an allocation claim. Simulated endpoint change passed at `b2ea9db0e` (temporary TCP proxy, same peer, no re-pair) and was not rerun.
 - **HOME path bug: resolved at `64d32f676`.** Real-TV HOME returns pass 15/15. The observed service diagnosis is: first request `null_service`, second request starts and attaches. Root cause is not established beyond that.
