@@ -46,6 +46,7 @@ internal object TvLink {
     private var receiverContext: Context? = null
     private val receiverAuthorization = receiverLiveAuthorization()
     private var accountLifecycleRegistered = false
+    private val processMainAuthorization = ProcessMainAuthorization()
     private val accountResume = ReceiverAccountResume(
         accountAuthorized = { runtimeRole == TvLinkUiRole.TV && accountAuthorized() },
         hasStartedEligible = { startedEligibleActivities().isNotEmpty() },
@@ -193,9 +194,19 @@ internal object TvLink {
         if (host == ReceiverHost.MAIN) {
             if (accountAuthorized()) {
                 receiverAuthorization.authorizeMain()
+                processMainAuthorization.granted()
             } else {
                 receiverAuthorization.fence()
+                processMainAuthorization.cleared()
             }
+        } else if (host == ReceiverHost.SETTINGS && runtimeRole == TvLinkUiRole.TV &&
+            processMainAuthorization.shouldReauthorizeSettings(
+                accountAuthorized(),
+                receiverAuthorization.current(),
+            )
+        ) {
+            // Same process returning from a plain background stop: issue a new token.
+            receiverAuthorization.authorizeMain()
         }
         foregroundOwner.started(activity)
         if (host != ReceiverHost.OTHER) accountResume.eligibleStarted()
@@ -230,6 +241,7 @@ internal object TvLink {
     /** Account selection handed off in this process: authorize and start for started hosts. */
     private fun resumeAfterAccountSelection() {
         if (receiverAuthorization.current() == null) receiverAuthorization.authorizeMain()
+        processMainAuthorization.granted()
         startedEligibleActivities().forEach { activity ->
             val host = receiverHost(activity)
             receiverGate.started(activity, host, receiverAuthorized(host))
@@ -256,6 +268,7 @@ internal object TvLink {
     }
 
     private fun fenceReceiverAuthorization() {
+        processMainAuthorization.cleared()
         receiverAuthorization.fence()
         TvLinkReceiverBridge.fenceDispatchAuthorization()
         receiverGate.fenceAuthorization()
