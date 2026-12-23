@@ -231,115 +231,19 @@ data class ProfileBindingDecision(
 }
 
 /**
- * P1.1 structural validation seam. URL/header/count policy is added by P1.2 in
- * HandoffValidation and wired into WireCodec without changing DTO encoding.
- * Error messages carry field and bound names only, never values.
+ * P1.1 validation seam retained for codec call sites. Policy lives in
+ * [HandoffValidation] and is delegated here without changing DTO encoding.
  */
 internal object HandoffWireRules {
-    const val MAX_REASON_DETAIL_UTF8_BYTES = 64
+    const val MAX_REASON_DETAIL_UTF8_BYTES = HandoffLimits.MAX_REASON_DETAIL_UTF8_BYTES
 
-    fun validateHandoff(value: Handoff) {
-        requireNonBlank(value.id, "Handoff.id")
-        if (value.leaseGen < 0) {
-            throw WireFormatException("Handoff.leaseGen must be non-negative")
-        }
-        val startPositionMs = value.startPositionMs
-        if (startPositionMs != null && startPositionMs < 0) {
-            throw WireFormatException("Handoff.startPositionMs must be non-negative")
-        }
-        validateProfile(value.profile)
-        validateHeader(value.header)
-        value.links.forEach { validateLink(it) }
-        value.subs.forEach { validateSub(it) }
-        val preferredLink = value.preferredLink
-        if (preferredLink != null && preferredLink !in value.links.indices) {
-            throw WireFormatException("Handoff.preferredLink must index a link")
-        }
-    }
+    fun validateHandoff(value: Handoff) = HandoffValidation.validateHandoff(value)
 
-    fun validateStatus(value: HandoffStatus) {
-        requireNonBlank(value.id, "HandoffStatus.id")
-        if (value.state == HandoffState.REJECTED) {
-            if (value.reason == null) {
-                throw WireFormatException("HandoffStatus.reason is required when rejected")
-            }
-        } else if (value.reason != null) {
-            throw WireFormatException("HandoffStatus.reason must be absent unless rejected")
-        }
-        value.reasonDetail?.let { detail ->
-            if (detail.isBlank()) {
-                throw WireFormatException("HandoffStatus.reasonDetail must not be blank")
-            }
-            if (utf8Size(detail) > MAX_REASON_DETAIL_UTF8_BYTES) {
-                throw WireFormatException("HandoffStatus.reasonDetail exceeds 64 bytes")
-            }
-            if (detail.any { it.isISOControl() } || detail.contains("://")) {
-                throw WireFormatException("HandoffStatus.reasonDetail must be a profile display name")
-            }
-        }
-    }
+    fun validateStatus(value: HandoffStatus) = HandoffValidation.validateStatus(value)
 
-    fun validateOffer(value: ProfileBindingOffer) {
-        requireNonBlank(value.requestId, "ProfileBindingOffer.requestId")
-        requireNonNegative(value.phoneAccountKeyIndex, "ProfileBindingOffer.phoneAccountKeyIndex")
-    }
+    fun validateOffer(value: ProfileBindingOffer) = HandoffValidation.validateOffer(value)
 
-    fun validateQuote(value: ProfileBindingQuote) {
-        requireNonBlank(value.requestId, "ProfileBindingQuote.requestId")
-        requireNonNegative(value.tvAccountKeyIndex, "ProfileBindingQuote.tvAccountKeyIndex")
-        requireNonNegative(value.bindingGen, "ProfileBindingQuote.bindingGen")
-    }
+    fun validateQuote(value: ProfileBindingQuote) = HandoffValidation.validateQuote(value)
 
-    fun validateDecision(value: ProfileBindingDecision) {
-        requireNonBlank(value.requestId, "ProfileBindingDecision.requestId")
-        val bindingGen = value.bindingGen
-        if (value.approved) {
-            if (bindingGen == null) {
-                throw WireFormatException("ProfileBindingDecision.bindingGen is required when approved")
-            }
-            requireNonNegative(bindingGen, "ProfileBindingDecision.bindingGen")
-        } else if (bindingGen != null) {
-            throw WireFormatException("ProfileBindingDecision.bindingGen must be absent when declined")
-        }
-    }
-
-    private fun validateProfile(value: ProfileBindingRef) {
-        requireNonBlank(value.peerId, "ProfileBindingRef.peerId")
-        requireNonNegative(value.phoneAccountKeyIndex, "ProfileBindingRef.phoneAccountKeyIndex")
-        requireNonNegative(value.tvAccountKeyIndex, "ProfileBindingRef.tvAccountKeyIndex")
-        requireNonNegative(value.bindingGen, "ProfileBindingRef.bindingGen")
-    }
-
-    private fun validateHeader(value: WireHeader) {
-        requireNonBlank(value.url, "WireHeader.url")
-    }
-
-    private fun validateLink(value: WireLink) {
-        when (value) {
-            is WireLink.Direct -> {
-                requireNonBlank(value.url, "WireLink.Direct.url")
-                value.audio.forEach { audio ->
-                    requireNonBlank(audio.url, "WireAudio.url")
-                }
-            }
-        }
-    }
-
-    private fun validateSub(value: WireSub) {
-        requireNonBlank(value.url, "WireSub.url")
-    }
-
-    private fun requireNonBlank(value: String, field: String) {
-        if (value.isBlank()) throw WireFormatException("$field must not be blank")
-    }
-
-    private fun requireNonNegative(value: Int, field: String) {
-        if (value < 0) throw WireFormatException("$field must be non-negative")
-    }
-
-    private fun requireNonNegative(value: Long, field: String) {
-        if (value < 0) throw WireFormatException("$field must be non-negative")
-    }
-
-    private fun utf8Size(value: String): Int = value.toByteArray(Charsets.UTF_8).size
+    fun validateDecision(value: ProfileBindingDecision) = HandoffValidation.validateDecision(value)
 }
