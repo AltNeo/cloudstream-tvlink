@@ -230,8 +230,9 @@ internal class TvLinkReceiverSessionPort(
         val owner = currentActiveOrigin()
         if (owner != null && owner != origin) return origin
         val newCtx = buildContext(session, origin) ?: run {
-            core.closeSession(origin)
-            reduceAndApply(TvSessionClosed(origin, currentActiveId(), clockMillis()))
+            if (state.ctx != null) {
+                reduceAndApply(TvContextChanged(null, origin, clockMillis(), currentActiveId()))
+            }
             return null
         }
         val old = state.ctx
