@@ -192,6 +192,7 @@ internal object TvLink {
             }
         }
         trackActivity(activity)
+        TvLinkHandoffHost.attach(activity, role)
         if (shouldStart) initializeState(appContext)
     }
 
@@ -212,6 +213,16 @@ internal object TvLink {
             authorization = receiverAuthorization.current(),
         )
     }
+
+    /** TV consent UI may show only on an authorized, RESUMED Main or TV Link Settings host. */
+    internal fun consentUiEligible(activity: ComponentActivity): Boolean =
+        runtimeRole == TvLinkUiRole.TV &&
+            receiverHost(activity) != ReceiverHost.OTHER &&
+            receiverAuthorization.current() != null &&
+            accountAuthorized() &&
+            activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+
+    internal fun tvConsentActions(): TvLinkReceiverSessionPort? = receiverSessionPort as? TvLinkReceiverSessionPort
 
     internal fun isPinnedPlayCaller(peerId: String): Boolean {
         if (peerId.isBlank()) return false

@@ -443,6 +443,39 @@ internal class TvLinkReceiverSessionPort(
         }
     }
 
+    /**
+     * UI callbacks. Bound to the exact [TvLinkOwnedPrompt] (request + session token + generation) the
+     * UI rendered; a different session's prompt with the same request id is never touched. Returns
+     * false when no live session still owns exactly that prompt, or the IO owner rejected the work.
+     */
+    fun promptRendered(owner: TvLinkOwnedPrompt, resumed: Boolean): Boolean =
+        routePrompt(owner, "promptRendered") { it.host.onPromptRendered(owner.requestId, resumed) }
+
+    fun tvOk(owner: TvLinkOwnedPrompt): Boolean =
+        routePrompt(owner, "tvOk") { it.host.onTvOk(owner.requestId) }
+
+    fun tvCancel(owner: TvLinkOwnedPrompt): Boolean =
+        routePrompt(owner, "tvCancel") { it.host.onTvCancel(owner.requestId) }
+
+    private fun routePrompt(owner: TvLinkOwnedPrompt, operation: String, action: (SessionState) -> Unit): Boolean {
+        val target = synchronized(lock) {
+            sessions.values.firstOrNull { it.host.prompt.value.isSameOwner(owner) }
+        } ?: return false
+        // Re-check on the IO owner so a prompt replaced meanwhile is not acted on.
+        ioExecutor.execute {
+            try {
+                if (target.host.prompt.value.isSameOwner(owner)) action(target)
+            } catch (error: Exception) {
+                logHostFailure(operation, error)
+            }
+        }
+        return true
+    }
+
+    private fun TvLinkOwnedPrompt?.isSameOwner(owner: TvLinkOwnedPrompt): Boolean =
+        this != null && requestId == owner.requestId &&
+            sessionToken == owner.sessionToken && sessionGeneration == owner.sessionGeneration
+
     /** Test hook: drive pending consent deadlines deterministically on the IO owner. */
     fun checkTimeouts(nowMillis: Long) {
         val snapshot = synchronized(lock) { sessions.values.toList() }
