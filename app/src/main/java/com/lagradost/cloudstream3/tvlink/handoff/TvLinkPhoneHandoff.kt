@@ -119,10 +119,10 @@ internal class TvLinkPhoneHandoff(
                     waiters.remove(request.operationId)?.complete(Unit)
                     return@prepare
                 }
-                mappedRequests[request] = mapped
                 val freshTarget = mutableTargets.value.firstOrNull { it.peerId == peerId }
                 val connected = freshTarget?.ready == true && session != null && session.authenticatedPeerId == peerId
                 val origin = if (connected) refreshSessionContext(session) ?: ActorOrigin(0L, peerId) else ActorOrigin(0L, peerId)
+                mappedRequests[request] = mapped
                 reduceAndApply(PhoneSend(request, name, peerId, HandoffText.dropsOf(mapped.droppedBySource),
                     targetReady = connected, targetPaired = freshTarget?.let { it.paired || it.ready } ?: false,
                     origin = origin, actorOpId = 0L, at = clockMillis()))
