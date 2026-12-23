@@ -31,7 +31,6 @@ data class TvLinkUiState(
     /** True once a TV offer expired or was invalidated; cleared by the next issue. */
     val qrExpired: Boolean = false,
     /** TV only: user explicitly revealed the pairing link text for manual transfer. */
-    val showInviteText: Boolean = false,
     /** TV role: name of the phone that just completed pairing with the current offer. */
     val pairedPhoneName: String? = null,
 )
@@ -58,7 +57,8 @@ sealed interface TvLinkUiEvent {
     /** Screen left the foreground: the TV offer is invalidated. */
     data object Hidden : TvLinkUiEvent
     /** TV only: toggle the optional selectable pairing link text. */
-    data object ToggleInviteText : TvLinkUiEvent
+    /** The code scanner could not run: still downloading, or unavailable. Cancel is not an event. */
+    class ScanUnavailable(val downloading: Boolean) : TvLinkUiEvent
     data object RuntimeFailed : TvLinkUiEvent
 }
 
