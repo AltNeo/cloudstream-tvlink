@@ -4,6 +4,7 @@ import android.content.Context
 import com.lagradost.cloudstream3.actions.VideoClickAction
 import com.lagradost.cloudstream3.tvlink.BindingConsentText
 import com.lagradost.cloudstream3.tvlink.TvLinkFailureLog
+import com.lagradost.cloudstream3.tvlink.TvLinkLog
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.result.LinkLoadingResult
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
