@@ -276,6 +276,7 @@ internal class TvLinkReceiverSessionPort(
             val origin = register(session)
             val owner = currentActiveOrigin()
             if (owner != null && owner != origin) {
+                core.allowNotification(origin, 0L)
                 when (payload) {
                     is Handoff -> core.effect(origin, 0L, cleanup = true,
                         block = { lease -> core.irreversible(lease) { session.sendStatus(HandoffStatus(payload.id, HandoffState.REJECTED, HandoffReason.busy)) } },
@@ -463,10 +464,17 @@ internal class TvLinkReceiverSessionPort(
     }
 
     private fun runNotification(effect: TvEffect, send: (ReceiverSessionTransport) -> Boolean) {
-        core.effect(effect.origin, effect.actorOpId, cleanup = true,
+        val capturedProfile = contextsByOrigin[effect.origin]?.localProfile
+        fun eligible(): Boolean {
+            if (effect !is TvSendStatus || effect.status.state != HandoffState.STARTED) return true
+            val session = sessionById[effect.origin.sessionInstanceId] ?: return false
+            val current = contextProvider(session) ?: return false
+            return current.isConsentEligible() && current.localProfile == capturedProfile
+        }
+        core.effect(effect.origin, effect.actorOpId, cleanup = true, guard = { eligible() },
             block = { lease -> core.irreversible(lease) {
                 val session = sessionById[effect.origin.sessionInstanceId] ?: error("ClosedSession")
-                check(session.isLive()) { "ClosedSession" }
+                check(session.isLive() && eligible()) { "ClosedSession" }
                 check(send(session)) { "SendRejected" }
             } },
             completed = {}, failed = { TvLinkFailureLog.log("tv-notification", it) })

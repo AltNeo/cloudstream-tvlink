@@ -14,6 +14,8 @@ import java.util.concurrent.TimeUnit
 /** Injectable live-session snapshot port; real session owner supplies the current context. */
 interface HandoffSessionPort {
     fun currentSession(): ProfileBindingSessionContext?
+    fun currentSessionForPeer(peerId: String): ProfileBindingSessionContext? =
+        currentSession()?.takeIf { it.authenticatedPeerId == peerId }
 }
 
 /** Captured originating operation/session snapshot passed with every outbound frame. */

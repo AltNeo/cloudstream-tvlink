@@ -12,7 +12,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -31,6 +30,7 @@ internal class HandoffActorCore(private val label: String) : AutoCloseable {
     private val closed = AtomicBoolean(false)
     private var current: Lease? = null
     private val sessions = ConcurrentHashMap<ActorOrigin, AtomicBoolean>()
+    private val notifications = ConcurrentHashMap<ActorOrigin, Lease>()
 
     internal class Lease(val origin: ActorOrigin, val operation: Long, val valid: AtomicBoolean) {
         fun requireValid() { check(valid.get()) { "EndedEffect" } }
@@ -48,6 +48,7 @@ internal class HandoffActorCore(private val label: String) : AutoCloseable {
 
     /** Mailbox only. Closing an operation invalidates every outstanding effect permit at once. */
     fun update(origin: ActorOrigin?, operation: Long, live: Boolean) {
+        if (origin != null && operation > 0L) allowNotification(origin, operation)
         val old = current
         if (old != null && (old.origin != origin || old.operation != operation || !live)) {
             old.valid.set(false)
@@ -59,9 +60,18 @@ internal class HandoffActorCore(private val label: String) : AutoCloseable {
         }
     }
 
+    /** Mailbox only: final notifications retain their exact operation until a newer one starts. */
+    fun allowNotification(origin: ActorOrigin, operation: Long) {
+        val old = notifications[origin]
+        if (old?.operation == operation) return
+        old?.valid?.set(false)
+        notifications[origin] = Lease(origin, operation, AtomicBoolean(true))
+    }
+
     fun closeSession(origin: ActorOrigin) {
         sessions.computeIfAbsent(origin) { AtomicBoolean(false) }.set(false)
         current?.takeIf { it.origin == origin }?.valid?.set(false)
+        notifications.remove(origin)?.valid?.set(false)
     }
 
     /** Mailbox only. Cleanup is session-bound but may finish after an operation becomes terminal. */
@@ -70,7 +80,7 @@ internal class HandoffActorCore(private val label: String) : AutoCloseable {
         if (!session.get()) return null
         val active = current
         return if (active?.origin == origin && active.operation == operation && active.valid.get()) active
-        else if (cleanup) Lease(origin, operation, session) else null
+        else if (cleanup) notifications[origin]?.takeIf { it.operation == operation && it.valid.get() } else null
     }
 
     /** Called immediately before an irreversible effect, and again on the mailbox at completion. */
@@ -122,6 +132,7 @@ internal class HandoffActorCore(private val label: String) : AutoCloseable {
         if (!closed.compareAndSet(false, true)) return
         current?.valid?.set(false)
         sessions.values.forEach { it.set(false) }
+        notifications.values.forEach { it.valid.set(false) }
         scope.cancel()
         mailbox.shutdownNow()
         dispatcher.close()

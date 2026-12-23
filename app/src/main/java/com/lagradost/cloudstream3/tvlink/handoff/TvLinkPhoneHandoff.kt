@@ -87,6 +87,10 @@ internal class TvLinkPhoneHandoff(
 
     private var preparationId = 0L
     private var preparing = false
+    @Volatile private var selectedPeer: String? = null
+
+    private fun currentSession(): ProfileBindingSessionContext? = selectedPeer?.let { sessionPort.currentSessionForPeer(it) }
+        ?: sessionPort.currentSession().takeIf { selectedPeer == null }
     private val mappedRequests = ConcurrentHashMap<SendToTvRequest, MappedHandoff>()
 
     override suspend fun send(peerId: String, request: SendToTvRequest) {
@@ -98,6 +102,7 @@ internal class TvLinkPhoneHandoff(
                 return@submit
             }
             preparing = true
+            selectedPeer = peerId
             val ticket = ++preparationId
             val target = mutableTargets.value.firstOrNull { it.peerId == peerId }
             val name = target?.name?.takeIf { it.isNotBlank() } ?: "TV"
@@ -107,7 +112,7 @@ internal class TvLinkPhoneHandoff(
                 if (!preparing || ticket != preparationId) return@prepare
                 preparing = false
                 mappedRequests[request] = mapped
-                val session = sessionPort.currentSession()
+                val session = currentSession()
                 val freshTarget = mutableTargets.value.firstOrNull { it.peerId == peerId }
                 val connected = freshTarget?.ready == true && session != null && session.authenticatedPeerId == peerId
                 val origin = if (connected) refreshSessionContext(session) ?: ActorOrigin(0L, peerId) else ActorOrigin(0L, peerId)
@@ -166,7 +171,7 @@ internal class TvLinkPhoneHandoff(
     }
 
     private fun contextMatchesLive(peerId: String): Boolean {
-        val session = sessionPort.currentSession() ?: return false
+        val session = currentSession() ?: return false
         return session.authenticatedPeerId == peerId && session.authenticated && session.pinned
     }
 
@@ -176,7 +181,7 @@ internal class TvLinkPhoneHandoff(
     private fun submit(block: () -> Unit) { core.post(block) }
 
     private fun submitEvent(event: PhoneEvent) = submit {
-        val current = sessionPort.currentSession()
+        val current = currentSession()
         if (current != null) refreshSessionContext(current)
         reduceAndApply(event)
     }
@@ -212,7 +217,7 @@ internal class TvLinkPhoneHandoff(
 
     fun onSessionChanged(session: ProfileBindingSessionContext?) {
         submit {
-            val current = sessionPort.currentSession()
+            val current = currentSession()
             if (current == null) {
                 state.ctx?.let { core.closeSession(it.origin()); reduceAndApply(PhoneSessionClosed(it.origin(), currentActiveId(), clockMillis())) }
             } else refreshSessionContext(current)
@@ -221,6 +226,9 @@ internal class TvLinkPhoneHandoff(
 
     fun onSessionDisconnected() {
         submit {
+            // A delayed disconnect callback must never end a newer live connection.
+            val live = currentSession()
+            if (live != null) { refreshSessionContext(live); return@submit }
             val ctx = state.ctx
             if (ctx != null) {
                 core.closeSession(ctx.origin())
@@ -233,7 +241,7 @@ internal class TvLinkPhoneHandoff(
 
     fun deliverMessage(payload: TvLinkPhoneInbound, session: ProfileBindingSessionContext): Boolean {
         submit {
-            val current = sessionPort.currentSession()
+            val current = currentSession()
             if (current != null) refreshSessionContext(current)
             val key = "${session.authenticatedPeerId}|${session.sessionToken}|${session.sessionGeneration}"
             val origin = originsBySession[key] ?: return@submit
@@ -306,7 +314,7 @@ internal class TvLinkPhoneHandoff(
 
     fun checkTimeouts(nowMillis: Long = clockMillis()): Boolean {
         submit {
-            val current = sessionPort.currentSession()
+            val current = currentSession()
             if (current != null) refreshSessionContext(current)
             else state.ctx?.let { core.closeSession(it.origin()); reduceAndApply(PhoneSessionClosed(it.origin(), currentActiveId(), nowMillis)) }
             driveTimers(nowMillis)
@@ -462,7 +470,7 @@ internal class TvLinkPhoneHandoff(
 
     private fun transportBinding(origin: ActorOrigin, actorOpId: Long): HandoffTransportBinding {
         val session = contextsByOrigin[origin] ?: throw IllegalStateException("no-session")
-        val current = sessionPort.currentSession() ?: throw IllegalStateException("closed-session")
+        val current = currentSession() ?: throw IllegalStateException("closed-session")
         check(current.authenticatedPeerId == session.authenticatedPeerId && current.sessionToken == session.sessionToken &&
             current.sessionGeneration == session.sessionGeneration && current.localProfile == session.localProfile &&
             current.isConsentEligible()) { "stale-session" }
@@ -495,7 +503,7 @@ internal class TvLinkPhoneHandoff(
     private suspend fun <T> irreversible(effect: PhoneEffect, cleanup: Boolean = false, block: () -> T): T {
         val lease = core.authorize(effect.origin, effect.actorOpId, cleanup) {
             val captured = contextsByOrigin[effect.origin]
-            val current = sessionPort.currentSession()
+            val current = currentSession()
             val exact = captured != null && current != null && current.authenticatedPeerId == captured.authenticatedPeerId &&
                 current.sessionToken == captured.sessionToken && current.sessionGeneration == captured.sessionGeneration &&
                 current.localProfile == captured.localProfile && current.isConsentEligible()
