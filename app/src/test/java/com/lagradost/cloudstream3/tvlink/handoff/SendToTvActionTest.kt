@@ -1,0 +1,305 @@
+package com.lagradost.cloudstream3.tvlink.handoff
+
+import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.ui.result.LinkLoadingResult
+import com.lagradost.cloudstream3.ui.result.ResultEpisode
+import com.lagradost.cloudstream3.ui.result.VideoWatchState
+import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SendToTvActionTest {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+    private val backend = FakeBackend()
+    private val localPlays = mutableListOf<SendToTvRequest>()
+    private val controller = SendToTvController(backend, scope) { localPlays += it }
+    private val action = SendToTvAction(controller)
+
+    @After
+    fun tearDown() = scope.cancel()
+
+    private val tvA = TvTarget("peer-a", "Living Room TV", ready = true, playGranted = true)
+    private val tvB = TvTarget("peer-b", "Bedroom TV", ready = true, playGranted = true)
+
+    @Suppress("DEPRECATION")
+    private fun link(source: String = "PlaceholderSource") = ExtractorLink(
+        source = source, name = "Placeholder Direct", url = "https://media.example/video.mp4",
+        referer = "https://media.example/watch", quality = 720, headers = mapOf("X-Test" to "secret-value"),
+        extractorData = null, type = ExtractorLinkType.VIDEO, audioTracks = emptyList(),
+    )
+
+    private fun episode() = ResultEpisode(
+        headerName = "Placeholder Show", name = "Placeholder Episode", poster = null, episode = 1,
+        seasonIndex = 0, season = 1, data = "https://media.example/episode/data", apiName = "PlaceholderProvider",
+        id = 6001, index = 0, position = 0L, duration = 0L, score = null, description = null, isFiller = null,
+        tvType = TvType.Movie, parentId = 2001, videoWatchState = VideoWatchState.None,
+        totalEpisodeIndex = null, airDate = null, runTime = null,
+    )
+
+    private fun click(links: List<ExtractorLink> = listOf(link())) = runBlocking {
+        action.runAction(null, episode(), LinkLoadingResult(links, emptyList(), HashMap()), null)
+    }
+
+    @Test
+    fun send_to_tv_action_visibility_grants_and_player_flags() {
+        assertTrue(action.isPlayer)
+        assertFalse(action.oneSource)
+        assertFalse(action.shouldShow(null, null)) // no targets
+        backend.targets.value = listOf(tvA.copy(ready = false))
+        assertFalse(action.shouldShow(null, null)) // no live session
+        backend.targets.value = listOf(tvA.copy(playGranted = false))
+        assertFalse(action.shouldShow(null, null)) // no play grant
+        backend.targets.value = listOf(tvA.copy(ready = false), tvB)
+        assertTrue(action.shouldShow(null, null))
+        assertTrue(action.shouldShowSafe(null, null))
+    }
+
+    @Test
+    fun single_ready_tv_sends_directly_and_multiple_show_picker() {
+        backend.targets.value = listOf(tvA)
+        click()
+        assertEquals(listOf("peer-a"), backend.sent)
+        assertNull(controller.state.value.picker)
+        assertEquals(TvHandoffStatus.Sending("Living Room TV"), controller.state.value.status)
+
+        backend.sent.clear()
+        backend.targets.value = listOf(tvA, tvB)
+        click()
+        assertTrue(backend.sent.isEmpty())
+        assertEquals(listOf("Living Room TV", "Bedroom TV"), controller.state.value.picker!!.rows.map { it.name })
+        controller.choose("peer-b")
+        assertEquals(listOf("peer-b"), backend.sent)
+        assertNull(controller.state.value.picker)
+
+        // One ready plus one unavailable: still direct.
+        backend.sent.clear()
+        backend.targets.value = listOf(tvA, tvB.copy(ready = false))
+        click()
+        assertEquals(listOf("peer-a"), backend.sent)
+    }
+
+    @Test
+    fun disconnect_recheck_after_resolution_offers_explicit_local_fallback_only() {
+        backend.targets.value = listOf(tvA)
+        backend.sendable = false // dropped while links resolved
+        click()
+        val status = controller.state.value.status as TvHandoffStatus.CantPlay
+        assertEquals(HandoffFailure.DISCONNECTED, status.failure)
+        assertTrue(status.canPlayHere)
+        assertEquals("TV disconnected \u2014 play here?", HandoffText.reason(status.failure))
+        assertTrue(backend.sent.isEmpty())
+        assertTrue("no automatic playback", localPlays.isEmpty())
+        controller.playHere()
+        assertEquals(1, localPlays.size)
+        controller.playHere() // already consumed
+        assertEquals(1, localPlays.size)
+        assertEquals(HandoffUiState(), controller.state.value)
+    }
+
+    @Test
+    fun all_targets_gone_at_click_time_is_disconnected_with_fallback() {
+        backend.targets.value = listOf(tvA)
+        controller.hasSendableTarget()
+        backend.targets.value = listOf(tvA.copy(ready = false))
+        click()
+        assertTrue((controller.state.value.status as TvHandoffStatus.CantPlay).canPlayHere)
+        assertTrue(backend.sent.isEmpty())
+    }
+
+    @Test
+    fun no_links_clear_and_backend_status_flow_through_without_logging_secrets() {
+        backend.targets.value = listOf(tvA)
+        click(emptyList())
+        assertEquals(HandoffFailure.NO_LINKS, (controller.state.value.status as TvHandoffStatus.CantPlay).failure)
+        assertFalse((controller.state.value.status as TvHandoffStatus.CantPlay).canPlayHere)
+        controller.clear()
+        assertFalse(controller.state.value.visible)
+
+        click()
+        backend.status.value = TvHandoffUpdate(backend.lastOp, TvHandoffStatus.Playing("Living Room TV"))
+        assertEquals(TvHandoffStatus.Playing("Living Room TV"), controller.state.value.status)
+        assertTrue(localPlays.isEmpty()) // success never opens the phone player
+        controller.clear()
+        assertFalse(controller.state.value.visible)
+
+        val request = SendToTvRequest(episode(), listOf(link()), emptyList())
+        assertFalse(request.toString().contains("media.example"))
+        assertFalse(request.toString().contains("secret-value"))
+    }
+
+    @Test
+    fun send_failure_never_leaks_exception_text() {
+        backend.targets.value = listOf(tvA)
+        backend.failWith = IllegalStateException("https://media.example/video.mp4 secret-value")
+        click()
+        val status = controller.state.value.status as TvHandoffStatus.CantPlay
+        assertEquals(HandoffFailure.NOT_READY, status.failure)
+        assertFalse(status.toString().contains("media.example"))
+    }
+
+    @Test
+    fun partial_drop_note_uses_source_names_counts_only() {
+        val drops = HandoffText.dropsOf(
+            mapOf(
+                "SourceB" to WireMapperDropCounts(credential = 1, requiresPhone = 1),
+                "SourceA" to WireMapperDropCounts(unsupported = 3),
+                "Healthy" to WireMapperDropCounts(),
+            ),
+        )
+        assertEquals(listOf(DroppedSource("SourceA", 3), DroppedSource("SourceB", 2)), drops)
+        assertEquals("Only plays on phone: SourceA (3), SourceB (2)", HandoffText.dropNote(drops))
+        assertNull(HandoffText.dropNote(emptyList()))
+        assertNull(HandoffText.dropNote(listOf(DroppedSource("SourceA", 0))))
+        val note = HandoffText.dropNote(listOf(DroppedSource("Src\u202E", 1)))!!
+        assertFalse(note.contains("http"))
+        assertFalse(note.contains("\u202E"))
+    }
+
+    @Test
+    fun backend_disconnect_after_actual_send_offers_play_here_once_with_the_same_request() {
+        backend.targets.value = listOf(tvA)
+        backend.gates += CompletableDeferred()
+        click()
+        assertEquals(TvHandoffStatus.Sending("Living Room TV"), controller.state.value.status)
+        val op = backend.lastOp
+        backend.status.value = TvHandoffUpdate(
+            op, TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.DISCONNECTED, canPlayHere = true),
+        )
+        val status = controller.state.value.status as TvHandoffStatus.CantPlay
+        assertTrue(status.canPlayHere)
+        assertTrue("no automatic playback", localPlays.isEmpty())
+        controller.playHere()
+        assertEquals(1, localPlays.size)
+        assertEquals(op, localPlays[0].operationId)
+        assertEquals(1, localPlays[0].links.size)
+        controller.playHere()
+        assertEquals(1, localPlays.size)
+        assertFalse(controller.state.value.visible)
+    }
+
+    @Test
+    fun backend_terminal_failure_without_fallback_drops_request_and_play_here_is_dead() {
+        backend.targets.value = listOf(tvA)
+        click()
+        backend.status.value = TvHandoffUpdate(
+            backend.lastOp, TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.BUSY),
+        )
+        controller.playHere()
+        assertTrue(localPlays.isEmpty())
+        assertEquals(HandoffFailure.BUSY, (controller.state.value.status as TvHandoffStatus.CantPlay).failure)
+    }
+
+    @Test
+    fun clear_during_suspended_send_ignores_late_exception_and_status_and_cancellation() {
+        backend.targets.value = listOf(tvA)
+        val gate = CompletableDeferred<Unit>()
+        backend.gates += gate
+        backend.ignoreCancel = true
+        click()
+        val op = backend.lastOp
+        controller.clear()
+        assertFalse(controller.state.value.visible)
+        gate.completeExceptionally(IllegalStateException("https://media.example/video.mp4"))
+        backend.status.value = TvHandoffUpdate(op, TvHandoffStatus.Playing("Living Room TV"))
+        assertFalse("dismissed card must stay dismissed", controller.state.value.visible)
+        assertTrue(localPlays.isEmpty())
+    }
+
+    @Test
+    fun cancelled_send_never_becomes_cant_play() {
+        backend.targets.value = listOf(tvA)
+        backend.gates += CompletableDeferred()
+        click()
+        controller.clear()
+        assertFalse(controller.state.value.visible)
+        assertEquals(TvHandoffStatus.Idle, controller.state.value.status)
+    }
+
+    @Test
+    fun overlapping_begin_ignores_old_exception_and_status() {
+        backend.targets.value = listOf(tvA)
+        val gateA = CompletableDeferred<Unit>()
+        backend.gates += gateA
+        backend.ignoreCancel = true
+        click()
+        val opA = backend.lastOp
+        backend.gates += CompletableDeferred() // B suspends too
+        click()
+        val opB = backend.lastOp
+        assertTrue(opA != opB)
+        gateA.completeExceptionally(IllegalStateException("late"))
+        backend.status.value = TvHandoffUpdate(opA, TvHandoffStatus.Playing("Living Room TV"))
+        assertEquals(TvHandoffStatus.Sending("Living Room TV"), controller.state.value.status)
+        backend.status.value = TvHandoffUpdate(opB, TvHandoffStatus.Playing("Living Room TV"))
+        assertEquals(TvHandoffStatus.Playing("Living Room TV"), controller.state.value.status)
+    }
+
+    @Test
+    fun target_disappearing_while_picker_open_offers_fallback_once() {
+        backend.targets.value = listOf(tvA, tvB)
+        click()
+        assertNotNull(controller.state.value.picker)
+        backend.targets.value = listOf(tvA.copy(ready = false), tvB.copy(ready = false))
+        controller.choose("peer-a")
+        val status = controller.state.value.status as TvHandoffStatus.CantPlay
+        assertEquals(HandoffFailure.DISCONNECTED, status.failure)
+        assertNull(controller.state.value.picker)
+        controller.playHere()
+        controller.playHere()
+        assertEquals(1, localPlays.size)
+    }
+
+    @Test
+    fun repeated_uncorrelated_and_post_terminal_statuses_are_ignored() {
+        backend.targets.value = listOf(tvA)
+        backend.gates += CompletableDeferred()
+        click()
+        val op = backend.lastOp
+        backend.status.value = TvHandoffUpdate(null, TvHandoffStatus.Playing("Living Room TV"))
+        assertEquals(TvHandoffStatus.Sending("Living Room TV"), controller.state.value.status)
+        backend.status.value = TvHandoffUpdate("other-op", TvHandoffStatus.Playing("Living Room TV"))
+        assertEquals(TvHandoffStatus.Sending("Living Room TV"), controller.state.value.status)
+        backend.status.value = TvHandoffUpdate(op, TvHandoffStatus.Playing("Living Room TV"))
+        backend.status.value = TvHandoffUpdate(op, TvHandoffStatus.Sending("Living Room TV")) // out of order
+        assertEquals(TvHandoffStatus.Playing("Living Room TV"), controller.state.value.status)
+        controller.clear()
+        backend.status.value = TvHandoffUpdate(op, TvHandoffStatus.Playing("Living Room TV, again"))
+        assertFalse(controller.state.value.visible)
+    }
+
+    private class FakeBackend : TvLinkHandoffBackend {
+        override val targets = MutableStateFlow<List<TvTarget>>(emptyList())
+        override val status = MutableStateFlow(TvHandoffUpdate(null, TvHandoffStatus.Idle))
+        var sendable = true
+        var failWith: Throwable? = null
+        var ignoreCancel = false
+        var lastOp: String? = null
+        val gates = ArrayDeque<CompletableDeferred<Unit>>()
+        val sent = mutableListOf<String>()
+        override fun isSendable(peerId: String) = sendable
+        override suspend fun send(peerId: String, request: SendToTvRequest) {
+            lastOp = request.operationId
+            sent += peerId
+            val gate = gates.removeFirstOrNull()
+            if (gate != null) {
+                if (ignoreCancel) withContext(NonCancellable) { gate.await() } else gate.await()
+            }
+            failWith?.let { throw it }
+        }
+    }
+}

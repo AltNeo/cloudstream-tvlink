@@ -1,5 +1,9 @@
 package com.lagradost.cloudstream3.tvlink
 
+import com.lagradost.cloudstream3.tvlink.handoff.HandoffFailure
+import com.lagradost.cloudstream3.tvlink.handoff.HandoffText
+import com.lagradost.cloudstream3.tvlink.handoff.DroppedSource
+import com.lagradost.cloudstream3.tvlink.handoff.TvHandoffStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -45,5 +49,48 @@ class HandoffUiTextTest {
         val p = prompt(BindingConsentRole.TV)
         assertFalse(p.toString().contains("req-1"))
         assertFalse(p.toString().contains("Alex"))
+    }
+
+    @Test
+    fun handoff_ui_text_matches_phone_and_tv_copy_exactly() {
+        assertEquals("Sending to Living Room TV...", HandoffText.sending("Living Room TV"))
+        assertEquals("Playing on Living Room TV", HandoffText.playing("Living Room TV"))
+        assertEquals("Can't play on Living Room TV", HandoffText.headline("Living Room TV"))
+        assertEquals("Send to TV", HandoffText.PICKER_TITLE)
+        assertEquals("Open CloudStream on TV", HandoffText.reason(HandoffFailure.NOT_READY))
+        assertEquals("PIN-locked profiles aren't supported", HandoffText.reason(HandoffFailure.PROFILE_LOCKED))
+        assertEquals("PIN-locked profiles aren't supported", HandoffText.reason(HandoffFailure.PHONE_PROFILE_LOCKED))
+        assertEquals("Switch TV profile to Family", HandoffText.reason(HandoffFailure.PROFILE_MISMATCH, "Family"))
+        assertEquals("Switch the TV profile", HandoffText.reason(HandoffFailure.PROFILE_MISMATCH, null))
+        assertEquals("Switch the TV profile", HandoffText.reason(HandoffFailure.PROFILE_MISMATCH, "  "))
+        assertEquals("This link can't play on TV", HandoffText.reason(HandoffFailure.UNSUPPORTED))
+        assertEquals("TV is busy", HandoffText.reason(HandoffFailure.BUSY))
+        assertEquals("This source only plays on phone", HandoffText.reason(HandoffFailure.REQUIRES_PHONE))
+        assertEquals("TV disconnected \u2014 play here?", HandoffText.reason(HandoffFailure.DISCONNECTED))
+        assertEquals("TV didn't answer", HandoffText.reason(HandoffFailure.TIMEOUT))
+        assertEquals("Profile consent timed out", HandoffText.reason(HandoffFailure.CONSENT_TIMEOUT))
+        assertEquals("No playable links found", HandoffText.reason(HandoffFailure.NO_LINKS))
+
+        // Card lines: headline then exactly one reason; drop note only for Sending/Playing.
+        val drops = listOf(DroppedSource("SourceA", 2))
+        assertEquals(
+            listOf("Playing on Living Room TV", "Only plays on phone: SourceA (2)"),
+            handoffCardText(TvHandoffStatus.Playing("Living Room TV", drops))!!.lines,
+        )
+        assertEquals(
+            listOf("Sending to Living Room TV...", "Only plays on phone: SourceA (2)"),
+            handoffCardText(TvHandoffStatus.Sending("Living Room TV", drops))!!.lines,
+        )
+        val cant = handoffCardText(
+            TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.BUSY),
+        )!!
+        assertEquals(listOf("Can't play on Living Room TV", "TV is busy"), cant.lines)
+        assertFalse(cant.canPlayHere)
+        assertTrue(
+            handoffCardText(TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.DISCONNECTED, canPlayHere = true))!!
+                .canPlayHere,
+        )
+        assertEquals(listOf("Profile binding declined"), handoffCardText(TvHandoffStatus.Declined)!!.lines)
+        assertEquals(null, handoffCardText(TvHandoffStatus.Idle))
     }
 }
