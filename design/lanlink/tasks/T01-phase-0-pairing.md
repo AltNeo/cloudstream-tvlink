@@ -1,8 +1,20 @@
 # T01 · Phase 0 phone-to-TV pairing
 
-Status: in progress. Merge gate BLOCKED by final QA. Phase 0 is incomplete; no real-TV exit acceptance.
+Status: in progress. Merge gate BLOCKED at `885c2b071` after two targeted-QA attempts (HOME-path bug, Director escalation). Phase 0 is incomplete; no real-TV exit acceptance.
 
-## Current evidence (feature `b2ea9db0e`)
+## Current evidence (feature `885c2b071`, targeted QA)
+
+- Build and tests: 233 unit tests pass (app 177, lanlink 56). Normal and ARM-only (`armeabi-v7a`) `assemble` pass.
+- Device: correct artifacts installed; app data preserved.
+- Pass on TV: re-pair with the same phone and pair a new phone both succeed. Paired phone appears in the list as primary, and another phone is visible. DPAD focus passes.
+- Pass on phone: relaunch and forget.
+- Pass on cold selector: service absent, fence passes. selectDefault auto-ready passes.
+- **Open bug (Director escalation):** remote HOME path. Steps: from TV Link, press HOME, reopen the CloudStream tile. Existing Settings resumes directly. The selector is never visible, no TvLinkService runs, and the phone is not Ready after 7 s. One extra BACK → Main Settings starts the service and reconnects. Timebox: 2 attempts exhausted. Parked.
+- Not run: PIN profile device check (no profiles altered).
+- Parked: real LAN address change, instrumentation (`TvLinkPairingScreenTest`, `SettingsEntryTest`), API 23 component heap.
+- Reboot PASS from earlier stands. No second reboot. Storage and identity unchanged.
+
+## Superseded evidence (`b2ea9db0e`, historical)
 
 - Build and unit tests: app 217 total, 0 failures (app 161 fresh; lanlink 56 from valid cached inputs). Normal and test APK `assemble` pass.
 - Phone (API 30 and API 23): manual Settings → TV Link entry and blank invite validation pass.
