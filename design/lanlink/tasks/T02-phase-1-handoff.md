@@ -1,15 +1,21 @@
 # T02 · Phase 1 phone-to-TV handoff
 
-Status: **SPEC GATE PASS (core/non-UI)**. Phase 1 is in progress and not complete. Nothing here claims a full P1 merge or device acceptance.
+Status: **SPEC GATE PASS (core/non-UI)**. Phase 1 is in progress and not complete. This section does not claim full P1 acceptance or device evidence.
 
-## Current P1 slice status (accurate as of this update)
+## Current P1 slice status (updated after component merges)
 
-- **Merged into `tvlink/t02-handoff`:** P1.1 wire DTOs/codec (`aa2ef68c4`; focused 8/8, full lanlink 61/61 PASS; Sonnet wire layer PASS). P1.3a portability (`c1a383943`; 4/4 PASS; Flash PASS). Pairing UX (`7ec52657a`, via `tvlink/t01-pairing-ux`).
-- **Blocked, not merged:** P1.2 validation (`tvlink/t02-validation`, tip `563d70c32`). Parked after 2 attempts. Blocker: `Referer`/`Origin` header matching is case-sensitive and does not reject userinfo in link, audio or subtitle URLs. Repro shape (placeholders only): header map with `referer` and `origin` keys carrying `https://user@media.example/...`, which is accepted. A simple candidate policy check exists but is not implemented. Director escalation requested.
-- **Tests passing, branch not merged:** P1.5a player port hook (`tvlink/t02-player-port`, `a36816c9f`; `PlayerRemotePortTest` 1/1 PASS). P1.8a consent UI (`tvlink/t02-consent-ui`, `f02782927`; `HandoffUiTextTest` 3/3 PASS, androidTest compile PASS). UI review pending.
-- **Failing, routed to author, not merged:** P1.4 profile binding (`tvlink/t02-profile-gate`, `d41535328`). `ProfileBindingStoreTest` 2 fail-closed failures (lines 542 and 571). `ProfileGateTest` 4/4 PASS. Correction in progress.
-- **Not started:** P1.3b wire mapper, P1.3c phone headers, P1.5b remote generator, P1.6 header cache and TvLauncher, P1.7a/b handoff wiring and consent transport, P1.8b phone overlay.
-- **Not implemented:** full URL/header policy, receiver wiring. Credential headers fail closed as stated above.
+- **Merged into `tvlink/t02-handoff`:**
+  - P1.1 wire DTOs/codec (`aa2ef68c4`; wire 8/8 focused, full lanlink 61/61 at that tip). Sonnet wire layer PASS.
+  - P1.3a portability (`c1a383943`; 4/4 PASS; Flash PASS).
+  - Pairing UX (`7ec52657a`, via `tvlink/t01-pairing-ux`).
+  - P1.8a consent UI component (`f02782927`, merge `4af631770`; `HandoffUiTextTest` 3/3 and androidTest compile PASS). Component only, not wired.
+  - P1.5a player port hook (`a36816c9f`; `PlayerRemotePortTest` 1/1 PASS) and P1.5b remote link generator (`1a98499ef`; `RemoteLinkGeneratorTest` 3/3 PASS), merge `881ffeb0d`. Generator is not wired to the receiver.
+- **Parked, not merged: P1.2 URL/header policy.** Escalation tip `aff69edfd` (compile fix on `05282bbf8`). Focused wire and shared-policy tests 20/20 PASS. Full `:lanlink:test` 73/73 PASS. `PortabilityCheckTest` 5/6 PASS, 1 FAIL (referer expectation). No assemble run. Flash blocker: Unicode-space prefix in userinfo, and malformed `Referer` ports and brackets. Director notified; no third attempt.
+- **Not merged, redesign pending:** P1.4 profile binding (`tvlink/t02-profile-gate`, `1b3a28697`). Compile and focused store/gate tests pass, but the design is being redesigned. Do not merge.
+- **In progress:** P1.6 header cache writer (author active). Not merged.
+- **Not started:** P1.3b wire mapper, P1.3c phone headers, P1.7a/b handoff wiring and consent transport, P1.8b phone overlay.
+- **Not implemented:** full URL/header policy, receiver wiring. Credential headers fail closed per link and subtitle.
+- **Test scope:** placeholder hosts only (`media.example`). No real URLs, tokens, or secrets in docs.
 
 Scope source: `design/lanlink/ARCHITECTURE.md` §2, §5, §6, §12, §13 (P1). In scope: Direct links, URL subtitles, headers, portability check, first-send profile consent + profile gate, `TvLauncher`, header-cache write, clear phone states for sending / playing on TV / can't play and why. Out of scope: remote control (P2), ResolveRequest/siblings/next-prev (P3), sync records/frontiers (P4), relay, extensions, DRM/playlist/torrent caps, pairing protocol/UX changes.
 
@@ -149,7 +155,9 @@ Phone taps only; TV remote keys only (DPAD/CENTER/BACK/HOME), no `input tap`/`sw
 6. **Visual review**: fresh independent Sonnet reviewer (not UI author) inspects phone screenshots (first-send prompt, Sending, Playing, Can't-play reasons, partial drop note) and TV screenshots (matching consent prompt with OK focus, binding approved/declined, player movie/episode, Home Continue Watching after movie+episode) before merge; invisible/clipped/misaligned/focus-trapped/confusing is FAIL. Screenshots local, deleted after review.
 7. **Offline rule**: at spec time all builds/unit/device/visual checks **NOT RUN**. Report PASS/FAIL per step with exact command/device/step and screenshot path; FAIL repro + timebox (2 attempts / 45 min then park in `BACKLOG.md`). Never run emulator on build host; never claim unexecuted results.
 
-## Current status
+## Current status (spec-gate snapshot, superseded)
+
+Superseded: the current P1 state is in the "Current P1 slice status" block at the top. The bullets below are the spec-gate snapshot, kept for history.
 
 - Spec gate PASS core/non-UI approved by Sol. Production branch `tvlink/t02-handoff` exists from `e42fac07e`; portability worker active at `375e47aa`. No build/device evidence yet; no production implementation/build/device/subagent activity was performed for this spec commit.
 - Non-UI wire coding/unit tests may start now with builds queued/serialized; P1.8 UI waits for `tvlink/t01-pairing-ux` merge and non-UI contracts.
