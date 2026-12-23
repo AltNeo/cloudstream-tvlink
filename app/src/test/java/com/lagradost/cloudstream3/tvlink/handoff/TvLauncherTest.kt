@@ -616,9 +616,11 @@ class TvLauncherTest {
         val created = mutableListOf<RemoteLinkGenerator>()
         val hostLauncher = launcher(host, cachePort, created = created)
         val launchRequest = request()
-        val job = async { hostLauncher.launch(launchRequest) }
+        val job = async(Dispatchers.Default) { hostLauncher.launch(launchRequest) }
         accepted.await()
-        job.cancelAndJoin()
+        job.cancel()
+        holdAfterAccept.complete(Unit)
+        job.join()
         assertTrue(job.isCancelled)
         assertEquals(1, host.navigateCount)
         assertEquals(1, host.navigatedGenerators.size)

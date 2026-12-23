@@ -55,11 +55,14 @@ internal class ReceiverSessionTransport(
 
     override fun authorizePlay(): Boolean = isLive() && authorizePlayCheck()
 
-    private fun encodeAndSend(build: () -> WireEnvelope): Boolean = try {
-        sendEnvelope(build())
-    } catch (error: Exception) {
-        TvLinkFailureLog.log("receiver-send", error)
-        false
+    private fun encodeAndSend(build: () -> WireEnvelope): Boolean = synchronized(lock) {
+        if (closed || !liveCheck()) return false
+        try {
+            sendEnvelope(build())
+        } catch (error: Exception) {
+            TvLinkFailureLog.log("receiver-send", error)
+            false
+        }
     }
 
     override fun sendStatus(status: HandoffStatus): Boolean =
@@ -156,6 +159,11 @@ internal class PhoneLiveHandoffAdapter(
 ) : HandoffSessionPort, HandoffTransportPort {
     override fun currentSession(): ProfileBindingSessionContext? {
         val target = runtime.targets.value.firstOrNull() ?: return null
+        return contextProvider(target)
+    }
+
+    override fun currentSessionForPeer(peerId: String): ProfileBindingSessionContext? {
+        val target = runtime.targets.value.firstOrNull { it.peerId == peerId } ?: return null
         return contextProvider(target)
     }
 

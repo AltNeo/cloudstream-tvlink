@@ -22,7 +22,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 
 /**
@@ -220,7 +219,7 @@ class TvLauncher(
             }
 
             var navigated = false
-            withContext(NonCancellable + mainDispatcher) {
+            withContext(mainDispatcher) {
                 // Short synchronous critical section: an ended op can never navigate.
                 if (!request.operation.beginNavigation()) {
                     logGate("launch", "navigation_op_ended")

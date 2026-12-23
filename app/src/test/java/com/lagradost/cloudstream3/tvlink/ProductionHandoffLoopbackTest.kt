@@ -388,6 +388,13 @@ class ProductionHandoffLoopbackTest {
             assertTrue("TV must launch player", tvHost.navigations.get() >= 1)
             sendJob.join()
 
+            // Second send AFTER SUCCESS: terminal Playing must not block a fresh operation.
+            val afterSuccessReq = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-after-success")
+            val afterSuccessJob = scope.launch { wiring.backend.send(tvDeviceId, afterSuccessReq) }
+            awaitStatus(wiring.backend, "op-after-success") { it is TvHandoffStatus.Playing }
+            assertTrue("second send after success must launch a new handoff", tvHost.navigations.get() >= 2)
+            afterSuccessJob.join()
+
             // Disconnect after Playing ends the phone target; reconnect replaces the session.
             phoneRuntime.disconnect()
             val goneDeadline = System.nanoTime() + 5_000_000_000L
@@ -410,8 +417,15 @@ class ProductionHandoffLoopbackTest {
             }
             assertTrue("new send must immediately publish new operation status, never retain old Playing", sawNewOpSending)
             awaitStatus(wiring.backend, "op-e2e-direct") { it is TvHandoffStatus.Playing }
-            assertTrue("TV must launch direct Handoff after automatic reconnect", tvHost.navigations.get() >= 2)
+            assertTrue("TV must launch direct Handoff after automatic reconnect", tvHost.navigations.get() >= 3)
             directJob.join()
+
+            // Second send AFTER RECONNECT: the fresh session must accept another operation.
+            val afterReconnectReq = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-after-reconnect")
+            val afterReconnectJob = scope.launch { wiring.backend.send(tvDeviceId, afterReconnectReq) }
+            awaitStatus(wiring.backend, "op-after-reconnect") { it is TvHandoffStatus.Playing }
+            assertTrue("second send after reconnect must launch", tvHost.navigations.get() >= 4)
+            afterReconnectJob.join()
 
             // Fresh explicit consent with phone-first approval order still launches once.
             assertTrue(phoneBindingStore.forgetPeer(tvDeviceId))
@@ -422,13 +436,29 @@ class ProductionHandoffLoopbackTest {
             val pfTvPrompt = awaitTvPrompt(receiverPort)
             val pfHandle = requireNotNull(wiring.backend.promptOwner(pfPhonePrompt.requestId))
             assertTrue(withContext(Dispatchers.IO) { pfHandle.allow() })
+            val beforePhoneFirst = tvHost.navigations.get()
             delay(150)
-            assertTrue("phone approval alone must not launch", tvHost.navigations.get() < 3)
+            assertTrue("phone approval alone must not launch", tvHost.navigations.get() == beforePhoneFirst)
             assertTrue(receiverPort.promptRendered(pfTvPrompt.handle, resumed = true))
             assertTrue(receiverPort.tvOk(pfTvPrompt.handle))
             awaitStatus(wiring.backend, "op-e2e-phone-first") { it is TvHandoffStatus.Playing }
-            assertTrue("TV must launch phone-first approved handoff", tvHost.navigations.get() >= 3)
+            assertTrue("TV must launch phone-first approved handoff", tvHost.navigations.get() == beforePhoneFirst + 1)
             phoneFirstJob.join()
+
+            // Terminal FAILURE card remains visible, then a second send AFTER FAILURE starts a new op.
+            val failureReq = SendToTvRequest(episode, emptyList(), emptyList(), operationId = "op-e2e-failure")
+            val failureJob = scope.launch { wiring.backend.send(tvDeviceId, failureReq) }
+            awaitStatus(wiring.backend, "op-e2e-failure") {
+                it is TvHandoffStatus.CantPlay && it.failure == HandoffFailure.NO_LINKS
+            }
+            failureJob.join()
+            val beforeAfterFailure = tvHost.navigations.get()
+            val afterFailureReq = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-after-failure")
+            val afterFailureJob = scope.launch { wiring.backend.send(tvDeviceId, afterFailureReq) }
+            awaitStatus(wiring.backend, "op-after-failure") { it is TvHandoffStatus.Playing }
+            assertTrue("second send after failure must launch", tvHost.navigations.get() == beforeAfterFailure + 1)
+            afterFailureJob.join()
+
 
             // Decline each side on explicit new consent.
             assertTrue(phoneBindingStore.forgetPeer(tvDeviceId))

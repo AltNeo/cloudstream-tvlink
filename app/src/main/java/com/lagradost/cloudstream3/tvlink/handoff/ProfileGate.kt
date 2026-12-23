@@ -151,8 +151,11 @@ object ProfileGate {
         if (!ProfileBindingBounds.isValidText(authenticatedPeerId, ProfileBindingBounds.MAX_PEER_ID_BYTES)) {
             return ProfileGateResult(ProfileGateOutcome.profile_mismatch)
         }
-        if (storedBinding == null || !ProfileBindingBounds.isValidBinding(storedBinding)) {
+        if (storedBinding == null) {
             return ProfileGateResult(ProfileGateOutcome.not_ready)
+        }
+        if (!ProfileBindingBounds.isValidBinding(storedBinding)) {
+            return ProfileGateResult(ProfileGateOutcome.profile_mismatch)
         }
         val trustedPeerMatches = storedBinding.peerId == authenticatedPeerId
         if (!trustedPeerMatches) {
