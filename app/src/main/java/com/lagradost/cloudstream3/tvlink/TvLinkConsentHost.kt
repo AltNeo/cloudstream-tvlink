@@ -7,6 +7,7 @@ import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingOffer
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingQuote
+import com.lagradost.cloudstream3.tvlink.handoff.HandoffActorCore
 import com.lagradost.cloudstream3.tvlink.handoff.ActorOrigin
 import com.lagradost.cloudstream3.tvlink.handoff.MappedWirePlayback
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingSessionContext
@@ -150,9 +151,7 @@ internal class TvLinkReceiverSessionPort(
     },
     private val hostKindProvider: (ReceiverSessionTransport) -> TvHostKind? = { null },
 ) : ReceiverSessionPort, AutoCloseable {
-    private val actor: ExecutorService = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "tvlink-tv-actor").apply { isDaemon = true }
-    }
+    private val core = HandoffActorCore("tv")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainDispatcher: CoroutineDispatcher get() = launcher.actorMainDispatcher
     @Volatile private var state = TvActorState()
@@ -181,13 +180,7 @@ internal class TvLinkReceiverSessionPort(
         }
     }
 
-    private fun submit(block: () -> Unit) {
-        try {
-            actor.execute {
-                try { block() } catch (error: Throwable) { TvLinkFailureLog.log("tv-actor", error) }
-            }
-        } catch (error: Throwable) { TvLinkFailureLog.log("tv-actor-enqueue", error) }
-    }
+    private fun submit(block: () -> Unit) { core.post(block) }
 
     private fun sessionOrigin(session: ReceiverSessionTransport): ActorOrigin? {
         val id = sessions[session] ?: return null
@@ -234,7 +227,13 @@ internal class TvLinkReceiverSessionPort(
 
     private fun refreshContext(session: ReceiverSessionTransport): ActorOrigin? {
         val origin = register(session)
-        val newCtx = buildContext(session, origin) ?: return null
+        val owner = currentActiveOrigin()
+        if (owner != null && owner != origin) return origin
+        val newCtx = buildContext(session, origin) ?: run {
+            core.closeSession(origin)
+            reduceAndApply(TvSessionClosed(origin, currentActiveId(), clockMillis()))
+            return null
+        }
         val old = state.ctx
         if (old != newCtx) {
             reduceAndApply(TvContextChanged(
@@ -248,8 +247,10 @@ internal class TvLinkReceiverSessionPort(
     }
 
     private fun refreshAllContexts() {
-        val list = sessionById.values.toList()
-        for (session in list) if (session.isLive()) refreshContext(session)
+        val owner = currentActiveOrigin()
+        val activeSession = owner?.let { sessionById[it.sessionInstanceId] }
+        if (activeSession != null) refreshContext(activeSession)
+        else state.ctx?.let { ctx -> sessionById[ctx.sessionInstanceId]?.let { refreshContext(it) } }
     }
 
     override fun onSessionOpened(session: ReceiverSessionTransport) {
@@ -259,6 +260,7 @@ internal class TvLinkReceiverSessionPort(
     override fun onSessionClosed(session: ReceiverSessionTransport) {
         submit {
             val origin = sessionOrigin(session) ?: return@submit
+            core.closeSession(origin)
             val active = currentActiveOrigin()
             if (active == origin || active == null) {
                 reduceAndApply(TvSessionClosed(origin, currentActiveId(), clockMillis()))
@@ -271,14 +273,32 @@ internal class TvLinkReceiverSessionPort(
 
     override fun onPayload(session: ReceiverSessionTransport, payload: Any): Boolean {
         submit {
-            val origin = refreshContext(session) ?: return@submit
+            val origin = register(session)
+            val owner = currentActiveOrigin()
+            if (owner != null && owner != origin) {
+                when (payload) {
+                    is Handoff -> core.effect(origin, 0L, cleanup = true,
+                        block = { lease -> core.irreversible(lease) { session.sendStatus(HandoffStatus(payload.id, HandoffState.REJECTED, HandoffReason.busy)) } },
+                        completed = {}, failed = { TvLinkFailureLog.log("tv-busy", it) })
+                    is ProfileBindingOffer -> core.effect(origin, 0L, cleanup = true,
+                        block = { lease -> core.irreversible(lease) { session.sendDecision(ProfileBindingDecision(payload.requestId, false)) } },
+                        completed = {}, failed = { TvLinkFailureLog.log("tv-busy", it) })
+                    else -> TvLinkLog.log("op=tv-inbound class=ForeignSession")
+                }
+                return@submit
+            }
+            refreshContext(session)
             val at = clockMillis()
             val active = currentActiveId()
             val event: TvEvent? = when (payload) {
                 is Handoff -> TvWireHandoff(origin, active, payload, at)
                 is ProfileBindingOffer -> TvWireOffer(origin, active, payload, at)
                 is ProfileBindingDecision -> TvWireDecision(origin, active, payload, at)
-                else -> null
+                else -> {
+                    TvLinkLog.log("op=tv-inbound class=UnexpectedType")
+                    reduceAndApply(TvSessionClosed(origin, active, at))
+                    null
+                }
             }
             if (event != null) reduceAndApply(event)
         }
@@ -287,19 +307,19 @@ internal class TvLinkReceiverSessionPort(
 
     fun promptRendered(handle: TvLinkOperationHandle, resumed: Boolean): Boolean {
         val origin = handle.origin ?: return false
-        submit { reduceAndApply(TvPromptVisible(TvHandle(origin, handle.actorOpId), resumed, clockMillis())) }
+        submit { refreshAllContexts(); reduceAndApply(TvPromptVisible(TvHandle(origin, handle.actorOpId), resumed, clockMillis())) }
         return true
     }
 
     fun tvOk(handle: TvLinkOperationHandle): Boolean {
         val origin = handle.origin ?: return false
-        submit { reduceAndApply(TvOk(TvHandle(origin, handle.actorOpId), clockMillis())) }
+        submit { refreshAllContexts(); reduceAndApply(TvOk(TvHandle(origin, handle.actorOpId), clockMillis())) }
         return true
     }
 
     fun tvCancel(handle: TvLinkOperationHandle): Boolean {
         val origin = handle.origin ?: return false
-        submit { reduceAndApply(TvCancel(TvHandle(origin, handle.actorOpId), clockMillis())) }
+        submit { refreshAllContexts(); reduceAndApply(TvCancel(TvHandle(origin, handle.actorOpId), clockMillis())) }
         return true
     }
 
@@ -310,12 +330,15 @@ internal class TvLinkReceiverSessionPort(
 
     fun queueFailure(operation: String, error: Throwable): Boolean {
         TvLinkFailureLog.log(operation, error)
+        submit { currentActiveOrigin()?.let { reduceAndApply(TvSessionClosed(it, currentActiveId(), clockMillis())) } }
         return true
     }
 
     private fun reduceAndApply(event: TvEvent) {
         val r = TvHandoffReducer.reduce(state, event)
         state = r.state
+        val active = currentActiveOrigin()
+        core.update(active, currentActiveId(), active != null)
         publishProjection()
         applyEffects(r.effects)
     }
@@ -370,30 +393,20 @@ internal class TvLinkReceiverSessionPort(
             when (effect) {
                 is TvSafeLog -> TvLinkLog.log("op=${effect.opLabel} class=${effect.errorClass}")
                 is TvLookupBinding -> runEffect(effect) {
-                    TvDone.Lookup(store.bindingFor(effect.peerId))
+                    TvDone.Lookup(irreversible(effect) { store.bindingFor(effect.peerId) })
                 }
                 is TvNewId -> runEffect(effect) {
                     TvDone.Id(effect.purpose, ProfileBindingStore.newBindingId())
                 }
                 is TvSendQuote -> runEffect(effect) {
                     val session = sessionById[effect.origin.sessionInstanceId]
-                    if (session == null || !session.sendQuote(effect.quote)) throw IllegalStateException("quote-send")
+                    if (session == null || !irreversible(effect) { session.sendQuote(effect.quote) }) throw IllegalStateException("quote-send")
                     TvDone.QuoteSent
                 }
-                is TvSendDecision -> {
-                    val session = sessionById[effect.origin.sessionInstanceId]
-                    if (session == null || !session.sendDecision(effect.decision)) {
-                        TvLinkLog.log("op=tv-decision-send error=NotAccepted")
-                    }
-                }
-                is TvSendStatus -> {
-                    val session = sessionById[effect.origin.sessionInstanceId]
-                    if (session == null || !session.sendStatus(effect.status)) {
-                        TvLinkLog.log("op=tv-status-send error=NotAccepted")
-                    }
-                }
+                is TvSendDecision -> runNotification(effect) { session -> session.sendDecision(effect.decision) }
+                is TvSendStatus -> runNotification(effect) { session -> session.sendStatus(effect.status) }
                 is TvPersistBinding -> runEffect(effect) {
-                    val ok = store.recordApprovedBinding(
+                    val ok = irreversible(effect) { store.recordApprovedBinding(
                         authenticatedPeerId = effect.origin.peerId,
                         requestId = effect.requestId,
                         bindingId = effect.bindingId,
@@ -401,12 +414,12 @@ internal class TvLinkReceiverSessionPort(
                         tvProfile = effect.tvProfile,
                         phoneDecision = effect.phoneDecision,
                         tvDecision = effect.tvDecision,
-                    )
+                    ) }
                     TvDone.PersistDone(ok)
                 }
-                is TvRevokeBinding -> scope.launch(ioExecutor.asCoroutineDispatcher()) {
-                    try { store.revokeBinding(effect.peerId) } catch (error: Throwable) { TvLinkFailureLog.log("tv-revoke", error) }
-                }
+                is TvRevokeBinding -> core.prepare(
+                    block = { store.revokeBinding(effect.peerId) },
+                    completed = {}, failed = { TvLinkFailureLog.log("tv-revoke", it) })
                 is TvNewToken -> {
                     tokens[effect.navRef] = ActorNavToken()
                 }
@@ -422,53 +435,61 @@ internal class TvLinkReceiverSessionPort(
                 is TvClearNavToken -> {
                     val token = tokens.remove(effect.navRef)
                     token?.markDone()
-                    mappedByHandoff.remove("")
+                    // Mapped data belongs to the operation; accepted generator is player-owned.
+                    mappedByHandoff.entries.removeAll { it.key != (state.phase as? com.lagradost.cloudstream3.tvlink.handoff.TvLaunched)?.handoff?.id }
                 }
                 is TvCacheWrite -> runEffect(effect) {
                     val mapped = playbackMapper(effect.handoff)
                     mappedByHandoff[effect.handoff.id] = mapped
+                    val lease = core.authorize(effect.origin, effect.actorOpId) {
+                        val session = sessionById[effect.origin.sessionInstanceId]
+                        if (session != null) refreshContext(session)
+                        session != null && session.isLive() && session.authorizePlay() && state.inFlight.containsKey(effect.effectId)
+                    } ?: error("EndedEffect")
+                    lease.requireValid()
                     val result = launcher.actorHeaderCache.write(mapped.header)
                     TvDone.CacheDone(result.ready)
                 }
-                is TvTransitionSettingsToMain -> {
-                    scope.launch(ioExecutor.asCoroutineDispatcher()) {
-                        try {
-                            val snapshot = launcher.actorHostPort.captureSnapshot(effect.origin.peerId)
-                            if (snapshot == null || snapshot.kind != com.lagradost.cloudstream3.tvlink.TvLaunchHostKind.SETTINGS) {
-                                submitEvent(TvEffectFailed(effect.effectId, effect.origin, effect.actorOpId, "NoSettingsHost", clockMillis()))
-                                return@launch
-                            }
-                            val transitioned = launcher.actorHostPort.transitionSettingsToMain(snapshot, effect.origin.peerId)
-                            if (transitioned == null || transitioned.kind != com.lagradost.cloudstream3.tvlink.TvLaunchHostKind.MAIN) {
-                                submitEvent(TvEffectFailed(effect.effectId, effect.origin, effect.actorOpId, "Transition", clockMillis()))
-                            } else {
-                                submitEvent(TvEffectDone(effect.effectId, effect.origin, effect.actorOpId, TvDone.HostMainReady, clockMillis()))
-                            }
-                        } catch (cancel: CancellationException) {
-                            throw cancel
-                        } catch (error: Throwable) {
-                            TvLinkFailureLog.log("tv-transition", error)
-                            submitEvent(TvEffectFailed(effect.effectId, effect.origin, effect.actorOpId, error.javaClass.simpleName, clockMillis()))
-                        }
-                    }
+                is TvTransitionSettingsToMain -> runEffect(effect) {
+                    val snapshot = launcher.actorHostPort.captureSnapshot(effect.origin.peerId)
+                    if (snapshot == null || snapshot.kind != TvLaunchHostKind.SETTINGS) error("NoSettingsHost")
+                    val transitioned = launcher.actorHostPort.transitionSettingsToMain(snapshot, effect.origin.peerId)
+                    if (transitioned == null || transitioned.kind != TvLaunchHostKind.MAIN) error("Transition")
+                    TvDone.HostMainReady
                 }
                 is TvNavigate -> runNavigate(effect)
             }
         }
     }
 
+    private fun runNotification(effect: TvEffect, send: (ReceiverSessionTransport) -> Boolean) {
+        core.effect(effect.origin, effect.actorOpId, cleanup = true,
+            block = { lease -> core.irreversible(lease) {
+                val session = sessionById[effect.origin.sessionInstanceId] ?: error("ClosedSession")
+                check(session.isLive()) { "ClosedSession" }
+                check(send(session)) { "SendRejected" }
+            } },
+            completed = {}, failed = { TvLinkFailureLog.log("tv-notification", it) })
+    }
+
     private fun runEffect(effect: TvEffect, block: suspend () -> TvDone) {
-        scope.launch(ioExecutor.asCoroutineDispatcher()) {
-            try {
-                val done = block()
-                submitEvent(TvEffectDone(effect.effectId, effect.origin, effect.actorOpId, done, clockMillis()))
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (error: Throwable) {
+        core.effect(effect.origin, effect.actorOpId, boundMs = (effect.boundUntil - clockMillis()).coerceAtLeast(1L),
+            guard = { state.inFlight.containsKey(effect.effectId) },
+            block = { lease -> lease.requireValid(); block() },
+            completed = { done -> refreshAllContexts(); reduceAndApply(TvEffectDone(effect.effectId, effect.origin, effect.actorOpId, done, clockMillis())) },
+            failed = { error ->
                 TvLinkFailureLog.log("tv-effect", error)
-                submitEvent(TvEffectFailed(effect.effectId, effect.origin, effect.actorOpId, error.javaClass.simpleName, clockMillis()))
-            }
-        }
+                reduceAndApply(TvEffectFailed(effect.effectId, effect.origin, effect.actorOpId, error.javaClass.simpleName, clockMillis()))
+            })
+    }
+
+    private suspend fun <T> irreversible(effect: TvEffect, block: () -> T): T {
+        val lease = core.authorize(effect.origin, effect.actorOpId) {
+            val session = sessionById[effect.origin.sessionInstanceId]
+            if (session != null) refreshContext(session)
+            session != null && session.isLive() && session.authorizePlay() && state.inFlight.containsKey(effect.effectId)
+        } ?: error("EndedEffect")
+        return core.irreversible(lease, block)
     }
 
     private fun submitEvent(event: TvEvent) = submit {
@@ -477,59 +498,50 @@ internal class TvLinkReceiverSessionPort(
     }
 
     private fun runNavigate(effect: TvNavigate) {
-        scope.launch(mainDispatcher) {
+        scope.launch(Dispatchers.IO) {
+            var outcome = TvNavigationOutcome.NOT_RUN
+            val acceptedFact = java.util.concurrent.atomic.AtomicBoolean(false)
             try {
-                val token = tokens[effect.navRef]
-                val session = sessionById[effect.origin.sessionInstanceId]
-                val snapshot = launcher.actorHostPort.captureSnapshot(effect.origin.peerId)
-                val mapped = mappedByHandoff[effect.handoff.id] ?: playbackMapper(effect.handoff).also {
-                    mappedByHandoff[effect.handoff.id] = it
-                }
-                if (token == null || session == null || snapshot == null ||
-                    snapshot.kind != com.lagradost.cloudstream3.tvlink.TvLaunchHostKind.MAIN ||
-                    snapshot.authorization == null
-                ) {
-                    token?.let { it.invalidate() }
-                    submitEvent(TvEffectFailed(effect.effectId, effect.origin, effect.actorOpId, "NavPrecondition", clockMillis(), dispatchProvenNotRun = true))
-                    return@launch
-                }
-                val generator = RemoteLinkGenerator(
-                    episodes = listOf(mapped.episode),
-                    links = mapped.links,
-                    subtitles = mapped.subtitles,
-                    preferredLink = mapped.preferredLink,
-                )
-                if (!token.tryNavigate()) {
-                    submitEvent(TvEffectDone(effect.effectId, effect.origin, effect.actorOpId,
-                        TvDone.NavigateRefused(effect.navRef), clockMillis()))
-                    return@launch
-                }
-                var accepted = false
-                val navigated = try {
-                    launcher.actorHostPort.navigateToPlayer(snapshot, generator, session) { accepted = true }
-                } catch (error: Throwable) {
-                    TvLinkFailureLog.log("tv-navigate", error)
-                    if (accepted) {
-                        submitEvent(TvEffectDone(effect.effectId, effect.origin, effect.actorOpId,
-                            TvDone.NavigateAccepted(effect.navRef), clockMillis()))
-                    } else {
-                        submitEvent(TvEffectFailed(effect.effectId, effect.origin, effect.actorOpId,
-                            error.javaClass.simpleName, clockMillis(), dispatchProvenNotRun = true))
+                val lease = core.authorize(effect.origin, effect.actorOpId) {
+            val session = sessionById[effect.origin.sessionInstanceId]
+            if (session != null) refreshContext(session)
+            session != null && session.isLive() && session.authorizePlay() && state.inFlight.containsKey(effect.effectId)
+        } ?: error("EndedEffect")
+                val session = sessionById[effect.origin.sessionInstanceId] ?: error("ClosedSession")
+                val mapped = mappedByHandoff[effect.handoff.id] ?: error("MissingCache")
+                outcome = kotlinx.coroutines.withTimeout(10_000L) {
+                    kotlinx.coroutines.withContext(mainDispatcher) {
+                        val snapshot = launcher.actorHostPort.captureSnapshot(effect.origin.peerId)
+                        val token = tokens[effect.navRef]
+                        if (snapshot == null || snapshot.kind != TvLaunchHostKind.MAIN || snapshot.authorization == null ||
+                            snapshot.profile?.locked != false ||
+                            snapshot.profile?.accountKeyIndex != effect.handoff.profile.tvAccountKeyIndex ||
+                            !session.isLive() || !session.authorizePlay() || !lease.valid.get() || token == null) {
+                            TvNavigationOutcome.NOT_RUN
+                        } else {
+                            val generator = RemoteLinkGenerator(listOf(mapped.episode), mapped.links, mapped.subtitles, mapped.preferredLink)
+                            if (!token.tryNavigate()) TvNavigationOutcome.NOT_RUN
+                            else launcher.actorHostPort.navigateOutcome(snapshot, generator, session) { acceptedFact.set(true) }
+                        }
                     }
-                    return@launch
                 }
-                if (navigated || accepted) {
-                    submitEvent(TvEffectDone(effect.effectId, effect.origin, effect.actorOpId,
-                        TvDone.NavigateAccepted(effect.navRef), clockMillis()))
-                } else {
-                    submitEvent(TvEffectDone(effect.effectId, effect.origin, effect.actorOpId,
-                        TvDone.NavigateRefused(effect.navRef), clockMillis()))
-                }
-            } catch (cancel: CancellationException) {
-                throw cancel
             } catch (error: Throwable) {
                 TvLinkFailureLog.log("tv-nav-effect", error)
-                submitEvent(TvEffectFailed(effect.effectId, effect.origin, effect.actorOpId, error.javaClass.simpleName, clockMillis(), dispatchProvenNotRun = true))
+                val tokenState = tokens[effect.navRef]?.state?.get()
+                outcome = if (acceptedFact.get()) TvNavigationOutcome.ACCEPTED
+                else if (tokenState == ActorNavToken.NAVIGATING || tokenState == ActorNavToken.DONE)
+                    TvNavigationOutcome.UNKNOWN else TvNavigationOutcome.NOT_RUN
+            }
+            val result = outcome
+            submit {
+                when (result) {
+                    TvNavigationOutcome.ACCEPTED -> reduceAndApply(TvEffectDone(effect.effectId, effect.origin, effect.actorOpId,
+                        TvDone.NavigateAccepted(effect.navRef), clockMillis()))
+                    TvNavigationOutcome.NOT_RUN -> reduceAndApply(TvEffectDone(effect.effectId, effect.origin, effect.actorOpId,
+                        TvDone.NavigateRefused(effect.navRef), clockMillis()))
+                    TvNavigationOutcome.UNKNOWN -> reduceAndApply(TvEffectFailed(effect.effectId, effect.origin, effect.actorOpId,
+                        "NavigationUnknown", clockMillis(), dispatchProvenNotRun = false))
+                }
             }
         }
     }
@@ -563,7 +575,7 @@ internal class TvLinkReceiverSessionPort(
 
     override fun close() {
         try { ticker?.cancel(false) } catch (_: Throwable) {}
-        try { actor.shutdownNow() } catch (_: Throwable) {}
+        core.close()
         try { scheduler.shutdownNow() } catch (_: Throwable) {}
         try { ioExecutor.shutdownNow() } catch (_: Throwable) {}
         try { scope.cancel() } catch (_: Throwable) {}

@@ -14,6 +14,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
+enum class TvNavigationOutcome { ACCEPTED, NOT_RUN, UNKNOWN }
+
 enum class TvLaunchHostKind {
     MAIN,
     SETTINGS,
@@ -67,6 +69,12 @@ interface TvLaunchHostPort {
         session: TvLaunchSession,
         onAccepted: () -> Unit,
     ): Boolean
+
+    fun navigateOutcome(mainSnapshot: TvLaunchHostSnapshot, generator: RemoteLinkGenerator,
+                        session: TvLaunchSession, onAccepted: () -> Unit): TvNavigationOutcome = try {
+        if (navigateToPlayer(mainSnapshot, generator, session, onAccepted)) TvNavigationOutcome.ACCEPTED
+        else TvNavigationOutcome.NOT_RUN
+    } catch (e: Throwable) { TvNavigationOutcome.UNKNOWN }
 }
 
 internal data class TvLinkHostAuthSnapshot(
@@ -138,15 +146,19 @@ internal class TvLinkLaunchHost(
         null
     }
 
-    override fun navigateToPlayer(
+    override fun navigateToPlayer(mainSnapshot: TvLaunchHostSnapshot, generator: RemoteLinkGenerator,
+                                  session: TvLaunchSession, onAccepted: () -> Unit): Boolean =
+        navigateOutcome(mainSnapshot, generator, session, onAccepted) == TvNavigationOutcome.ACCEPTED
+
+    override fun navigateOutcome(
         mainSnapshot: TvLaunchHostSnapshot,
         generator: RemoteLinkGenerator,
         session: TvLaunchSession,
         onAccepted: () -> Unit,
-    ): Boolean {
-        fun reject(reason: String): Boolean {
+    ): TvNavigationOutcome {
+        fun reject(reason: String): TvNavigationOutcome {
             TvLinkLog.log("tvhost step=navigate reason=$reason")
-            return false
+            return TvNavigationOutcome.NOT_RUN
         }
         if (mainSnapshot.kind != TvLaunchHostKind.MAIN) return reject("kind")
         return session.withLive {
@@ -168,8 +180,11 @@ internal class TvLinkLaunchHost(
                 as? NavHostFragment ?: return@withLive reject("navhost")
             var args: android.os.Bundle? = null
             var accepted = false
+            var handedToNavigation = false
+            var outcome = TvNavigationOutcome.NOT_RUN
             try {
                 args = GeneratorPlayer.newInstance(generator, 0)
+                handedToNavigation = true
                 navHost.navController.navigate(
                     R.id.global_to_navigation_player,
                     args,
@@ -177,16 +192,18 @@ internal class TvLinkLaunchHost(
                 )
                 accepted =
                     navHost.navController.currentDestination?.id == R.id.navigation_player
-                if (accepted) onAccepted()
+                if (accepted) { outcome = TvNavigationOutcome.ACCEPTED; onAccepted() }
+                else outcome = TvNavigationOutcome.UNKNOWN
             } catch (error: Exception) {
                 TvLinkFailureLog.log("tv-navigate", error)
                 TvLinkLog.log("tvhost step=navigate reason=error")
+                outcome = if (accepted) TvNavigationOutcome.ACCEPTED else if (handedToNavigation) TvNavigationOutcome.UNKNOWN else TvNavigationOutcome.NOT_RUN
             } finally {
                 // Release exactly this registration if navigation was refused or threw.
-                if (!accepted) GeneratorPlayer.discardUnconsumed(args)
+                if (outcome == TvNavigationOutcome.NOT_RUN) GeneratorPlayer.discardUnconsumed(args)
             }
             if (accepted) TvLinkLog.log("tvhost step=navigate reason=ok")
-            return@withLive accepted
+            return@withLive outcome
         } ?: reject("session")
     }
 

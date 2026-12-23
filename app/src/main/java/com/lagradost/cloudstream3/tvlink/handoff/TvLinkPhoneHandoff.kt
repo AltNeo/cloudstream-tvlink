@@ -49,9 +49,7 @@ internal class TvLinkPhoneHandoff(
     private val effectScope: CoroutineScope? = null,
     private val reconnectSaved: (suspend (String) -> Boolean)? = null,
 ) : TvLinkHandoffBackend {
-    private val actor: ExecutorService = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "tvlink-phone-actor").apply { isDaemon = true }
-    }
+    private val core = HandoffActorCore("phone")
     private val scope = effectScope ?: CoroutineScope(SupervisorJob() + ioDispatcher)
     private val newConsentId = newConsentRequestId
     private val newHandoffId = newHandoffId
@@ -62,7 +60,7 @@ internal class TvLinkPhoneHandoff(
     private var nextSessionInstanceId = 0L
     private var lastRequestId: String? = null
     private var lastTvName: String = "TV"
-    private val waiters = ConcurrentHashMap<String, CompletableFuture<Unit>>()
+    private val waiters = ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<Unit>>()
     private val operationsByActor = ConcurrentHashMap<Long, String>()
 
     private val mutableTargets = MutableStateFlow<List<TvTarget>>(emptyList())
@@ -87,39 +85,84 @@ internal class TvLinkPhoneHandoff(
         return target.playGranted && (target.ready || target.paired)
     }
 
+    private var preparationId = 0L
+    private var preparing = false
+    private val mappedRequests = ConcurrentHashMap<SendToTvRequest, MappedHandoff>()
+
     override suspend fun send(peerId: String, request: SendToTvRequest) {
-        val waiter = CompletableFuture<Unit>()
-        val wasActive = isActivePhase(state.phase)
-        if (!wasActive) waiters[request.operationId] = waiter
-        val at = clockMillis()
+        val waiter = kotlinx.coroutines.CompletableDeferred<Unit>()
         submit {
-            val target = mutableTargets.value.firstOrNull { it.peerId == peerId }
-            val tvName = target?.name?.takeIf { it.isNotBlank() } ?: "TV"
-            val session = sessionPort.currentSession()
-            val connected = target?.ready == true && session != null && session.authenticatedPeerId == peerId
-            val origin = if (connected) {
-                refreshSessionContext(session) ?: ActorOrigin(0L, peerId)
-            } else ActorOrigin(0L, peerId)
-            val event = PhoneSend(
-                request = request,
-                tvName = tvName,
-                peerId = peerId,
-                drops = emptyList(),
-                targetReady = connected,
-                targetPaired = target?.let { it.paired || it.ready } ?: false,
-                origin = origin,
-                actorOpId = 0L,
-                at = at,
-            )
-            reduceAndApply(event)
-        }
-        if (!wasActive) {
-            try {
-                withContext(ioDispatcher) { waiter.get() }
-            } catch (_: Exception) {
-                waiters.remove(request.operationId)
+            if (preparing || isActivePhase(state.phase)) {
+                mutableNotice.value = HandoffText.ALREADY_SENDING
+                waiter.complete(Unit)
+                return@submit
             }
+            preparing = true
+            val ticket = ++preparationId
+            val target = mutableTargets.value.firstOrNull { it.peerId == peerId }
+            val name = target?.name?.takeIf { it.isNotBlank() } ?: "TV"
+            mutableStatus.value = TvHandoffUpdate(request.operationId, TvHandoffStatus.Sending(name))
+            waiters[request.operationId] = waiter
+            core.prepare(block = { preflight(request) }, completed = { mapped ->
+                if (!preparing || ticket != preparationId) return@prepare
+                preparing = false
+                mappedRequests[request] = mapped
+                val session = sessionPort.currentSession()
+                val freshTarget = mutableTargets.value.firstOrNull { it.peerId == peerId }
+                val connected = freshTarget?.ready == true && session != null && session.authenticatedPeerId == peerId
+                val origin = if (connected) refreshSessionContext(session) ?: ActorOrigin(0L, peerId) else ActorOrigin(0L, peerId)
+                reduceAndApply(PhoneSend(request, name, peerId, HandoffText.dropsOf(mapped.droppedBySource),
+                    targetReady = connected, targetPaired = freshTarget?.let { it.paired || it.ready } ?: false,
+                    origin = origin, actorOpId = 0L, at = clockMillis()))
+            }, failed = { error ->
+                if (!preparing || ticket != preparationId) return@prepare
+                preparing = false
+                TvLinkFailureLog.log("phone-preflight", error)
+                val reason = (error as? PreflightFailure)?.reason ?: HandoffFailure.NOT_READY
+                mutableStatus.value = TvHandoffUpdate(request.operationId, TvHandoffStatus.CantPlay(name, reason))
+                waiters.remove(request.operationId)?.complete(Unit)
+            })
         }
+        try { waiter.await() } catch (cancel: CancellationException) {
+            submit {
+                if (waiters[request.operationId] === waiter) {
+                    waiters.remove(request.operationId)
+                    if (preparing) { preparing = false; preparationId++ }
+                    val phase = state.phase
+                    if (phase is PhoneConsenting && phase.op.uiOperationId == request.operationId) {
+                        reduceAndApply(PhoneCancel(PhoneHandle(phase.op.origin, phase.op.actorOpId), clockMillis()))
+                    }
+                }
+            }
+            throw cancel
+        }
+    }
+
+    private class PreflightFailure(val reason: HandoffFailure) : IllegalStateException()
+
+    private suspend fun preflight(request: SendToTvRequest): MappedHandoff {
+        val parentId = request.episode.parentId
+        val cached = headerCache.read(parentId.toString()) ?: throw PreflightFailure(HandoffFailure.NOT_READY)
+        if (cached.id != parentId) throw PreflightFailure(HandoffFailure.NOT_READY)
+        val mapped = WireMapper.map(cached, request.episode, request.links, capabilities, request.subtitles)
+        if (mapped.links.isEmpty()) {
+            val reason = when {
+                mapped.droppedBySource.values.any { it.credential > 0 || it.requiresPhone > 0 } -> HandoffFailure.REQUIRES_PHONE
+                mapped.droppedBySource.values.any { it.unsupported > 0 } -> HandoffFailure.UNSUPPORTED
+                else -> HandoffFailure.NO_LINKS
+            }
+            throw PreflightFailure(reason)
+        }
+        if (mapped.hasOverflow) throw PreflightFailure(HandoffFailure.UNSUPPORTED)
+        try {
+            WireCodec.encode(WireCodec.handoffEnvelope(Handoff(
+                id = "a".repeat(HandoffLimits.MAX_ID_UTF8_BYTES), leaseGen = Long.MAX_VALUE,
+                profile = ProfileBindingRef(Int.MAX_VALUE, Int.MAX_VALUE, "0".repeat(32)),
+                header = mapped.header, episode = mapped.episode, siblings = null,
+                links = mapped.links, subs = mapped.subs, preferredLink = mapped.preferredLink,
+                startPositionMs = Long.MAX_VALUE), sequence = Long.MAX_VALUE))
+        } catch (e: Exception) { throw PreflightFailure(HandoffFailure.UNSUPPORTED) }
+        return mapped
     }
 
     private fun contextMatchesLive(peerId: String): Boolean {
@@ -130,15 +173,13 @@ internal class TvLinkPhoneHandoff(
     private fun isActivePhase(p: PhonePhase): Boolean =
         p is PhoneCheckBinding || p is PhoneConsenting || p is PhoneSending || p is PhoneConnecting
 
-    private fun submit(block: () -> Unit) {
-        try {
-            actor.execute {
-                try { block() } catch (error: Throwable) { TvLinkFailureLog.log("phone-actor", error) }
-            }
-        } catch (error: Throwable) { TvLinkFailureLog.log("phone-actor-enqueue", error) }
-    }
+    private fun submit(block: () -> Unit) { core.post(block) }
 
-    private fun submitEvent(event: PhoneEvent) = submit { reduceAndApply(event) }
+    private fun submitEvent(event: PhoneEvent) = submit {
+        val current = sessionPort.currentSession()
+        if (current != null) refreshSessionContext(current)
+        reduceAndApply(event)
+    }
 
     private fun registerSession(session: ProfileBindingSessionContext): ActorOrigin {
         val key = "${session.authenticatedPeerId}|${session.sessionToken}|${session.sessionGeneration}"
@@ -171,11 +212,10 @@ internal class TvLinkPhoneHandoff(
 
     fun onSessionChanged(session: ProfileBindingSessionContext?) {
         submit {
-            if (session == null) {
-                refreshSessionContext(sessionPort.currentSession())
-            } else {
-                refreshSessionContext(session)
-            }
+            val current = sessionPort.currentSession()
+            if (current == null) {
+                state.ctx?.let { core.closeSession(it.origin()); reduceAndApply(PhoneSessionClosed(it.origin(), currentActiveId(), clockMillis())) }
+            } else refreshSessionContext(current)
         }
     }
 
@@ -183,6 +223,7 @@ internal class TvLinkPhoneHandoff(
         submit {
             val ctx = state.ctx
             if (ctx != null) {
+                core.closeSession(ctx.origin())
                 val event = PhoneSessionClosed(ctx.origin(), currentActiveId(), clockMillis())
                 reduceAndApply(event)
             }
@@ -192,7 +233,15 @@ internal class TvLinkPhoneHandoff(
 
     fun deliverMessage(payload: TvLinkPhoneInbound, session: ProfileBindingSessionContext): Boolean {
         submit {
-            val origin = refreshSessionContext(session) ?: return@submit
+            val current = sessionPort.currentSession()
+            if (current != null) refreshSessionContext(current)
+            val key = "${session.authenticatedPeerId}|${session.sessionToken}|${session.sessionGeneration}"
+            val origin = originsBySession[key] ?: return@submit
+            if (current == null || current.authenticatedPeerId != session.authenticatedPeerId ||
+                current.sessionToken != session.sessionToken || current.sessionGeneration != session.sessionGeneration) {
+                TvLinkLog.log("op=phone-inbound class=StaleSession")
+                return@submit
+            }
             val opId = currentActiveId()
             val at = clockMillis()
             val event = when (payload) {
@@ -201,6 +250,7 @@ internal class TvLinkPhoneHandoff(
                 is TvLinkPhoneInbound.Status -> PhoneWireStatus(origin, opId, payload.status, at)
                 is TvLinkPhoneInbound.Offer -> {
                     TvLinkLog.log("op=phone-unexpected-offer error=IllegalStateException")
+                    reduceAndApply(PhoneSessionClosed(origin, opId, at))
                     return@submit
                 }
             }
@@ -255,7 +305,12 @@ internal class TvLinkPhoneHandoff(
     }
 
     fun checkTimeouts(nowMillis: Long = clockMillis()): Boolean {
-        submit { driveTimers(nowMillis) }
+        submit {
+            val current = sessionPort.currentSession()
+            if (current != null) refreshSessionContext(current)
+            else state.ctx?.let { core.closeSession(it.origin()); reduceAndApply(PhoneSessionClosed(it.origin(), currentActiveId(), nowMillis)) }
+            driveTimers(nowMillis)
+        }
         return true
     }
 
@@ -284,6 +339,7 @@ internal class TvLinkPhoneHandoff(
     private fun reduceAndApply(event: PhoneEvent) {
         val r = PhoneHandoffReducer.reduce(state, event)
         state = r.state
+        core.update(currentActiveOrigin(), currentActiveId(), isActivePhase(state.phase))
         publishProjection()
         applyEffects(r.effects)
         finishWaiters()
@@ -318,6 +374,7 @@ internal class TvLinkPhoneHandoff(
     private fun finishWaiters() {
         val p = state.phase
         val ui = when (p) {
+            is PhoneSending -> if (p.stage == PhoneSendStage.WAITING_STATUS) p.op.uiOperationId else null
             is PhoneCantPlay -> p.op.uiOperationId
             is PhonePlaying -> p.op.uiOperationId
             is PhoneCancelled -> p.op.uiOperationId
@@ -335,7 +392,7 @@ internal class TvLinkPhoneHandoff(
                     TvLinkLog.log("op=phone-notice class=Notice")
                 }
                 is PhoneLookupBinding -> runEffect(effect) {
-                    val binding = bindingStore.bindingFor(effect.peerId)
+                    val binding = irreversible(effect) { bindingStore.bindingFor(effect.peerId) }
                     PhoneDone.Lookup(binding)
                 }
                 is PhoneNewId -> runEffect(effect) {
@@ -348,18 +405,18 @@ internal class TvLinkPhoneHandoff(
                 }
                 is PhoneSendOffer -> runEffect(effect) {
                     val binding = transportBinding(effect.origin, effect.actorOpId)
-                    val ok = transport.sendOffer(effect.offer, binding)
+                    val ok = irreversible(effect) { transport.sendOffer(effect.offer, binding) }
                     if (!ok) throw IllegalStateException("offer-send")
                     PhoneDone.OfferSent(clockMillis())
                 }
                 is PhoneSendDecision -> runEffect(effect) {
                     val binding = transportBinding(effect.origin, effect.actorOpId)
-                    val ok = transport.sendDecision(effect.decision, binding)
+                    val ok = irreversible(effect, !effect.decision.approved) { transport.sendDecision(effect.decision, binding) }
                     if (!ok) throw IllegalStateException("decision-send")
                     PhoneDone.DecisionSent
                 }
                 is PhonePersistBinding -> runEffect(effect) {
-                    val ok = bindingStore.recordApprovedBinding(
+                    val ok = irreversible(effect) { bindingStore.recordApprovedBinding(
                         authenticatedPeerId = effect.origin.peerId,
                         requestId = effect.requestId,
                         bindingId = effect.bindingId,
@@ -367,7 +424,7 @@ internal class TvLinkPhoneHandoff(
                         tvProfile = effect.tvProfile,
                         phoneDecision = effect.phoneDecision,
                         tvDecision = effect.tvDecision,
-                    )
+                    ) }
                     PhoneDone.PersistDone(ok)
                 }
                 is PhoneSendHandoff -> runEffect(effect) {
@@ -386,28 +443,29 @@ internal class TvLinkPhoneHandoff(
                     )
                     WireCodec.encode(WireCodec.handoffEnvelope(handoff, sequence = 0L))
                     val binding = transportBinding(effect.origin, effect.actorOpId)
-                    val ok = transport.sendHandoff(handoff, binding)
+                    val ok = irreversible(effect) { transport.sendHandoff(handoff, binding) }
                     if (!ok) throw IllegalStateException("handoff-send")
                     val at = clockMillis()
-                    val ui = operationsByActor[effect.actorOpId]
-                    if (ui != null) waiters.remove(ui)?.complete(Unit)
                     PhoneDone.HandoffSent(effect.handoffId, at)
                 }
                 is PhonePlayLocal -> {
                     mutablePlayedLocally.value = effect.request
                     TvLinkLog.log("op=phone-play-local class=Local")
                 }
-                is PhoneRevokeBinding -> scope.launch(ioDispatcher) {
-                    try { bindingStore.revokeBinding(effect.peerId) } catch (e: Throwable) { TvLinkFailureLog.log("phone-revoke", e) }
-                }
+                is PhoneRevokeBinding -> core.prepare(
+                    block = { bindingStore.revokeBinding(effect.peerId) },
+                    completed = {}, failed = { TvLinkFailureLog.log("phone-revoke", it) })
                 is PhoneConnectAttempt -> startConnectLoop(effect)
             }
         }
     }
 
     private fun transportBinding(origin: ActorOrigin, actorOpId: Long): HandoffTransportBinding {
-        val session = contextsByOrigin[origin] ?: sessionPort.currentSession()
-            ?: throw IllegalStateException("no-session")
+        val session = contextsByOrigin[origin] ?: throw IllegalStateException("no-session")
+        val current = sessionPort.currentSession() ?: throw IllegalStateException("closed-session")
+        check(current.authenticatedPeerId == session.authenticatedPeerId && current.sessionToken == session.sessionToken &&
+            current.sessionGeneration == session.sessionGeneration && current.localProfile == session.localProfile &&
+            current.isConsentEligible()) { "stale-session" }
         return HandoffTransportBinding(
             operationToken = actorOpId,
             operationId = actorOpId.toString(),
@@ -415,27 +473,35 @@ internal class TvLinkPhoneHandoff(
         )
     }
 
-    private suspend fun mapRequest(request: SendToTvRequest): MappedHandoff {
-        val parentId = request.episode.parentId
-        val cached = headerCache.read(parentId.toString()) ?: throw IllegalStateException("no-header")
-        if (cached.id != parentId) throw IllegalStateException("bad-header")
-        val mapped = WireMapper.map(cached, request.episode, request.links, capabilities, request.subtitles)
-        if (mapped.links.isEmpty() || mapped.hasOverflow) throw IllegalStateException("no-links")
-        return mapped
-    }
+    private suspend fun mapRequest(request: SendToTvRequest): MappedHandoff =
+        mappedRequests[request] ?: throw IllegalStateException("MissingPreflight")
 
     private fun runEffect(effect: PhoneEffect, block: suspend () -> PhoneDone) {
-        scope.launch(ioDispatcher) {
-            try {
-                val done = block()
-                submitEvent(PhoneEffectDone(effect.effectId, effect.origin, effect.actorOpId, done, clockMillis()))
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (error: Throwable) {
+        val cleanup = effect is PhoneSendDecision && !effect.decision.approved
+        core.effect(effect.origin, effect.actorOpId, cleanup,
+            (effect.boundUntil - clockMillis()).coerceAtLeast(1L),
+            guard = { cleanup || state.inFlight.containsKey(effect.effectId) },
+            block = { lease ->
+                lease.requireValid()
+                block()
+            },
+            completed = { done -> reduceAndApply(PhoneEffectDone(effect.effectId, effect.origin, effect.actorOpId, done, clockMillis())) },
+            failed = { error ->
                 TvLinkFailureLog.log("phone-effect", error)
-                submitEvent(PhoneEffectFailed(effect.effectId, effect.origin, effect.actorOpId, error.javaClass.simpleName, clockMillis()))
-            }
-        }
+                reduceAndApply(PhoneEffectFailed(effect.effectId, effect.origin, effect.actorOpId, error.javaClass.simpleName, clockMillis()))
+            })
+    }
+
+    private suspend fun <T> irreversible(effect: PhoneEffect, cleanup: Boolean = false, block: () -> T): T {
+        val lease = core.authorize(effect.origin, effect.actorOpId, cleanup) {
+            val captured = contextsByOrigin[effect.origin]
+            val current = sessionPort.currentSession()
+            val exact = captured != null && current != null && current.authenticatedPeerId == captured.authenticatedPeerId &&
+                current.sessionToken == captured.sessionToken && current.sessionGeneration == captured.sessionGeneration &&
+                current.localProfile == captured.localProfile && current.isConsentEligible()
+            exact && (cleanup || state.inFlight.containsKey(effect.effectId))
+        } ?: error("EndedEffect")
+        return core.irreversible(lease, block)
     }
 
     private fun startConnectLoop(effect: PhoneConnectAttempt) {
@@ -443,7 +509,8 @@ internal class TvLinkPhoneHandoff(
             var backoff = 250L
             while (isStillConnecting(effect.actorOpId) && clockMillis() < effect.deadlineMs) {
                 try {
-                    val ok = reconnectSaved?.invoke(effect.peerId) ?: false
+                    val remainingAttempt = (effect.deadlineMs - clockMillis()).coerceIn(1L, 2_000L)
+                    val ok = kotlinx.coroutines.withTimeoutOrNull(remainingAttempt) { reconnectSaved?.invoke(effect.peerId) ?: false } ?: false
                     if (ok) return@launch
                 } catch (cancel: CancellationException) {
                     throw cancel
