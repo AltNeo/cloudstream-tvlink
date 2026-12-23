@@ -7,7 +7,7 @@
 - **Pairing instrumentation (parked by Director).** `TvLinkPairingScreenTest` fails 0/3; control `SettingsEntryTest` fails 1/1 while the manual route works. Parked, not in scope for this gate.
 - **TV storage (superseded).** At `b2ea9db0e`, ARM-only install failed on insufficient storage twice. Only our stale test package was removed. At `885c2b071`, the correct artifacts installed with app data preserved. Prior reboot PASS stands; no second reboot.
 - **Trust duplicates (low).** Same static key with a new device ID can create a duplicate peer entry. Decide whether to merge or reject.
-- **TV per-phone revoke.** Deferred.
+- **TV per-phone revoke.** Moved to [T02-UX §4](T02-UX-send-discoverability.md); TV paired-phones list with per-peer Forget/revoke, explicit confirm, exact-peer trust/session/profile-approval deletion, DPAD acceptance, and fresh approval after re-pair. Future code after Track B actor stage.
 - **Scanner device checks.** NOT TESTED: actual phone camera scan, scanner open and cancel, download module flow, and API 23 scanner device. The emulator covers only the plain unavailable path.
 - **No exported deeplink.** Retained by decision; the obsolete camera-optional note is removed.
 - **P1.2 URL policy: resolved.** Allowlist merged at `1de28066b` after both reviewers PASS. The earlier escalation notes are superseded.
