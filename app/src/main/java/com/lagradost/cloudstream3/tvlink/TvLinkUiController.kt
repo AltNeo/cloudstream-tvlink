@@ -31,6 +31,36 @@ internal interface TvLinkUiBackend : TvLinkPairingActions {
 
 internal const val TV_LINK_QR_TTL_MILLIS = 5L * 60L * 1000L
 
+/** Holds scanner results until the owning screen is RESUMED; accepts one pending result. */
+internal class ScanResultGate {
+    private var pending: String? = null
+    private var dropped = false
+
+    fun onResult(uri: String, resumed: Boolean, deliver: (String) -> Unit): Boolean {
+        if (dropped) return false
+        if (resumed) {
+            pending = null
+            deliver(uri)
+            return true
+        }
+        if (pending == null) pending = uri
+        return false
+    }
+
+    fun flush(deliver: (String) -> Unit): Boolean {
+        if (dropped) return false
+        val uri = pending ?: return false
+        pending = null
+        deliver(uri)
+        return true
+    }
+
+    fun drop() {
+        pending = null
+        dropped = true
+    }
+}
+
 /**
  * Single-threaded (main) MVI loop: [dispatch] reduces synchronously, then runs the effect as a
  * cancellable coroutine whose result or failure re-enters as an event. Never blocks the caller.

@@ -4,6 +4,8 @@ import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -25,6 +27,7 @@ import com.mihon.presentation.settings.widget.TextPreferenceWidget
 class TvLinkSettingsActivity : ComponentActivity() {
     private var tvRole = false
     private var controller: TvLinkUiController? = null
+    private var viewModel: TvLinkUiViewModel? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -37,10 +40,33 @@ class TvLinkSettingsActivity : ComponentActivity() {
             viewModelFactory { initializer { TvLinkUiViewModel(role) } },
         )[TvLinkUiViewModel::class.java]
         controller = model.controller
+        viewModel = model
         setContent {
             CloudStreamThemeAppSettings {
-                TvLinkSettingsRoute(model.controller)
+                TvLinkSettingsRoute(model.controller, dispatch = ::dispatchTvLinkEvent)
             }
+        }
+        lifecycle.addObserver(LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> model.scanGate.flush { uri ->
+                    model.controller.dispatch(TvLinkUiEvent.SubmitPairUri(uri))
+                }
+                Lifecycle.Event.ON_DESTROY -> if (isFinishing) model.scanGate.drop()
+                else -> Unit
+            }
+        })
+    }
+
+    private fun dispatchTvLinkEvent(event: TvLinkUiEvent) {
+        val model = viewModel ?: return
+        if (event is TvLinkUiEvent.SubmitPairUri) {
+            model.scanGate.onResult(
+                event.uri,
+                lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED),
+                { uri -> model.controller.dispatch(TvLinkUiEvent.SubmitPairUri(uri)) },
+            )
+        } else {
+            model.controller.dispatch(event)
         }
     }
 
@@ -78,9 +104,12 @@ fun TvLinkSettingsEntry() {
 }
 
 @Composable
-internal fun TvLinkSettingsRoute(controller: TvLinkUiController) {
+internal fun TvLinkSettingsRoute(
+    controller: TvLinkUiController,
+    dispatch: (TvLinkUiEvent) -> Unit = controller::dispatch,
+) {
     val state by controller.state.collectAsState()
-    TvLinkPairingScreen(state = state, dispatch = controller::dispatch)
+    TvLinkPairingScreen(state = state, dispatch = dispatch)
 }
 
 /** Survives rotation; cancels in-flight work and invalidates any TV offer when finished. */
@@ -90,8 +119,10 @@ internal class TvLinkUiViewModel(role: TvLinkUiRole) : ViewModel() {
         backend = TvLinkRuntimeBackend(),
         scope = viewModelScope,
     ).also { it.start() }
+    val scanGate = ScanResultGate()
 
     override fun onCleared() {
+        scanGate.drop()
         controller.close()
     }
 }

@@ -50,6 +50,7 @@ internal class TvLinkReceiverRuntime(
     private var alarms: Timer? = null
     private var listener: TvLinkReceiverListener? = null
     private var currentOffer: ByteArray? = null
+    private var currentOfferExpiresAtMillis = 0L
     private var pairingScreenVisible = false
     private val transports = HashSet<NoiseTransport>()
     private val sockets = HashSet<TvLinkSocket>()
@@ -104,6 +105,7 @@ internal class TvLinkReceiverRuntime(
             } else {
                 invalidateOfferLocked()
                 currentOffer = offer.token
+                currentOfferExpiresAtMillis = offer.expiresAtMillis
                 true
             }
         }
@@ -234,16 +236,30 @@ internal class TvLinkReceiverRuntime(
             var pairedPeerId: String? = null
             val negotiated = try {
                 when {
-                    first.size == XX_FIRST_MESSAGE_SIZE && offer != null -> {
-                        val accepted = acceptPairing(socket, first, offer, attempt) {
+                    first.size == XX_FIRST_MESSAGE_SIZE && offer == null -> {
+                        TvLinkPairingLog.tv("no_offer", "rejected")
+                        null
+                    }
+                    first.size == XX_FIRST_MESSAGE_SIZE -> {
+                        val expired = System.currentTimeMillis() >= synchronized(lock) { currentOfferExpiresAtMillis }
+                        val accepted = if (expired) {
+                            TvLinkPairingLog.tv("offer_expired", "expired")
+                            null
+                        } else acceptPairing(socket, first, offer!!, attempt) {
                             authenticatedPeerId = it
                         }
-                        if (accepted != null) pairedPeerId = authenticatedPeerId
+                        if (accepted != null) {
+                            pairedPeerId = authenticatedPeerId
+                            TvLinkPairingLog.tv("accepted", "ok")
+                        }
                         accepted
                     }
                     first.size == IK_FIRST_MESSAGE_SIZE ->
                         acceptReconnect(socket, first, attempt) { authenticatedPeerId = it }
-                    else -> null
+                    else -> {
+                        TvLinkPairingLog.tv("handshake_failed", "unknown_first")
+                        null
+                    }
                 }
             } finally {
                 offer?.fill(0)
@@ -426,6 +442,7 @@ internal class TvLinkReceiverRuntime(
         val exchange = try {
             DefaultTvPairingExchange(source, token, pairingWindow)
         } catch (_: Exception) {
+            TvLinkPairingLog.tv("handshake_failed", "exchange")
             return null
         }
         val accepted = try {
@@ -573,6 +590,7 @@ internal class TvLinkReceiverRuntime(
     private fun invalidateOfferLocked() {
         currentOffer?.fill(0)
         currentOffer = null
+        currentOfferExpiresAtMillis = 0L
     }
 
     fun stop() {

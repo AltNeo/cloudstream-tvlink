@@ -416,15 +416,17 @@ internal class TvLinkPhoneRuntime(
         onTrustPersisted: (String) -> Unit,
     ): String? {
         val numericEndpoint = validateNumericEndpoint(ManualEndpoint(invite.host, invite.port))
-            ?: return null
+            ?: run { TvLinkPairingLog.phone("endpoint", "invalid"); return null }
         val handle = AttemptHandle(synchronized(lock) { generation }, isPairing = true)
-        if (!registerAttempt(handle)) return null
+        if (!registerAttempt(handle)) { TvLinkPairingLog.phone("connect", "cancelled"); return null }
+        var stage = "connect"
         var socket: TvLinkSocket? = null
         var exchange: PhonePairingExchange? = null
         var transport: NoiseTransport? = null
         var receiverThread: Thread? = null
         var keepLive = false
         try {
+            stage = "connect"
             val address = InetAddress.getByName(numericEndpoint.host)
             val connected = connectTvLinkSocket(address, numericEndpoint.port, scheduler, socketFactory = {
                 Socket().also { raw ->
@@ -432,7 +434,7 @@ internal class TvLinkPhoneRuntime(
                 }
             })
             socket = connected
-            if (!handle.attachSocket(connected)) return null
+            if (!handle.attachSocket(connected)) { TvLinkPairingLog.phone("connect", "cancelled"); return null }
 
             val reader = Thread({
                 try {
@@ -446,24 +448,31 @@ internal class TvLinkPhoneRuntime(
             }
             receiverThread = reader
 
+            stage = "first_send"
             val pairingExchange = createPhoneExchange(invite)
             exchange = pairingExchange
             connected.send(pairingExchange.firstMessage())
 
-            val response = connected.take() ?: return null
+            stage = "no_response"
+            val response = connected.take() ?: run { TvLinkPairingLog.phone("no_response", "eof"); return null }
+            stage = "handshake"
             val step = pairingExchange.finish(response)
             transport = step.transport
 
+            stage = "ack"
             connected.send(step.finalMessage)
-            val acknowledgementFrame = connected.take() ?: return null
+            val acknowledgementFrame = connected.take() ?: run { TvLinkPairingLog.phone("ack", "no_response"); return null }
+            stage = "hello_invalid"
             val hello = decodeHelloAcknowledgement(step.transport.readMessage(acknowledgementFrame))
-                ?: return null
-            if (!isValidHello(hello)) return null
+                ?: run { TvLinkPairingLog.phone("hello_invalid", "decode"); return null }
+            if (!isValidHello(hello)) { TvLinkPairingLog.phone("hello_invalid", "invalid"); return null }
 
-            if (!matchesInviteKeyId(step.tvStaticKey, invite)) return null
-            if (!stillValid(handle, null)) return null
+            stage = "key_mismatch"
+            if (!matchesInviteKeyId(step.tvStaticKey, invite)) { TvLinkPairingLog.phone("key_mismatch", "mismatch"); return null }
+            stage = "generation_changed"
+            if (!stillValid(handle, null)) { TvLinkPairingLog.phone("generation_changed", "stale"); return null }
             connected.completeHandshake()
-            if (Thread.currentThread().isInterrupted) return null
+            if (Thread.currentThread().isInterrupted) { TvLinkPairingLog.phone("generation_changed", "interrupted"); return null }
 
             val endpoint = numericEndpoint
             val peer = TvLinkPeer(
@@ -473,19 +482,24 @@ internal class TvLinkPhoneRuntime(
                 endpoint = endpointOf(endpoint.host, endpoint.port),
                 grants = TvLinkPeer.DEFAULT_GRANTS,
             )
+            stage = "trust_rejected"
             val accepted = try {
                 state.trustPairingPeerIfCompatible(peer)
             } catch (_: IOException) {
+                TvLinkPairingLog.phone("trust_rejected", "io")
                 false
             }
-            if (!accepted) return null
+            if (!accepted) { TvLinkPairingLog.phone("trust_rejected", "rejected"); return null }
             onTrustPersisted(peer.deviceId)
             publishPersistedPeerAvailableId(peer.deviceId, handle.generation)
+            stage = "generation_changed"
             if (Thread.currentThread().isInterrupted) {
+                TvLinkPairingLog.phone("generation_changed", "interrupted")
                 publishPersistedPeerUnavailable(peer.deviceId)
                 return if (trustStillPersisted(peer)) peer.deviceId else null
             }
             if (!stillValid(handle, peer.deviceId, peer.staticPublicKey)) {
+                TvLinkPairingLog.phone("generation_changed", "stale")
                 publishPersistedPeerUnavailable(peer.deviceId)
                 return if (trustStillPersisted(peer)) peer.deviceId else null
             }
@@ -500,6 +514,7 @@ internal class TvLinkPhoneRuntime(
                 handle.generation,
             )
             if (session == null) {
+                TvLinkPairingLog.phone("generation_changed", "session_failed")
                 publishPersistedPeerUnavailable(peer.deviceId)
                 return if (trustStillPersisted(peer)) peer.deviceId else null
             }
@@ -508,16 +523,16 @@ internal class TvLinkPhoneRuntime(
             return session.peerId
         } catch (cancellation: CancellationException) {
             throw cancellation
-        } catch (_: NoiseException) {
-            return null
-        } catch (_: WireFormatException) {
-            return null
-        } catch (_: IOException) {
-            return null
-        } catch (_: IllegalArgumentException) {
-            return null
-        } catch (_: RuntimeException) {
-            return null
+        } catch (error: NoiseException) {
+            TvLinkPairingLog.phone(stage, error.javaClass.simpleName); return null
+        } catch (error: WireFormatException) {
+            TvLinkPairingLog.phone(stage, error.javaClass.simpleName); return null
+        } catch (error: IOException) {
+            TvLinkPairingLog.phone(stage, error.javaClass.simpleName); return null
+        } catch (error: IllegalArgumentException) {
+            TvLinkPairingLog.phone(stage, error.javaClass.simpleName); return null
+        } catch (error: RuntimeException) {
+            TvLinkPairingLog.phone(stage, error.javaClass.simpleName); return null
         } finally {
             closeQuietly(exchange)
             if (!keepLive) {

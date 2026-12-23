@@ -304,6 +304,11 @@ class TvLinkPhoneRuntimeTest {
                     }
                     val pairing = async(Dispatchers.IO) { actions.pair(invite) }
                     withTimeout(3_000) { finalReceived.await() }
+                    // Scanner result can start pairing before Activity reaches RESUMED: CREATED->STARTED
+                    // must not revoke the attempt; reaching RESUMED must not revoke it either.
+                    val fgGate = TvLink.PhoneForegroundGate()
+                    fgGate.update(false, onResume = { actions.setForeground(true) }, onBackground = { actions.setForeground(false) })
+                    fgGate.update(true, onResume = { actions.setForeground(true) }, onBackground = { actions.setForeground(false) })
                     // Repeated lifecycle-style notifications while pairing is in flight.
                     actions.setPairedPeerCount(0)
                     actions.setForeground(true)

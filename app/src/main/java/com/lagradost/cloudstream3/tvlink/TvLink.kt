@@ -319,12 +319,17 @@ internal object TvLink {
             phoneHandoffBackend = wiring.backend
             handoffBackendDeferred.complete(wiring.backend)
         }
+        val foregroundGate = PhoneForegroundGate()
         fun updateActive(pairedCount: Int) {
             val resumed = foregroundOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
             phoneHostEligible = resumed
             discoveryHints.setActive(resumed && pairedCount > 0)
             phone.setPairedPeerCount(pairedCount)
-            phone.setForeground(resumed)
+            foregroundGate.update(
+                resumed,
+                onResume = { phone.setForeground(true) },
+                onBackground = { phone.setForeground(false) },
+            )
         }
         foregroundOwner.lifecycle.addObserver(LifecycleEventObserver { _, _ ->
             updateActive(state.pairedPeerCount.value)
@@ -636,6 +641,19 @@ internal object TvLink {
         accountResume.receiverStopped()
         receiverAuthorization.fence()
         TvLinkReceiverBridge.requestStop(receiverContext)
+    }
+
+    internal class PhoneForegroundGate {
+        private var wasResumed = false
+
+        fun update(resumed: Boolean, onResume: () -> Unit, onBackground: () -> Unit) {
+            if (resumed) {
+                onResume()
+            } else if (wasResumed) {
+                onBackground()
+            }
+            wasResumed = resumed
+        }
     }
 
     private class ForegroundOwner : LifecycleOwner {
