@@ -105,7 +105,7 @@ class PortabilityCheckTest {
             PortabilityCheck.classify(verifierWithoutData, lookup),
         )
 
-        val localOrNonHttpUrls = listOf(
+        val requiresPhoneUrls = listOf(
             "content://media.example/video.mp4",
             "file:///placeholder/video.mp4",
             "http://localhost/video.mp4",
@@ -113,8 +113,41 @@ class PortabilityCheckTest {
             "ftp://media.example/video.mp4",
             "rtmp://media.example/live",
             "media.example/video.mp4",
+            "http://127.0.0.1/video.mp4",
+            "http://127.0.0.2/video.mp4",
+            "http://127.255.255.254/video.mp4",
+            "http://[::]/video.mp4",
+            "http://[::1]/video.mp4",
+            "http://[::0001]/video.mp4",
+            "http://[0:0:0:0:0:0:0:1]/video.mp4",
+            "http://[0000:0000:0000:0000:0000:0000:0000:0001]/video.mp4",
+            "http://[::ffff:127.0.0.1]/video.mp4",
+            "http://[::ffff:127.0.0.2]/video.mp4",
+            "http://[::ffff:127.255.255.254]/video.mp4",
+            "http://[::ffff:7f00:1]/video.mp4",
+            "http://[::ffff:7fff:fffe]/video.mp4",
+            "http://[0:0:0:0:0:ffff:7f00:0001]/video.mp4",
+            "http://[::127.0.0.1]/video.mp4",
         )
-        for (url in localOrNonHttpUrls) {
+        for (url in requiresPhoneUrls) {
+            val link = directLink(url = url)
+            assertEquals(
+                url,
+                PortabilityDecision.RequiresPhone,
+                PortabilityCheck.classify(link, lookup),
+            )
+        }
+
+        val malformedUrls = listOf(
+            "http://[::1/video.mp4",
+            "https://media.example:notaport/video.mp4",
+            "http://[::1::2]/video.mp4",
+            "http://[::gggg]/video.mp4",
+            "http://127.0.0.999/video.mp4",
+            "http://127.1/video.mp4",
+            "http://2130706433/video.mp4",
+        )
+        for (url in malformedUrls) {
             val link = directLink(url = url)
             assertEquals(
                 url,
@@ -125,9 +158,13 @@ class PortabilityCheckTest {
 
         val sendableUrls = listOf(
             "https://media.example/video.mp4" to ExtractorLinkType.VIDEO,
+            "https://cdn.media.example/video.mp4" to ExtractorLinkType.VIDEO,
             "http://192.0.2.10/video.mp4" to ExtractorLinkType.VIDEO,
             "https://media.example/index.m3u8" to ExtractorLinkType.M3U8,
             "https://media.example/manifest.mpd" to ExtractorLinkType.DASH,
+            "https://[2001:db8::1]/video.mp4" to ExtractorLinkType.VIDEO,
+            "https://[2001:db8:0:0:0:0:0:1]/video.mp4" to ExtractorLinkType.VIDEO,
+            "https://[::ffff:192.0.2.1]/video.mp4" to ExtractorLinkType.VIDEO,
         )
         for ((url, type) in sendableUrls) {
             val link = directLink(url = url, type = type)
