@@ -11,8 +11,11 @@ import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingQuote
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingRef
 import com.lagradost.cloudstream3.lanlink.wire.WireHeader
 import com.lagradost.cloudstream3.lanlink.wire.WireMediaType
+import com.lagradost.cloudstream3.tvlink.handoff.HandoffActorCore
 import com.lagradost.cloudstream3.tvlink.handoff.HeaderCachePort
 import com.lagradost.cloudstream3.tvlink.handoff.HeaderCacheWriter
+import com.lagradost.cloudstream3.tvlink.handoff.PhoneActorState
+import com.lagradost.cloudstream3.tvlink.handoff.PhoneConnecting
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingSessionContext
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingStore
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileSnapshot
@@ -247,15 +250,27 @@ class ProductionHandoffLoopbackTest {
                 tvStateStore.createReceiverHandshake(protocolName, role, prologue, preSharedKeys),
             )
         }
+        val reconnectHandshakeEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseReconnectHandshake = java.util.concurrent.CountDownLatch(1)
+        val reconnectHandshakeArmed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val reconnectHandshakeUsed = java.util.concurrent.atomic.AtomicBoolean(false)
         val phoneNoise = object : TvLinkReceiverNoise {
             override fun createHandshake(
                 protocolName: String,
                 role: NoiseRole,
                 prologue: ByteArray,
                 preSharedKeys: List<ByteArray>,
-            ): NoiseHandshake = requireNotNull(
-                phoneStateStore.createReceiverHandshake(protocolName, role, prologue, preSharedKeys),
-            )
+            ): NoiseHandshake {
+                if (reconnectHandshakeArmed.get() &&
+                    reconnectHandshakeUsed.compareAndSet(false, true)
+                ) {
+                    reconnectHandshakeEntered.countDown()
+                    releaseReconnectHandshake.await(5, TimeUnit.SECONDS)
+                }
+                return requireNotNull(
+                    phoneStateStore.createReceiverHandshake(protocolName, role, prologue, preSharedKeys),
+                )
+            }
         }
         val tvBindingStore = ProfileBindingStore(File(folder.root, "tv-bindings"))
         val phoneBindingStore = ProfileBindingStore(File(folder.root, "phone-bindings"))
@@ -333,10 +348,6 @@ class ProductionHandoffLoopbackTest {
                 id = 2001,
             )
             phoneCache.entries["2001"] = HeaderCacheWriter.toDownloadHeaderCached(header, 1L)
-            val reconnectFreshSessionEntered = java.util.concurrent.CountDownLatch(1)
-            val releaseReconnectFreshSession = java.util.concurrent.CountDownLatch(1)
-            val reconnectGateArmed = java.util.concurrent.atomic.AtomicBoolean(false)
-            val reconnectGateUsed = java.util.concurrent.atomic.AtomicBoolean(false)
             val wiring = createProductionPhoneHandoff(
                 runtime = phoneRuntime,
                 state = phoneObserved,
@@ -345,12 +356,6 @@ class ProductionHandoffLoopbackTest {
                 capabilities = ProviderCapabilityLookup { ProviderCapabilities() },
                 scope = scope,
                 contextForTarget = { target ->
-                    if (reconnectGateArmed.get() &&
-                        reconnectGateUsed.compareAndSet(false, true)
-                    ) {
-                        reconnectFreshSessionEntered.countDown()
-                        releaseReconnectFreshSession.await(5, TimeUnit.SECONDS)
-                    }
                     ProfileBindingSessionContext(
                         authenticatedPeerId = target.peerId,
                         localDeviceId = phoneDeviceId,
@@ -485,7 +490,7 @@ class ProductionHandoffLoopbackTest {
                 directReadEntered.countDown()
                 releaseDirectRead.await(5, TimeUnit.SECONDS)
             }
-            reconnectGateArmed.set(true)
+            reconnectHandshakeArmed.set(true)
             val direct = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-e2e-direct")
             val directJob = scope.launch { wiring.backend.send(tvDeviceId, direct) }
             try {
@@ -501,21 +506,41 @@ class ProductionHandoffLoopbackTest {
                 releaseDirectRead.countDown()
                 phoneCache.onRead = null
             }
-            // Runtime reconnect publishes a live target; gate context publication while actor is Connecting.
-            assertTrue(
-                "fresh live target reached wiring context gate",
-                reconnectFreshSessionEntered.await(5, TimeUnit.SECONDS),
-            )
+            // Reconnect is gated BEFORE the Noise handshake publishes a fresh live target.
             try {
-                val beforeOldClose = wiring.backend.status.value
-                assertEquals("op-e2e-direct", beforeOldClose.operationId)
-                assertTrue("actor is Connecting before fresh session publish", beforeOldClose.status is TvHandoffStatus.Sending)
-                // Old session-close event queued after new Connecting, before fresh live session is published.
+                assertTrue(
+                    "reconnect handshake reached deterministic gate",
+                    reconnectHandshakeEntered.await(5, TimeUnit.SECONDS),
+                )
+                assertTrue("fresh live session not published while handshake gated", phoneRuntime.targets.value.isEmpty())
+                val stateField = TvLinkPhoneHandoff::class.java.getDeclaredField("state").apply { isAccessible = true }
+                val coreField = TvLinkPhoneHandoff::class.java.getDeclaredField("core").apply { isAccessible = true }
+                val connectingState = stateField.get(wiring.backend) as PhoneActorState
+                val connecting = connectingState.phase as PhoneConnecting
+                assertEquals("op-e2e-direct", connecting.op.uiOperationId)
+                val connectingOpId = connecting.op.actorOpId
+                val connectingDeadline = connecting.connectDeadlineMs
+                // Old session-close queued after actual actor Connecting, while live session is still absent.
                 wiring.backend.onSessionDisconnected()
-                // Fresh session publication follows in mailbox order; operation id must not change.
+                val oldCloseProcessed = java.util.concurrent.CountDownLatch(1)
+                val core = coreField.get(wiring.backend) as HandoffActorCore
+                assertTrue(core.post { oldCloseProcessed.countDown() })
+                assertTrue(
+                    "old close processed before fresh session",
+                    oldCloseProcessed.await(5, TimeUnit.SECONDS),
+                )
+                val afterClose = stateField.get(wiring.backend) as PhoneActorState
+                val preserved = afterClose.phase as PhoneConnecting
+                assertEquals(connectingOpId, preserved.op.actorOpId)
+                assertEquals("op-e2e-direct", preserved.op.uiOperationId)
+                assertEquals(connectingDeadline, preserved.connectDeadlineMs)
+                assertEquals(connectingState.inFlight, afterClose.inFlight)
+                assertTrue(afterClose.status is TvHandoffStatus.Sending)
                 assertEquals("op-e2e-direct", wiring.backend.status.value.operationId)
+                assertTrue(wiring.backend.status.value.status is TvHandoffStatus.Sending)
+                assertTrue("fresh live session still absent before release", phoneRuntime.targets.value.isEmpty())
             } finally {
-                releaseReconnectFreshSession.countDown()
+                releaseReconnectHandshake.countDown()
             }
             awaitStatus(wiring.backend, "op-e2e-direct") { it is TvHandoffStatus.Playing }
             assertEquals("op-e2e-direct", wiring.backend.status.value.operationId)
