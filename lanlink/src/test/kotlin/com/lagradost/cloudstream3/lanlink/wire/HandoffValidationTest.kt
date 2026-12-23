@@ -1,0 +1,847 @@
+package com.lagradost.cloudstream3.lanlink.wire
+
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class HandoffValidationTest {
+    private val json = Json {
+        ignoreUnknownKeys = true
+        explicitNulls = false
+    }
+
+    @Test
+    fun handoff_rejects_unplayable_urls_and_credentials() {
+        val sample = sampleHandoff()
+        val link = sample.links[0] as WireLink.Direct
+        val badUrls = listOf(
+            "ftp://media.example/video",
+            "file:///etc/passwd",
+            "content://media/external/video/1",
+            "javascript:alert(1)",
+            "https://user:pass@media.example/video",
+            "https://user@media.example/video",
+            "https://@media.example/video",
+            "https://media.example/video\r\nX-Injected: yes",
+            "https://media.example/vi\ndeo",
+            "https://media.example/vi\u0000deo",
+            "https://media.example/space here",
+            "https://localhost/video",
+            "https://LOCALHOST./video",
+            "https://api.localhost/video",
+            "https://a.b.localhost/video",
+            "https://127.0.0.1/video",
+            "https://127.1/video",
+            "https://127.0.0.254/video",
+            "https://2130706433/video",
+            "https://0x7f000001/video",
+            "https://0177.0.0.1/video",
+            "https://[::1]/video",
+            "https://[0:0:0:0:0:0:0:1]/video",
+            "https://[::]/video",
+            "https://[::ffff:127.0.0.1]/video",
+            "https://[::ffff:7f00:1]/video",
+            "https://[::ffff:0:127.0.0.1]/video",
+        )
+        for (bad in badUrls) {
+            assertRejected(sample.copy(links = listOf(link.copy(url = bad)) + sample.links.drop(1)))
+        }
+
+        // Every URL-shaped field uses the same policy.
+        assertRejected(sample.copy(header = sample.header.copy(url = "file:///etc/passwd")))
+        assertRejected(sample.copy(header = sample.header.copy(poster = "https://127.0.0.1/poster.png")))
+        assertRejected(sample.copy(episode = sample.episode.copy(poster = "https://localhost/poster.png")))
+        assertRejected(
+            sample.copy(
+                links = listOf(link.copy(referer = "https://user:pass@media.example/page")) +
+                    sample.links.drop(1),
+            ),
+        )
+        assertRejected(
+            sample.copy(
+                links = listOf(
+                    link.copy(audio = listOf(WireAudio("content://media/audio/1", emptyMap()))),
+                ) + sample.links.drop(1),
+            ),
+        )
+        assertRejected(
+            sample.copy(subs = listOf(sample.subs[0].copy(url = "file:///tmp/sub.vtt"))),
+        )
+
+        // Decode validates too, before returning any known payload.
+        val validEncoded = WireCodec.encode(WireCodec.handoffEnvelope(sample, 1))
+        val root = json.parseToJsonElement(validEncoded) as JsonObject
+        val body = root["body"] as JsonObject
+        val header = body["header"] as JsonObject
+        val badDecoded = JsonObject(
+            root + ("body" to JsonObject(
+                body + ("header" to JsonObject(header + ("url" to JsonPrimitive("https://127.0.0.1/secret")))),
+            )),
+        )
+        val decodeError = assertThrowsWireFormat { WireCodec.decode(badDecoded.toString()) }
+        assertNoValue(decodeError, "127.0.0.1")
+        assertNoValue(decodeError, "secret")
+
+        // Credential header names fail closed case-insensitively on every header map.
+        val credentialNames = listOf(
+            "Cookie", "cookie", "COOKIE",
+            "Set-Cookie", "set-cookie", "SET-COOKIE",
+            "Authorization", "authorization", "AUTHORIZATION",
+            "Proxy-Authorization", "proxy-authorization", "PROXY-AUTHORIZATION",
+        )
+        for (name in credentialNames) {
+            val secretValue = "secret-cookie-value"
+            assertRejected(
+                sample.copy(
+                    links = listOf(link.copy(headers = link.headers + (name to secretValue))) +
+                        sample.links.drop(1),
+                ),
+            )
+            assertRejected(
+                sample.copy(subs = listOf(sample.subs[0].copy(headers = mapOf(name to secretValue)))),
+            )
+            assertRejected(
+                sample.copy(
+                    links = listOf(
+                        link.copy(
+                            audio = listOf(
+                                WireAudio("https://media.example/audio/1", mapOf(name to secretValue)),
+                            ),
+                        ),
+                    ) + sample.links.drop(1),
+                ),
+            )
+        }
+        val linksArray = body["links"] as JsonArray
+        val firstLink = linksArray[0] as JsonObject
+        val credentialLink = JsonObject(
+            firstLink + ("headers" to JsonObject(mapOf("cOoKiE" to JsonPrimitive("secret-cookie-value")))),
+        )
+        val credentialEnvelope = JsonObject(
+            root + ("body" to JsonObject(
+                body + ("links" to JsonArray(listOf<JsonElement>(credentialLink) + linksArray.drop(1))),
+            )),
+        )
+        val credentialError = assertThrowsWireFormat { WireCodec.decode(credentialEnvelope.toString()) }
+        assertNoValue(credentialError, "secret-cookie-value")
+        assertNoValue(credentialError, "cOoKiE")
+
+        // Non-credential headers, Referer and User-Agent remain valid and unchanged.
+        val keptHeaders = mapOf(
+            "Referer" to "https://media.example/page",
+            "User-Agent" to "TVLinkTest/1.0",
+            "X-Cookie" to "not-a-credential",
+            "Cookie2" to "also-not-a-credential",
+            "X-Authorization" to "still-not-a-credential",
+        )
+        val kept = sample.copy(
+            links = listOf(link.copy(headers = keptHeaders)) + sample.links.drop(1),
+        )
+        val keptDecoded = WireCodec.decode(
+            WireCodec.encode(WireCodec.handoffEnvelope(kept, 2)),
+        ) as WireMessage.Known
+        assertEquals(keptHeaders, ((keptDecoded.payload as Handoff).links[0]).headers)
+        assertEquals("https://media.example/page", ((keptDecoded.payload as Handoff).links[0]).referer)
+
+        // Valid public http(s) URLs, including TEST-NET and mapped public IPv6, stay accepted.
+        val goodUrls = listOf(
+            "http://media.example/video",
+            "https://media.example:8443/video",
+            "https://192.0.2.1/video",
+            "https://[2001:db8::1]/video",
+            "https://[::ffff:192.0.2.1]/video",
+            "https://sub.localhost.example/video",
+        )
+        for (good in goodUrls) {
+            val handoff = sample.copy(
+                links = listOf(link.copy(url = good)) + sample.links.drop(1),
+            )
+            val decoded = WireCodec.decode(
+                WireCodec.encode(WireCodec.handoffEnvelope(handoff, 3)),
+            ) as WireMessage.Known
+            assertEquals(good, ((decoded.payload as Handoff).links[0] as WireLink.Direct).url)
+        }
+    }
+
+    @Test
+    fun handoff_enforces_serialized_budget_within_noise_ceiling() {
+        assertEquals(60_000, WireCodec.MAX_HANDOFF_BODY_UTF8_BYTES)
+        assertEquals(65_519, WireCodec.MAX_ENVELOPE_PLAINTEXT_UTF8_BYTES)
+        assertEquals(65_535, WireCodec.MAX_ENVELOPE_PLAINTEXT_UTF8_BYTES + 16)
+
+        val sample = sampleHandoff()
+        val validEncoded = WireCodec.encode(WireCodec.handoffEnvelope(sample, 1))
+        val root = json.parseToJsonElement(validEncoded) as JsonObject
+        val body = root["body"] as JsonObject
+
+        fun bodyWithPad(pad: String): JsonObject = JsonObject(body + ("pad" to JsonPrimitive(pad)))
+        fun bodyBytes(value: JsonObject): Int =
+            json.encodeToString(JsonElement.serializer(), value).toByteArray(Charsets.UTF_8).size
+
+        val baseBodyBytes = bodyBytes(bodyWithPad(""))
+        val pad60000 = "x".repeat(60_000 - baseBodyBytes)
+        val body60000 = bodyWithPad(pad60000)
+        assertEquals(60_000, bodyBytes(body60000))
+        val encodedBody60000 = json.encodeToString(
+            JsonElement.serializer(),
+            JsonObject(root + ("body" to body60000)),
+        )
+        assertTrue(encodedBody60000.toByteArray(Charsets.UTF_8).size <= 65_519)
+        assertTrue(WireCodec.decode(encodedBody60000) is WireMessage.Known)
+        assertTrue(WireCodec.encode(WireEnvelope(1, 1, t = "Handoff", body = body60000)).isNotEmpty())
+
+        val body60001 = bodyWithPad(pad60000 + "x")
+        assertEquals(60_001, bodyBytes(body60001))
+        val decodeOverBody = assertThrowsWireFormat {
+            WireCodec.decode(
+                json.encodeToString(
+                    JsonElement.serializer(),
+                    JsonObject(root + ("body" to body60001)),
+                ),
+            )
+        }
+        assertTrue(decodeOverBody.message!!.contains("60000"))
+        val encodeOverBody = assertThrowsWireFormat {
+            WireCodec.encode(WireEnvelope(1, 1, t = "Handoff", body = body60001))
+        }
+        assertTrue(encodeOverBody.message!!.contains("60000"))
+
+        // Multibyte UTF-8 is measured in bytes, not code units.
+        val remaining = 60_000 - baseBodyBytes
+        val multibytePad = (if (remaining % 2 == 1) "x" else "") + "é".repeat(remaining / 2)
+        val multibyteBody60000 = bodyWithPad(multibytePad)
+        assertEquals(60_000, bodyBytes(multibyteBody60000))
+        val encodedMultibyte = json.encodeToString(
+            JsonElement.serializer(),
+            JsonObject(root + ("body" to multibyteBody60000)),
+        )
+        assertTrue(encodedMultibyte.toByteArray(Charsets.UTF_8).size <= 65_519)
+        assertTrue(WireCodec.decode(encodedMultibyte) is WireMessage.Known)
+        val multibyteBody60001 = bodyWithPad(multibytePad + "é")
+        assertTrue(bodyBytes(multibyteBody60001) > 60_000)
+        assertThrowsWireFormat {
+            WireCodec.decode(
+                json.encodeToString(
+                    JsonElement.serializer(),
+                    JsonObject(root + ("body" to multibyteBody60001)),
+                ),
+            )
+        }
+
+        // Any encoded envelope plaintext is capped at 65_519 UTF-8 bytes.
+        val emptyPadEnvelope = WireEnvelope(
+            v = 1,
+            seq = 1,
+            t = "FutureType",
+            body = JsonObject(mapOf("pad" to JsonPrimitive(""))),
+        )
+        val baseEnvelopeBytes = WireCodec.encode(emptyPadEnvelope).toByteArray(Charsets.UTF_8).size
+        val padNeeded = 65_519 - baseEnvelopeBytes
+        val envelopeAtLimit = emptyPadEnvelope.copy(
+            body = JsonObject(mapOf("pad" to JsonPrimitive("x".repeat(padNeeded)))),
+        )
+        val encodedAtLimit = WireCodec.encode(envelopeAtLimit)
+        assertEquals(65_519, encodedAtLimit.toByteArray(Charsets.UTF_8).size)
+        assertEquals(WireMessage.Ignore, WireCodec.decode(encodedAtLimit))
+
+        val envelopeOver = envelopeAtLimit.copy(
+            body = JsonObject(mapOf("pad" to JsonPrimitive("x".repeat(padNeeded + 1)))),
+        )
+        val encodeOverEnvelope = assertThrowsWireFormat { WireCodec.encode(envelopeOver) }
+        assertTrue(encodeOverEnvelope.message!!.contains("65519"))
+        val rawOverEnvelope = encodedAtLimit.replace("\"pad\":\"", "\"pad\":\"x")
+        assertEquals(65_520, rawOverEnvelope.toByteArray(Charsets.UTF_8).size)
+        val decodeOverEnvelope = assertThrowsWireFormat { WireCodec.decode(rawOverEnvelope) }
+        assertTrue(decodeOverEnvelope.message!!.contains("65519"))
+    }
+
+    @Test
+    fun handoff_enforces_size_and_count_limits() {
+        val sample = sampleHandoff()
+        val baseLink = sample.links[0] as WireLink.Direct
+        val baseSub = sample.subs[0]
+        fun linkAt(index: Int): WireLink.Direct = baseLink.copy(
+            name = "Link $index",
+            url = "https://media.example/video/$index",
+        )
+        fun assertAccepted(handoff: Handoff) {
+            val decoded = WireCodec.decode(
+                WireCodec.encode(WireCodec.handoffEnvelope(handoff, 50)),
+            ) as WireMessage.Known
+            assertEquals(handoff, decoded.payload)
+        }
+
+        // Count ceilings.
+        assertAccepted(sample.copy(links = List(64) { linkAt(it) }, preferredLink = null))
+        assertRejected(sample.copy(links = List(65) { linkAt(it) }, preferredLink = null))
+        assertAccepted(sample.copy(subs = List(64) { baseSub.copy(url = "https://media.example/s/$it.vtt") }))
+        assertRejected(sample.copy(subs = List(65) { baseSub.copy(url = "https://media.example/s/$it.vtt") }))
+        val audioAtLimit = List(16) { WireAudio("https://media.example/a/$it", emptyMap()) }
+        assertAccepted(sample.copy(links = listOf(baseLink.copy(audio = audioAtLimit)) + sample.links.drop(1)))
+        assertRejected(
+            sample.copy(
+                links = listOf(
+                    baseLink.copy(audio = audioAtLimit + WireAudio("https://media.example/a/16", emptyMap())),
+                ) + sample.links.drop(1),
+            ),
+        )
+        val headersAtLimit = (0 until 64).associate { "X-H-$it" to "v" }
+        assertAccepted(
+            sample.copy(
+                links = listOf(baseLink.copy(headers = headersAtLimit)) + sample.links.drop(1),
+            ),
+        )
+        assertRejected(
+            sample.copy(
+                links = listOf(
+                    baseLink.copy(headers = headersAtLimit + ("X-Extra" to "v")),
+                ) + sample.links.drop(1),
+            ),
+        )
+
+        // Header name/value byte bounds.
+        val name32 = "X-" + "a".repeat(30)
+        val name33 = "X-" + "a".repeat(31)
+        assertEquals(32, HandoffValidation.utf8Size(name32))
+        assertAccepted(
+            sample.copy(
+                links = listOf(baseLink.copy(headers = mapOf(name32 to "v"))) + sample.links.drop(1),
+            ),
+        )
+        assertRejected(
+            sample.copy(
+                links = listOf(baseLink.copy(headers = mapOf(name33 to "v"))) + sample.links.drop(1),
+            ),
+        )
+        val value4096 = "é".repeat(2048)
+        assertEquals(4096, HandoffValidation.utf8Size(value4096))
+        assertAccepted(
+            sample.copy(
+                links = listOf(baseLink.copy(headers = mapOf("X-V" to value4096))) + sample.links.drop(1),
+            ),
+        )
+        assertRejected(
+            sample.copy(
+                links = listOf(baseLink.copy(headers = mapOf("X-V" to value4096 + "a"))) + sample.links.drop(1),
+            ),
+        )
+
+        // URL byte bound, including multibyte UTF-8.
+        val urlPrefix = "https://media.example/"
+        val prefixBytes = HandoffValidation.utf8Size(urlPrefix)
+        val url8192 = urlPrefix + "a".repeat(8192 - prefixBytes)
+        assertEquals(8192, HandoffValidation.utf8Size(url8192))
+        assertAccepted(sample.copy(links = listOf(baseLink.copy(url = url8192)), preferredLink = 0, subs = emptyList()))
+        assertRejected(sample.copy(links = listOf(baseLink.copy(url = url8192 + "a")), preferredLink = 0, subs = emptyList()))
+        val remainingUrl = 8192 - prefixBytes
+        val urlMultibyte = urlPrefix + (if (remainingUrl % 2 == 1) "a" else "") +
+            "é".repeat(remainingUrl / 2)
+        assertEquals(8192, HandoffValidation.utf8Size(urlMultibyte))
+        assertAccepted(
+            sample.copy(
+                links = listOf(baseLink.copy(url = urlMultibyte)),
+                preferredLink = 0,
+                subs = emptyList(),
+            ),
+        )
+        assertRejected(
+            sample.copy(
+                links = listOf(baseLink.copy(url = urlMultibyte + "a")),
+                preferredLink = 0,
+                subs = emptyList(),
+            ),
+        )
+
+        // Human-readable names are capped at 256 UTF-8 bytes.
+        val name256 = "é".repeat(128)
+        assertEquals(256, HandoffValidation.utf8Size(name256))
+        assertAccepted(sample.copy(header = sample.header.copy(name = name256)))
+        assertRejected(sample.copy(header = sample.header.copy(name = name256 + "a")))
+        assertRejected(
+            sample.copy(
+                links = listOf(baseLink.copy(name = name256 + "a")) + sample.links.drop(1),
+            ),
+        )
+        assertRejected(
+            sample.copy(subs = listOf(baseSub.copy(originalName = name256 + "a"))),
+        )
+        assertRejected(sample.copy(episode = sample.episode.copy(headerName = name256 + "a")))
+
+        // reasonDetail is capped at 64 UTF-8 bytes.
+        val detail64 = "é".repeat(32)
+        assertEquals(64, HandoffValidation.utf8Size(detail64))
+        val status64 = HandoffStatus(
+            id = "status-1",
+            state = HandoffState.REJECTED,
+            reason = HandoffReason.profile_mismatch,
+            reasonDetail = detail64,
+        )
+        assertEquals(
+            status64,
+            (WireCodec.decode(
+                WireCodec.encode(WireCodec.handoffStatusEnvelope(status64, 51)),
+            ) as WireMessage.Known).payload,
+        )
+        assertThrowsWireFormat {
+            WireCodec.handoffStatusEnvelope(status64.copy(reasonDetail = detail64 + "a"), 52)
+        }
+
+        // Opaque IDs are non-blank ASCII [A-Za-z0-9._-] and <= 128 bytes.
+        val id128 = "a".repeat(128)
+        assertAccepted(sample.copy(id = id128))
+        assertRejected(sample.copy(id = id128 + "a"))
+        for (badId in listOf("", " ", "id/token", "https://evil.example", "id with space", "é")) {
+            assertRejected(sample.copy(id = badId))
+            assertThrowsWireFormat {
+                WireCodec.handoffStatusEnvelope(
+                    HandoffStatus(id = badId, state = HandoffState.RECEIVED),
+                    53,
+                )
+            }
+            assertThrowsWireFormat {
+                WireCodec.profileBindingOfferEnvelope(
+                    ProfileBindingOffer(badId, 0, "Phone Profile", "Pixel 9"),
+                    54,
+                )
+            }
+            assertThrowsWireFormat {
+                WireCodec.profileBindingQuoteEnvelope(
+                    ProfileBindingQuote(badId, 0, "TV Profile", "Living Room TV", "Pixel 9", 1),
+                    55,
+                )
+            }
+            assertThrowsWireFormat {
+                WireCodec.profileBindingDecisionEnvelope(
+                    ProfileBindingDecision(badId, approved = false),
+                    56,
+                )
+            }
+        }
+        assertRejected(sample.copy(profile = sample.profile.copy(peerId = id128 + "a")))
+        assertAccepted(sample.copy(profile = sample.profile.copy(peerId = id128)))
+
+        // Binding generations are positive; account indices are non-negative.
+        assertAccepted(sample.copy(profile = sample.profile.copy(bindingGen = 1)))
+        assertRejected(sample.copy(profile = sample.profile.copy(bindingGen = 0)))
+        assertRejected(sample.copy(profile = sample.profile.copy(bindingGen = -1)))
+        assertRejected(sample.copy(profile = sample.profile.copy(phoneAccountKeyIndex = -1)))
+        assertAccepted(sample.copy(profile = sample.profile.copy(phoneAccountKeyIndex = 0)))
+        assertRejected(sample.copy(profile = sample.profile.copy(tvAccountKeyIndex = -1)))
+        assertAccepted(sample.copy(profile = sample.profile.copy(tvAccountKeyIndex = 0)))
+
+        val offer = ProfileBindingOffer("request-1", 0, "Phone Profile", "Pixel 9")
+        val quote = ProfileBindingQuote("request-1", 0, "TV Profile", "Living Room TV", "Pixel 9", 1)
+        assertTrue(WireCodec.profileBindingOfferEnvelope(offer, 57).t == "ProfileBindingOffer")
+        assertThrowsWireFormat {
+            WireCodec.profileBindingOfferEnvelope(offer.copy(phoneAccountKeyIndex = -1), 58)
+        }
+        assertTrue(WireCodec.profileBindingQuoteEnvelope(quote, 59).t == "ProfileBindingQuote")
+        assertThrowsWireFormat {
+            WireCodec.profileBindingQuoteEnvelope(quote.copy(tvAccountKeyIndex = -1), 60)
+        }
+        assertThrowsWireFormat {
+            WireCodec.profileBindingQuoteEnvelope(quote.copy(bindingGen = 0), 61)
+        }
+        assertThrowsWireFormat {
+            WireCodec.profileBindingDecisionEnvelope(
+                ProfileBindingDecision("request-1", approved = true, bindingGen = 0),
+                62,
+            )
+        }
+        assertThrowsWireFormat {
+            WireCodec.profileBindingDecisionEnvelope(
+                ProfileBindingDecision("request-1", approved = true, bindingGen = null),
+                63,
+            )
+        }
+        assertThrowsWireFormat {
+            WireCodec.profileBindingDecisionEnvelope(
+                ProfileBindingDecision("request-1", approved = false, bindingGen = 1),
+                64,
+            )
+        }
+        assertTrue(
+            WireCodec.profileBindingDecisionEnvelope(
+                ProfileBindingDecision("request-1", approved = true, bindingGen = 1),
+                65,
+            ).t == "ProfileBindingDecision",
+        )
+        assertTrue(
+            WireCodec.profileBindingDecisionEnvelope(
+                ProfileBindingDecision("request-1", approved = false),
+                66,
+            ).t == "ProfileBindingDecision",
+        )
+    }
+
+    @Test
+    fun header_policy_is_case_insensitive() {
+        val sample = sampleHandoff()
+        val link = sample.links[0] as WireLink.Direct
+        val credentialNames = listOf(
+            "Cookie", "cookie", "COOKIE", "cOoKiE",
+            "Set-Cookie", "set-cookie", "SET-COOKIE",
+            "Authorization", "authorization", "AUTHORIZATION",
+            "Proxy-Authorization", "proxy-authorization", "PROXY-AUTHORIZATION",
+        )
+        for (name in credentialNames) {
+            val value = "secret-header-value"
+            val linkError = assertRejected(
+                sample.copy(
+                    links = listOf(link.copy(headers = mapOf(name to value))) + sample.links.drop(1),
+                ),
+            )
+            assertNoValue(linkError, value)
+            val subError = assertRejected(
+                sample.copy(subs = listOf(sample.subs[0].copy(headers = mapOf(name to value)))),
+            )
+            assertNoValue(subError, value)
+            val audioError = assertRejected(
+                sample.copy(
+                    links = listOf(
+                        link.copy(audio = listOf(WireAudio("https://media.example/audio/1", mapOf(name to value)))),
+                    ) + sample.links.drop(1),
+                ),
+            )
+            assertNoValue(audioError, value)
+            assertThrowsWireFormat {
+                WireCodec.handoffEnvelope(
+                    sample.copy(
+                        links = listOf(
+                            link.copy(
+                                audio = listOf(
+                                    WireAudio(
+                                        "https://media.example/audio/1",
+                                        mapOf(name to value),
+                                    ),
+                                ),
+                            ),
+                        ) + sample.links.drop(1),
+                    ),
+                    70,
+                )
+            }
+        }
+
+        // Whitespace tricks do not create credential bypasses.
+        for (name in listOf(" Cookie", "Cookie ", "\tCookie", "Set-Cookie\t")) {
+            assertRejected(
+                sample.copy(
+                    links = listOf(link.copy(headers = mapOf(name to "value"))) + sample.links.drop(1),
+                ),
+            )
+        }
+
+        // Non-credential names remain accepted and preserve original casing/value.
+        val allowed = mapOf(
+            "Referer" to "https://media.example/page",
+            "referer" to "https://media.example/other",
+            "User-Agent" to "TVLinkTest/1.0",
+            "X-Cookie" to "value-1",
+            "X-Authorization" to "value-2",
+            "Cookie2" to "value-3",
+            "Set-Cookie2" to "value-4",
+            "X-Metadata" to "value-5",
+        )
+        val accepted = sample.copy(
+            links = listOf(link.copy(headers = allowed)) + sample.links.drop(1),
+            subs = listOf(sample.subs[0].copy(headers = allowed)),
+        )
+        val decoded = WireCodec.decode(
+            WireCodec.encode(WireCodec.handoffEnvelope(accepted, 71)),
+        ) as WireMessage.Known
+        assertEquals(allowed, ((decoded.payload as Handoff).links[0]).headers)
+        assertEquals(allowed, (decoded.payload as Handoff).subs[0].headers)
+    }
+
+    @Test
+    fun consent_text_and_reason_detail_policies() {
+        val invalidTexts = listOf(
+            "", "   ", "a\u0000b", "a\nb", "a\rb", "a\tb",
+            "a\u202Ab", "a\u2066b", "a\u200Eb",
+            "a\u2028b", "a\u2029b",
+        )
+        val offer = ProfileBindingOffer("request-1", 0, "Phone Profile", "Pixel 9")
+        val quote = ProfileBindingQuote("request-1", 0, "TV Profile", "Living Room TV", "Pixel 9", 1)
+        for (bad in invalidTexts) {
+            assertThrowsWireFormat {
+                WireCodec.profileBindingOfferEnvelope(offer.copy(phoneProfileName = bad), 80)
+            }
+            assertThrowsWireFormat {
+                WireCodec.profileBindingOfferEnvelope(offer.copy(phoneName = bad), 81)
+            }
+            assertThrowsWireFormat {
+                WireCodec.profileBindingQuoteEnvelope(quote.copy(tvProfileName = bad), 82)
+            }
+            assertThrowsWireFormat {
+                WireCodec.profileBindingQuoteEnvelope(quote.copy(tvName = bad), 83)
+            }
+            assertThrowsWireFormat {
+                WireCodec.profileBindingQuoteEnvelope(quote.copy(phoneName = bad), 84)
+            }
+        }
+        val name256 = "é".repeat(128)
+        val name258 = "é".repeat(129)
+        val nameAtLimit = WireCodec.decode(
+            WireCodec.encode(
+                WireCodec.profileBindingOfferEnvelope(offer.copy(phoneProfileName = name256), 85),
+            ),
+        ) as WireMessage.Known
+        assertEquals(name256, (nameAtLimit.payload as ProfileBindingOffer).phoneProfileName)
+        assertThrowsWireFormat {
+            WireCodec.profileBindingOfferEnvelope(offer.copy(phoneProfileName = name258), 86)
+        }
+        val unicodeName = "客厅电视"
+        val quoteDecoded = WireCodec.decode(
+            WireCodec.encode(
+                WireCodec.profileBindingQuoteEnvelope(
+                    quote.copy(tvProfileName = "Living Room", tvName = unicodeName),
+                    87,
+                ),
+            ),
+        ) as WireMessage.Known
+        assertEquals("Living Room", (quoteDecoded.payload as ProfileBindingQuote).tvProfileName)
+        assertEquals(unicodeName, (quoteDecoded.payload as ProfileBindingQuote).tvName)
+
+        // reasonDetail only for REJECTED + profile_mismatch, no URL/control/format.
+        val rejected = HandoffStatus(
+            id = "status-1",
+            state = HandoffState.REJECTED,
+            reason = HandoffReason.profile_mismatch,
+            reasonDetail = "Living Room",
+        )
+        assertTrue(
+            WireCodec.handoffStatusEnvelope(rejected, 88).t == "HandoffStatus",
+        )
+        assertTrue(
+            WireCodec.handoffStatusEnvelope(rejected.copy(reasonDetail = null), 89).t == "HandoffStatus",
+        )
+        val badDetails = listOf(
+            "a\u0000b", "a\nb", "a\rb", "a\u202Eb", "a\u2028b", "a\u2029b",
+            "https://evil.example/profile", "//evil.example/profile", "www.evil.example",
+            "é".repeat(33),
+        )
+        for (bad in badDetails) {
+            assertThrowsWireFormat {
+                WireCodec.handoffStatusEnvelope(rejected.copy(reasonDetail = bad), 90)
+            }
+        }
+        assertThrowsWireFormat {
+            WireCodec.handoffStatusEnvelope(
+                rejected.copy(reason = HandoffReason.not_ready, reasonDetail = "Living Room"),
+                91,
+            )
+        }
+        assertThrowsWireFormat {
+            WireCodec.handoffStatusEnvelope(
+                HandoffStatus(
+                    id = "status-1",
+                    state = HandoffState.STARTED,
+                    reasonDetail = "Living Room",
+                ),
+                92,
+            )
+        }
+    }
+
+    @Test
+    fun unknown_enums_statuses_and_errors_are_sanitized() {
+        val sample = sampleHandoff()
+        val encoded = WireCodec.encode(WireCodec.handoffEnvelope(sample, 1))
+        val root = json.parseToJsonElement(encoded) as JsonObject
+        val body = root["body"] as JsonObject
+        val links = body["links"] as JsonArray
+        val firstLink = links[0] as JsonObject
+        for (kind in listOf("Drm", "Playlist", "UnknownKind")) {
+            val badLink = JsonObject(firstLink + ("kind" to JsonPrimitive(kind)))
+            val badBody = JsonObject(
+                body + ("links" to JsonArray(listOf<JsonElement>(badLink) + links.drop(1))),
+            )
+            val badEnvelope = JsonObject(root + ("body" to badBody))
+            val error = assertThrowsWireFormat { WireCodec.decode(badEnvelope.toString()) }
+            assertNoValue(error, kind)
+        }
+
+        val status = HandoffStatus(
+            id = "status-1",
+            state = HandoffState.REJECTED,
+            reason = HandoffReason.unsupported,
+        )
+        val statusEncoded = WireCodec.encode(WireCodec.handoffStatusEnvelope(status, 2))
+        val statusRoot = json.parseToJsonElement(statusEncoded) as JsonObject
+        val statusBody = statusRoot["body"] as JsonObject
+        for ((field, value) in listOf("state" to "BOGUS_STATE", "reason" to "BOGUS_REASON")) {
+            val badStatusBody = JsonObject(statusBody + (field to JsonPrimitive(value)))
+            val badStatus = JsonObject(statusRoot + ("body" to badStatusBody))
+            val error = assertThrowsWireFormat { WireCodec.decode(badStatus.toString()) }
+            assertNoValue(error, value)
+        }
+
+        // Unknown envelope type remains Ignore; unknown JSON keys are ignored.
+        val unknownEnvelope = WireCodec.encode(
+            WireEnvelope(1, 1, t = "FutureType", body = JsonObject(mapOf("future" to JsonPrimitive("x")))),
+        )
+        assertEquals(WireMessage.Ignore, WireCodec.decode(unknownEnvelope))
+
+        // Error messages and toString never echo untrusted values.
+        val secretUrl = "https://127.0.0.1/secret-path?token=secret-token-value"
+        val secretHeaderValue = "secret-header-value"
+        val bad = sample.copy(
+            links = listOf((sample.links[0] as WireLink.Direct).copy(url = secretUrl)) +
+                sample.links.drop(1),
+        )
+        val urlError = assertRejected(bad)
+        assertNoValue(urlError, secretUrl)
+        assertNoValue(urlError, "secret-token-value")
+        val headerError = assertRejected(
+            sample.copy(
+                links = listOf(
+                    (sample.links[0] as WireLink.Direct).copy(
+                        headers = mapOf("Cookie" to secretHeaderValue),
+                    ),
+                ) + sample.links.drop(1),
+            ),
+        )
+        assertNoValue(headerError, secretHeaderValue)
+        val envelope = WireEnvelope(
+            v = 1,
+            seq = 1,
+            re = "peer-opaque",
+            t = "https://127.0.0.1/secret-path?token=secret-token-value",
+            body = JsonObject(mapOf("secret" to JsonPrimitive(secretUrl))),
+        )
+        assertNoTextSecret(envelope.toString(), secretUrl)
+        assertNoTextSecret(envelope.toString(), "secret-token-value")
+    }
+
+    private fun assertAccepted(handoff: Handoff) {
+        val decoded = WireCodec.decode(
+            WireCodec.encode(WireCodec.handoffEnvelope(handoff, 100)),
+        ) as WireMessage.Known
+        assertEquals(handoff, decoded.payload)
+    }
+
+    private fun assertRejected(handoff: Handoff): WireFormatException = assertThrowsWireFormat {
+        WireCodec.handoffEnvelope(handoff, 101)
+    }
+
+    private fun assertNoValue(error: WireFormatException, value: String) {
+        assertFalse(error.message.orEmpty().contains(value))
+        assertFalse(error.toString().contains(value))
+    }
+
+    private fun assertNoTextSecret(text: String, secret: String) {
+        assertFalse(text.contains(secret))
+    }
+
+    private fun assertThrowsWireFormat(block: () -> Unit): WireFormatException {
+        try {
+            block()
+        } catch (error: WireFormatException) {
+            assertTrue(error.message?.isNotBlank() == true)
+            assertEquals(null, error.cause)
+            return error
+        }
+        throw AssertionError("expected WireFormatException")
+    }
+
+    private fun sampleHandoff(): Handoff = Handoff(
+        id = "handoff-1",
+        leaseGen = 0,
+        profile = ProfileBindingRef(
+            peerId = "peer-1",
+            phoneAccountKeyIndex = 1,
+            tvAccountKeyIndex = 2,
+            bindingGen = 1,
+        ),
+        header = WireHeader(
+            apiName = "TestApi",
+            url = "https://media.example/show",
+            type = WireMediaType.TvSeries,
+            name = "Example Show",
+            poster = "https://media.example/poster/show.png",
+            id = 77,
+        ),
+        episode = WireEpisode(
+            headerName = "Pilot",
+            name = "Episode 1",
+            poster = "https://media.example/poster/ep1.png",
+            episode = 1,
+            seasonIndex = 0,
+            season = 1,
+            data = "https://media.example/episode/data",
+            apiName = "TestApi",
+            id = 4242,
+            index = 1,
+            position = 123_456L,
+            duration = 1_500_000L,
+            isFiller = false,
+            tvType = WireMediaType.TvSeries,
+            parentId = 77,
+            videoWatchState = WireWatchState.Watched,
+            totalEpisodeIndex = 1,
+            airDate = 1_700_000_000_000L,
+            runTime = 24,
+        ),
+        siblings = null,
+        links = listOf(
+            WireLink.Direct(
+                name = "Direct 1080p",
+                source = "TestSource",
+                quality = 1080,
+                headers = mapOf(
+                    "X-Metadata" to "kept-header",
+                    "User-Agent" to "TVLinkTest/1.0",
+                ),
+                referer = "https://media.example/page",
+                url = "https://media.example/video/token-video",
+                type = WireLinkType.VIDEO,
+                audio = listOf(
+                    WireAudio(
+                        url = "https://media.example/audio/token-audio",
+                        headers = mapOf("X-Audio" to "audio-header"),
+                    ),
+                ),
+            ),
+            WireLink.Direct(
+                name = "HLS 720p",
+                source = "TestSource",
+                quality = 720,
+                headers = emptyMap(),
+                referer = "",
+                url = "https://media.example/live/token-index.m3u8",
+                type = WireLinkType.M3U8,
+                audio = emptyList(),
+            ),
+            WireLink.Direct(
+                name = "DASH 480p",
+                source = "TestSource",
+                quality = 480,
+                headers = emptyMap(),
+                referer = "",
+                url = "https://media.example/live/token-manifest.mpd",
+                type = WireLinkType.DASH,
+                audio = emptyList(),
+            ),
+        ),
+        subs = listOf(
+            WireSub(
+                url = "https://media.example/subs/en.vtt?token=sub-token",
+                originalName = "English",
+                nameSuffix = "EN",
+                mimeType = "text/vtt",
+                languageCode = "en",
+                headers = mapOf("X-Sub" to "sub-header"),
+            ),
+        ),
+        preferredLink = 1,
+        startPositionMs = 123_456L,
+    )
+}
