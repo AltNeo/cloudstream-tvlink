@@ -524,7 +524,6 @@ class TvLauncherTest {
             assertTrue(next is TvLaunchResult.Started)
             assertNotNull(PlayerRemotePort.takeForcedInitialLink(created.last()))
         }
-    }
 
     @Test
     fun tv_launcher_rejects_session_closed_during_cache_before_navigation() = runBlocking {
