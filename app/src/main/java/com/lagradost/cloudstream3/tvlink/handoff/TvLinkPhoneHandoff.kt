@@ -48,7 +48,7 @@ internal class TvLinkPhoneHandoff(
     effects: Executor = boundedEffectExecutor(),
     private val effectScope: CoroutineScope? = null,
     private val reconnectSaved: (suspend (String) -> Boolean)? = null,
-) : TvLinkHandoffBackend {
+) : TvLinkHandoffBackend, AutoCloseable {
     private val core = HandoffActorCore("phone")
     private val scope = effectScope ?: CoroutineScope(SupervisorJob() + ioDispatcher)
     private val newConsentId = newConsentRequestId
@@ -351,6 +351,9 @@ internal class TvLinkPhoneHandoff(
         publishProjection()
         applyEffects(r.effects)
         finishWaiters()
+        if (!isActivePhase(state.phase) || (state.phase as? PhoneSending)?.stage == PhoneSendStage.WAITING_STATUS) {
+            mappedRequests.clear()
+        }
     }
 
     private fun publishProjection() {
@@ -569,6 +572,13 @@ internal class TvLinkPhoneHandoff(
             if (event == null) break
             reduceAndApply(event)
         }
+    }
+
+    override fun close() {
+        core.close()
+        waiters.values.forEach { it.cancel() }
+        waiters.clear()
+        mappedRequests.clear()
     }
 
     /** Explicit local Play here action from UI terminal offer; routed into actor state. */

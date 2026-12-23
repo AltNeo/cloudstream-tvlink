@@ -43,6 +43,7 @@ internal fun createProductionPhoneHandoff(
         effectScope = scope,
         reconnectSaved = { peerId -> runtime.reconnectSaved(peerId) },
     )
+    scope.coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { backend.close() }
     // All session/lifecycle/profile/target transitions are actor events; no timers outside actor.
     scope.launch {
         runtime.incoming.collect { event ->
