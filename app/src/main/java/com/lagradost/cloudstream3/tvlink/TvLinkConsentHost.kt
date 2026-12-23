@@ -448,7 +448,7 @@ internal class TvLinkReceiverSessionPort(
                         session != null && session.isLive() && session.authorizePlay() && state.inFlight.containsKey(effect.effectId)
                     } ?: error("EndedEffect")
                     lease.requireValid()
-                    val result = launcher.actorHeaderCache.write(mapped.header)
+                    val result = launcher.actorHeaderCache.write(mapped.header, beforeWrite = { lease.requireValid() }, effectDispatcher = core.effectDispatcher)
                     TvDone.CacheDone(result.ready)
                 }
                 is TvTransitionSettingsToMain -> runEffect(effect) {

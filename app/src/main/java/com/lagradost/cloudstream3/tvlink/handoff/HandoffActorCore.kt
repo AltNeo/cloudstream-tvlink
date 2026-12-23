@@ -26,6 +26,7 @@ internal class HandoffActorCore(private val label: String) : AutoCloseable {
     private val io = ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(32),
         { r -> Thread(r, "tvlink-$label-effect").apply { isDaemon = true } }, ThreadPoolExecutor.AbortPolicy())
     private val dispatcher = io.asCoroutineDispatcher()
+    val effectDispatcher: kotlinx.coroutines.CoroutineDispatcher get() = dispatcher
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val closed = AtomicBoolean(false)
     private var current: Lease? = null
