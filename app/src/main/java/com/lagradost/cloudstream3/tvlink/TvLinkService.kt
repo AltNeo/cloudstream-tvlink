@@ -11,7 +11,6 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
-import androidx.core.content.ContextCompat
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.lanlink.pairing.PairingWindow
 import java.io.IOException
@@ -34,6 +33,9 @@ internal object TvLinkReceiverBridge {
         private set
     var errorSink: ((IOException) -> Unit)? = null
 
+    /** Called on the main thread once runtime state is ready, so a deferred start can proceed. */
+    var onConfigured: (() -> Unit)? = null
+
     fun configure(
         context: Context,
         state: ObservedTvLinkState,
@@ -44,7 +46,7 @@ internal object TvLinkReceiverBridge {
         this.state = state
         this.noise = noise
         this.authorization = authorization
-        if (desired) startServiceIfReady()
+        onConfigured?.invoke()
     }
 
     fun configureFailed(context: Context) {
@@ -57,8 +59,10 @@ internal object TvLinkReceiverBridge {
     fun requestStart(context: Context) {
         appContext = context.applicationContext
         desired = true
-        startServiceIfReady()
     }
+
+    /** True once the service attached and created its runtime. */
+    fun receiverAttached(): Boolean = runtime != null
 
     fun requestStop(context: Context?) {
         desired = false
@@ -103,14 +107,23 @@ internal object TvLinkReceiverBridge {
         return current.issuePairingUri()
     }
 
-    private fun startServiceIfReady() {
-        val context = appContext ?: return
-        if (!desired || state == null || noise == null || authorization?.current() == null) return
-        ContextCompat.startForegroundService(context, Intent(context, TvLinkService::class.java))
+    fun tryStartService(): ReceiverStartOutcome {
+        val context = appContext ?: return ReceiverStartOutcome.NOT_READY
+        if (!desired || state == null || noise == null || authorization?.current() == null) {
+            return ReceiverStartOutcome.NOT_READY
+        }
+        val intent = Intent(context, TvLinkService::class.java)
+        val component = if (Build.VERSION.SDK_INT >= 26) {
+            context.startForegroundService(intent)
+        } else {
+            context.startService(intent)
+        }
+        return if (component == null) ReceiverStartOutcome.NULL_SERVICE else ReceiverStartOutcome.STARTED
     }
 
     fun attachService(owner: Any) {
         serviceOwner = owner
+        TvLinkLog.log("service-attach")
     }
 
     fun authorizedForService(owner: Any): Boolean =
@@ -257,6 +270,7 @@ class TvLinkService : Service() {
     }
 
     override fun onDestroy() {
+        TvLinkLog.log("service-destroy")
         val current = runtime
         runtime = null
         failurePending = false
