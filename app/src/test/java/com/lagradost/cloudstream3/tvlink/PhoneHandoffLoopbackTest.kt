@@ -323,7 +323,7 @@ class PhoneHandoffLoopbackTest {
                 }
             }
             val requestId = requireNotNull(phonePrompt).requestId
-            assertTrue(withContextIo { backend.onPhoneAllow(requestId) })
+            assertTrue(withContextIo { requireNotNull(backend.promptOwner(requestId)).allow() })
 
             // TV prompt must exist; render + explicit TV OK are separate sources.
             var tvPrompt = receiverPort.prompt.value

@@ -247,6 +247,7 @@ class HandoffCoordinatorTest {
             newConsentRequestId = consentIds,
             newHandoffId = handoffIds,
             ioDispatcher = Dispatchers.Unconfined,
+            effects = java.util.concurrent.Executor { it.run() },
         ).also {
             it.updateTargets(listOf(TvTarget(tvId, "Living Room TV", ready = true, playGranted = true)))
         }
@@ -324,7 +325,8 @@ class HandoffCoordinatorTest {
         val tvApproved = ProfileBindingDecision(offer.requestId, approved = true, bindingId = bindingId)
         assertTrue(backend.onProfileBindingDecision(tvApproved, requireNotNull(sessionPort.session)))
         assertTrue(transport.handoffs.isEmpty())
-        assertTrue(backend.onPhoneAllow(offer.requestId, requireNotNull(sessionPort.session)))
+        val promptHandle = requireNotNull(backend.promptOwner(offer.requestId))
+        assertTrue(promptHandle.allow())
         runBlocking { job.join() }
         val handoff = transport.handoffs.single()
         assertEquals("handoff-consent-1", handoff.id)
@@ -332,7 +334,8 @@ class HandoffCoordinatorTest {
         assertEquals(phoneId, handoff.profile.peerId)
         assertNotNull(store.bindingFor(tvId))
         assertFalse(backend.onProfileBindingDecision(tvApproved, requireNotNull(sessionPort.session)))
-        assertFalse(backend.onPhoneAllow(offer.requestId, requireNotNull(sessionPort.session)))
+        assertFalse(promptHandle.allow())
+        assertNull(backend.promptOwner(offer.requestId))
         assertEquals(1, transport.handoffs.size)
 
         assertTrue(backend.onHandoffStatus(HandoffStatus(handoff.id, HandoffState.RECEIVED), requireNotNull(sessionPort.session)))
@@ -440,7 +443,7 @@ class HandoffCoordinatorTest {
         assertTrue(transport2.handoffs.isEmpty())
         assertFalse(transport2.decisions.last().approved)
         assertFalse(cancelBackend.status.value.status is TvHandoffStatus.CantPlay)
-        assertFalse(cancelBackend.onPhoneAllow("request-cancel", requireNotNull(sessionPort2.session)))
+        assertNull(cancelBackend.promptOwner("request-cancel"))
         assertFalse(cancelBackend.onHandoffStatus(HandoffStatus("handoff-cancel", HandoffState.STARTED), requireNotNull(sessionPort2.session)))
         assertTrue(transport2.handoffs.isEmpty())
     }
@@ -738,6 +741,7 @@ class HandoffCoordinatorTest {
             newConsentRequestId = { "same-request" },
             newHandoffId = { "same-handoff" },
             clockMillis = { 1_000L },
+            effects = java.util.concurrent.Executor { it.run() },
         )
         val mapped = WireMapper.map(
             header = header(),
@@ -769,5 +773,178 @@ class HandoffCoordinatorTest {
         assertFalse(transport.decisions.single().approved)
         assertEquals("same-request", transport.decisions.single().requestId)
         assertEquals("session-token-1", transport.decisionBindings.single().session.sessionToken)
+    }
+
+    // ----- operation lifecycle (one op per send, handles, absolute deadlines) -----
+
+    private fun consenting(
+        now: () -> Long = { 1_000L },
+        ids: () -> String = { "request-op" },
+        effects: java.util.concurrent.Executor? = null,
+    ): Triple<TvLinkPhoneHandoff, FakeTransport, FakeSessionPort> {
+        val transport = FakeTransport()
+        val sessionPort = FakeSessionPort(session())
+        val cache = FakeHeaderCache().also { it.write(parentId.toString(), header()) }
+        val backend = TvLinkPhoneHandoff(
+            sessionPort = sessionPort,
+            transport = transport,
+            headerCache = cache,
+            capabilities = ProviderCapabilityLookup { ProviderCapabilities() },
+            bindingStore = newStore(),
+            clockMillis = now,
+            newConsentRequestId = ids,
+            newHandoffId = counting("handoff"),
+            ioDispatcher = Dispatchers.Unconfined,
+            effects = effects ?: java.util.concurrent.Executor { it.run() },
+        ).also {
+            it.updateTargets(listOf(TvTarget(tvId, "Living Room TV", ready = true, playGranted = true)))
+        }
+        return Triple(backend, transport, sessionPort)
+    }
+
+    @Test
+    fun consent_deadline_is_absolute_and_quote_does_not_reset_it() {
+        var now = 1_000L
+        val (backend, transport, sessionPort) = consenting(now = { now })
+        val job = scope.launch { backend.send(tvId, request("op-abs")) }
+        val offer = transport.offers.single()
+        now = 51_000L
+        val quote = ProfileBindingQuote(offer.requestId, 4, "Living Room Profile", "Living Room TV", "Pixel 9", bindingId)
+        assertTrue(backend.onProfileBindingQuote(quote, requireNotNull(sessionPort.session)))
+        assertFalse(backend.checkTimeouts(60_999L))
+        assertTrue(backend.checkTimeouts(61_000L))
+        runBlocking { job.join() }
+        assertTrue(backend.status.value.status is TvHandoffStatus.CantPlay)
+        assertNull(backend.promptOwner(offer.requestId))
+    }
+
+    @Test
+    fun lost_notification_ends_locally_without_remote_and_clears_prompt() {
+        val (backend, transport, sessionPort) = consenting()
+        transport.decisions.clear()
+        val job = scope.launch { backend.send(tvId, request("op-lost")) }
+        val offer = transport.offers.single()
+        assertTrue(backend.checkTimeouts(1_000L + PROFILE_CONSENT_TIMEOUT_MS))
+        runBlocking { job.join() }
+        // Cancel notification is best effort; no retry and no dependence on any remote reply.
+        assertEquals(1, transport.decisions.size)
+        assertFalse(backend.checkTimeouts(1_000L + PROFILE_CONSENT_TIMEOUT_MS + 1))
+        assertEquals(1, transport.decisions.size)
+        assertNull(backend.promptOwner(offer.requestId))
+        assertEquals(
+            TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.CONSENT_TIMEOUT),
+            backend.status.value.status,
+        )
+    }
+
+    @Test
+    fun dead_handle_after_supersession_is_inert_and_logs_only_operation_name() {
+        val logs = ArrayList<String>()
+        val old = com.lagradost.cloudstream3.tvlink.TvLinkLog.sink
+        com.lagradost.cloudstream3.tvlink.TvLinkLog.sink = { logs += it }
+        try {
+            var n = 0
+            val (backend, transport, sessionPort) = consenting(ids = { "request-${++n}" })
+            val job1 = scope.launch { backend.send(tvId, request("op-1")) }
+            val first = backend.promptOwner("request-1")
+            val quote1 = ProfileBindingQuote("request-1", 4, "Living Room Profile", "Living Room TV", "Pixel 9", bindingId)
+            assertTrue(backend.onProfileBindingQuote(quote1, requireNotNull(sessionPort.session)))
+            val handle = requireNotNull(first)
+            val job2 = scope.launch { backend.send(tvId, request("op-2")) }
+            runBlocking { job1.join() }
+            assertFalse(handle.allow())
+            assertFalse(handle.cancel())
+            assertNotNull(backend.promptOwner("request-2"))
+            assertTrue(logs.any { it.contains("dead-handle") })
+            assertTrue(logs.none { it.contains("request-") || it.contains("op-1") || it.contains("op-2") })
+            runBlocking { job2.cancelAndJoin() }
+            assertTrue(transport.handoffs.isEmpty())
+        } finally {
+            com.lagradost.cloudstream3.tvlink.TvLinkLog.sink = old
+        }
+    }
+
+    @Test
+    fun disconnect_during_consent_and_sending_each_end_once_with_play_here() {
+        val (backend, transport, _) = consenting()
+        val job = scope.launch { backend.send(tvId, request("op-dc-consent")) }
+        assertEquals(1, transport.offers.size)
+        backend.onSessionDisconnected()
+        runBlocking { job.join() }
+        val consentEnd = backend.status.value.status as TvHandoffStatus.CantPlay
+        assertEquals(HandoffFailure.DISCONNECTED, consentEnd.failure)
+        assertTrue(consentEnd.canPlayHere)
+
+        val store = newStore()
+        seedBinding(store)
+        val t2 = FakeTransport()
+        val sp2 = FakeSessionPort(session())
+        val sending = backend(store, t2, sp2, FakeHeaderCache())
+        runBlocking { sending.send(tvId, request("op-dc-sending")) }
+        assertEquals(1, t2.handoffs.size)
+        sending.onSessionDisconnected()
+        val ended = sending.status.value.status as TvHandoffStatus.CantPlay
+        assertEquals(HandoffFailure.DISCONNECTED, ended.failure)
+        assertTrue(ended.canPlayHere)
+        // Late status after end is ignored; terminal result is not revived.
+        assertFalse(sending.onHandoffStatus(HandoffStatus(t2.handoffs.single().id, HandoffState.STARTED), session()))
+        assertTrue(sending.status.value.status is TvHandoffStatus.CantPlay)
+    }
+
+    @Test
+    fun late_decision_after_end_and_double_tap_send_nothing() {
+        val (backend, transport, sessionPort) = consenting()
+        val job = scope.launch { backend.send(tvId, request("op-late")) }
+        val offer = transport.offers.single()
+        val handle = requireNotNull(backend.promptOwner(offer.requestId))
+        assertTrue(handle.cancel())
+        assertFalse(handle.cancel())
+        assertFalse(handle.allow())
+        runBlocking { job.join() }
+        val approved = ProfileBindingDecision(offer.requestId, approved = true, bindingId = bindingId)
+        assertFalse(backend.onProfileBindingDecision(approved, requireNotNull(sessionPort.session)))
+        assertTrue(transport.handoffs.isEmpty())
+        assertEquals(TvHandoffStatus.Declined, backend.status.value.status)
+    }
+
+    @Test
+    fun reconnect_with_new_session_during_prompt_ends_old_operation() {
+        val (backend, transport, sessionPort) = consenting()
+        val job = scope.launch { backend.send(tvId, request("op-reconnect")) }
+        val offer = transport.offers.single()
+        val handle = requireNotNull(backend.promptOwner(offer.requestId))
+        sessionPort.session = session(token = "session-token-2", generation = 2L)
+        backend.onSessionChanged(sessionPort.session)
+        runBlocking { job.join() }
+        assertFalse(handle.allow())
+        assertTrue(transport.handoffs.isEmpty())
+        assertTrue(backend.status.value.status is TvHandoffStatus.CantPlay)
+    }
+
+    @Test
+    fun stale_start_is_skipped_by_owner_guard_even_if_superseded_after_claim() {
+        val queued = ArrayList<Runnable>()
+        var n = 0
+        val (backend, transport, _) = consenting(
+            ids = { "request-${++n}" },
+            effects = java.util.concurrent.Executor { queued += it },
+        )
+        scope.launch { backend.send(tvId, request("op-a")) }
+        scope.launch { backend.send(tvId, request("op-b")) }
+        assertTrue(transport.offers.isEmpty())
+        queued.toList().forEach { it.run() }
+        assertEquals(listOf("request-2"), transport.offers.map { it.requestId })
+        assertTrue(transport.decisions.isEmpty())
+        assertEquals("op-b", backend.status.value.operationId)
+    }
+
+    @Test
+    fun full_effect_queue_fails_closed_without_hanging() {
+        val (backend, transport, _) = consenting(
+            effects = java.util.concurrent.Executor { throw java.util.concurrent.RejectedExecutionException() },
+        )
+        runBlocking { backend.send(tvId, request("op-full")) }
+        assertTrue(transport.offers.isEmpty())
+        assertTrue(backend.status.value.status is TvHandoffStatus.CantPlay)
     }
 }
