@@ -122,7 +122,7 @@ class TvLauncherTest {
                 }
                 navigateResult
             } ?: false
-            if (accepted) afterAccept?.invoke()
+            if (accepted) kotlinx.coroutines.runBlocking { afterAccept?.invoke() }
             return accepted
         }
     }

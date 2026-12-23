@@ -130,7 +130,7 @@ internal class TvLinkLaunchHost(
         onAccepted: () -> Unit,
     ): Boolean {
         if (mainSnapshot.kind != TvLaunchHostKind.MAIN) return false
-        session.withLive {
+        return session.withLive {
             val current = TvLink.currentLaunchHost() ?: return@withLive false
             if (current.host != ReceiverHost.MAIN) return@withLive false
             if (current.activity !== mainSnapshot.instance) return@withLive false
