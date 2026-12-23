@@ -16,7 +16,21 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+
+/** Prompt state owned by one exact TV live session/request identity. */
+internal data class TvLinkOwnedPrompt(
+    val requestId: String,
+    val prompt: BindingConsentPrompt,
+    val authenticatedPeerId: String,
+    val sessionToken: String,
+    val sessionGeneration: Long,
+) {
+    override fun toString(): String =
+        "TvLinkOwnedPrompt(role=${prompt.role}, requestPresent=${requestId.isNotBlank()}, " +
+            "sessionGeneration=$sessionGeneration)"
+}
 
 /**
  * Per-live-session TV consent host. Fresh session/profile/host/grant context is requested
@@ -39,11 +53,16 @@ internal class TvLinkConsentHost(
         clockMillis = clockMillis,
     )
     val state: StateFlow<ProfileBindingConsentUiState> = runtime.state
+    val consentState: StateFlow<ProfileBindingConsentUiState> = runtime.state
+    private val mutablePrompt = MutableStateFlow<TvLinkOwnedPrompt?>(null)
+    val prompt: StateFlow<TvLinkOwnedPrompt?> = mutablePrompt
     private var renderedRequestId: String? = null
     private var resumed = false
+    private var lastContext: ProfileBindingSessionContext? = null
 
     fun onOffer(offer: ProfileBindingOffer): Boolean {
         val context = contextProvider() ?: return false
+        lastContext = context
         val result = runtime.onOffer(offer, context)
         publish()
         return result
@@ -51,6 +70,7 @@ internal class TvLinkConsentHost(
 
     fun onPhoneDecision(decision: ProfileBindingDecision): Boolean {
         val context = contextProvider() ?: return false
+        lastContext = context
         val result = runtime.onPhoneDecision(decision, context)
         publish()
         return result
@@ -83,20 +103,37 @@ internal class TvLinkConsentHost(
     fun onTvOk(requestId: String): Boolean {
         if (!resumed || renderedRequestId != requestId) return false
         val context = contextProvider() ?: return false
+        lastContext = context
         val result = runtime.onTvOk(requestId, context)
         publish()
         return result
     }
 
+    /** Explicit TV OK/approve callback; only valid after rendered+RESUMED. */
+    fun onApprove(requestId: String): Boolean = onTvOk(requestId)
+
     fun onTvCancel(requestId: String): Boolean {
         val context = contextProvider() ?: return false
+        lastContext = context
         val result = runtime.onTvCancel(requestId, context)
         publish()
         return result
     }
 
+    /** Explicit TV Cancel callback. */
+    fun onCancel(requestId: String): Boolean = onTvCancel(requestId)
+
+    fun onPromptHidden(requestId: String? = renderedRequestId): Boolean {
+        if (requestId != null && renderedRequestId == requestId) renderedRequestId = null
+        val result = runtime.onTvPromptHidden(requestId)
+        publish()
+        return result
+    }
+
     fun onHostStateChanged(): Boolean {
-        val result = runtime.onLocalStateChanged(contextProvider())
+        val context = contextProvider()
+        lastContext = context
+        val result = runtime.onLocalStateChanged(context)
         publish()
         return result
     }
@@ -127,7 +164,21 @@ internal class TvLinkConsentHost(
     fun currentPrompt(): BindingConsentPrompt? = runtime.bindingConsentPrompt()
 
     private fun publish() {
-        onStateChanged(runtime.state.value)
+        val ui = runtime.state.value
+        val prompt = runtime.bindingConsentPrompt()
+        mutablePrompt.value = if (prompt != null && ui is ProfileBindingConsentUiState.Prompt) {
+            val context = lastContext
+            TvLinkOwnedPrompt(
+                requestId = prompt.requestId,
+                prompt = prompt,
+                authenticatedPeerId = context?.authenticatedPeerId.orEmpty(),
+                sessionToken = context?.sessionToken.orEmpty(),
+                sessionGeneration = context?.sessionGeneration ?: 0L,
+            )
+        } else {
+            null
+        }
+        onStateChanged(ui)
     }
 }
 
@@ -159,18 +210,30 @@ internal class TvLinkReceiverSessionPort(
 
     private val lock = Any()
     private val sessions = IdentityHashMap<ReceiverSessionTransport, SessionState>()
+    private val mutablePrompt = MutableStateFlow<TvLinkOwnedPrompt?>(null)
+    val prompt: StateFlow<TvLinkOwnedPrompt?> = mutablePrompt
+    @Volatile
+    private var activeState: SessionState? = null
 
     override fun onSessionOpened(session: ReceiverSessionTransport) {
+        var hostRef: TvLinkConsentHost? = null
         val host = TvLinkConsentHost(
             store = store,
             transport = session,
             contextProvider = { contextProvider(session) },
             clockMillis = clockMillis,
-            onStateChanged = { state -> onConsentState(session, state) },
+            onStateChanged = { state ->
+                mutablePrompt.value = hostRef?.prompt?.value
+                onConsentState(session, state)
+            },
         )
+        hostRef = host
         val handler = ReceiverHandoffHandler(launcher, playbackMapper)
         val state = SessionState(session, host, handler)
-        synchronized(lock) { sessions[session] = state }
+        synchronized(lock) {
+            sessions[session] = state
+            activeState = state
+        }
         state.ticker = scheduler.scheduleAtFixedRate(
             {
                 ioExecutor.execute {
@@ -189,8 +252,13 @@ internal class TvLinkReceiverSessionPort(
     }
 
     override fun onSessionClosed(session: ReceiverSessionTransport) {
-        val state = synchronized(lock) { sessions.remove(session) } ?: return
+        val state = synchronized(lock) {
+            val removed = sessions.remove(session)
+            if (activeState === removed) activeState = null
+            removed
+        } ?: return
         state.ticker?.cancel(false)
+        mutablePrompt.value = null
         ioExecutor.execute {
             try {
                 state.host.onSessionDisconnected()
@@ -199,6 +267,35 @@ internal class TvLinkReceiverSessionPort(
             }
         }
     }
+
+    private fun queue(action: (SessionState) -> Unit): Boolean {
+        val state = activeState ?: return false
+        return try {
+            ioExecutor.execute {
+                try {
+                    action(state)
+                } catch (_: Exception) {
+                    // Closed/stale session callbacks are ignored.
+                }
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** Queue UI callback onto the IO owner; never runs directly on UI thread. */
+    fun queuePromptRendered(requestId: String, resumed: Boolean): Boolean =
+        queue { state -> state.host.onPromptRendered(requestId, resumed).let { } }
+
+    fun queueApprove(requestId: String): Boolean =
+        queue { state -> state.host.onApprove(requestId).let { } }
+
+    fun queueCancel(requestId: String): Boolean =
+        queue { state -> state.host.onCancel(requestId).let { } }
+
+    fun queueHostStateChanged(): Boolean =
+        queue { state -> state.host.onHostStateChanged().let { } }
 
     override fun onPayload(session: ReceiverSessionTransport, payload: Any): Boolean {
         val state = synchronized(lock) { sessions[session] } ?: return false
