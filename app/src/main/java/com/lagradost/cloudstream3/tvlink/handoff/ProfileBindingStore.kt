@@ -115,6 +115,13 @@ class ProfileBindingStore(
         deleteLocked(authenticatedPeerId)
     }
 
+    /** Idempotent deletion for a user Forget operation; absent approval is already removed. */
+    fun forgetPeerDurably(authenticatedPeerId: String): Boolean = synchronized(lock) {
+        if (!ProfileBindingBounds.isValidText(authenticatedPeerId, ProfileBindingBounds.MAX_PEER_ID_BYTES)) false
+        else if (!bindings.containsKey(authenticatedPeerId)) true
+        else deleteLocked(authenticatedPeerId)
+    }
+
     /**
      * Revokes the stored binding when the caller's current local profile was
      * changed, deleted (null), or is now locked. Matching unlocked snapshot does

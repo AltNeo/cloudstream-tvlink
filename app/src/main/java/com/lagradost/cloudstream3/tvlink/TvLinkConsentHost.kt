@@ -180,6 +180,8 @@ internal class TvLinkReceiverSessionPort(
         }
     }
 
+    fun fencePeer(peerId: String) = core.fencePeer(peerId)
+
     fun onPeerForgotten(peerId: String) {
         core.fencePeer(peerId)
         submit {

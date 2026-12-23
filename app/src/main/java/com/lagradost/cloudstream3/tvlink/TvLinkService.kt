@@ -101,16 +101,20 @@ internal object TvLinkReceiverBridge {
     }
 
     /**
-     * TV role exact-peer Forget/revoke: trust delete triggers onSessionClose binding/session cleanup
-     * and actor peer fence; returns true only after persistence succeeds.
+     * Fence the exact peer, durably remove its approval, then remove trust.
+     * Approval failure preserves trust and reports failure; retries remain safe.
      */
     fun forgetPeer(peerId: String): Boolean {
         val current = state ?: return false
-        return try {
-            current.forgetPeer(peerId)
-        } catch (_: Throwable) {
-            false
-        }
+        val store = bindingStore ?: return false
+        return forgetTvPeer(peerId,
+            fence = { exactPeer ->
+                (sessionPort as? TvLinkReceiverSessionPort)?.fencePeer(exactPeer)
+                runtime?.onPeerForgotten(exactPeer)
+            },
+            forgetBinding = store::forgetPeerDurably,
+            forgetTrust = current::forgetPeer,
+        )
     }
 
     fun onPeerForgotten(peerId: String) {
