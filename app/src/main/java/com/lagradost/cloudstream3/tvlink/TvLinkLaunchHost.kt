@@ -73,7 +73,8 @@ interface TvLaunchHostPort {
     fun navigateOutcome(mainSnapshot: TvLaunchHostSnapshot, generator: RemoteLinkGenerator,
                         session: TvLaunchSession, onAccepted: () -> Unit): TvNavigationOutcome = try {
         if (navigateToPlayer(mainSnapshot, generator, session, onAccepted)) TvNavigationOutcome.ACCEPTED
-        else TvNavigationOutcome.NOT_RUN
+        // Legacy Boolean ports cannot prove whether navigation was already handed over.
+        else TvNavigationOutcome.UNKNOWN
     } catch (e: Throwable) { TvNavigationOutcome.UNKNOWN }
 }
 
