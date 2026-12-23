@@ -14,6 +14,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -105,8 +106,9 @@ class PhoneHandoffReducerTest {
                 inFlight = mapOf("phone-1" to pending(PhoneInFlight.Lookup))),
             fixture("ConsentingNewId", consent(c, PhoneConsentSubphase.NEW_REQUEST_ID, requestIdValue = null, deadline = null),
                 TvHandoffStatus.Sending("Living Room TV"), inFlight = mapOf("phone-1" to pending(PhoneInFlight.NewId(IdPurpose.CONSENT_REQUEST_ID)))),
-            fixture("ConsentingSendOffer", consent(c, PhoneConsentSubphase.SENDING_OFFER, deadline = null),
-                TvHandoffStatus.Sending("Living Room TV"), inFlight = mapOf("phone-1" to pending(PhoneInFlight.SendOffer))),
+            fixture("ConsentingSendOffer", consent(c, PhoneConsentSubphase.SENDING_OFFER, deadline = 61_000L)
+                .copy(offerIssuedAtMs = 1_000L), TvHandoffStatus.Sending("Living Room TV"),
+                inFlight = mapOf("phone-1" to pending(PhoneInFlight.SendOffer)), deadline = 61_000L),
             fixture("ConsentingWaitQuote", consent(c, PhoneConsentSubphase.WAIT_QUOTE),
                 TvHandoffStatus.Sending("Living Room TV"), deadline = 60_000L),
             fixture("ConsentingPromptAwaitAllow", consent(c, PhoneConsentSubphase.PROMPT, quoteValue = quote),
@@ -251,137 +253,22 @@ class PhoneHandoffReducerTest {
         return events
     }
 
-    private data class Exp(val phase: String? = null, val status: String? = null, val effects: List<String> = emptyList())
-    private val expected = HashMap<String, Exp>()
     private val fixtures = buildFixtures()
-    private fun exp(state: String, event: String, phase: String? = null, status: String? = null, vararg effects: String) {
-        expected["$state|$event"] = Exp(phase, status, effects.toList())
-    }
-
-    private fun buildExpected() {
-        val all = fixtures.map { it.name }
-        for (s in all) for (e in allEventNames) expected["$s|$e"] = Exp(null, null, listOf("SafeLog"))
-        // CtxSame never logs a drop.
-        for (s in all) exp(s, "CtxSame")
-        // Send paths.
-        val terminal = listOf("Idle", "Playing", "CantPlayHold", "CantPlayNoHold", "Cancelled")
-        val active = listOf("CheckBinding", "ConsentingNewId", "ConsentingSendOffer", "ConsentingWaitQuote",
-            "ConsentingPromptAwaitAllow", "ConsentingPromptWaitTv", "ConsentingPersist", "SendingNewId",
-            "SendingHandoff", "SendingWait")
-        for (s in terminal) {
-            exp(s, "SendValid", "CheckBinding", "Sending", "Lookup")
-            exp(s, "SendEmpty", "CantPlay:NO_LINKS:hold=false:can=false", "CantPlay:NO_LINKS:can=false")
-            exp(s, "SendDrops", "CantPlay:REQUIRES_PHONE:hold=false:can=false", "CantPlay:REQUIRES_PHONE:can=false")
-        }
-        for (s in active) for (e in listOf("SendValid", "SendEmpty", "SendDrops")) exp(s, e, null, null, "Notice:${HandoffText.ALREADY_SENDING}")
-        // Consent behavior.
-        val consentStates = fixtures.filter { it.state.phase is PhoneConsenting }.map { it.name }
-        for (s in consentStates) {
-            val p = fixtures.first { it.name == s }.state.phase as PhoneConsenting
-            val reqId = p.requestId
-            val cancelEff = if (reqId != null) arrayOf("Decision:false") else emptyArray()
-            exp(s, "CancelCurrent", "Cancelled", "Declined", *cancelEff)
-            if (p.subphase == PhoneConsentSubphase.PROMPT) {
-                if (!p.localApproved) exp(s, "AllowCurrent", null, "Sending", "Decision:true")
-                exp(s, "DecisionDeclined", "Cancelled", "Declined", "Decision:false")
-            }
-        }
-        exp("ConsentingSendOffer", "QuoteValid", "Consenting:PROMPT", "Sending")
-        exp("ConsentingWaitQuote", "QuoteValid", "Consenting:PROMPT", "Sending")
-        exp("ConsentingPromptWaitTv", "DecisionApproved", "Consenting:PERSISTING", "Sending", "Persist")
-        exp("ConsentingPromptAwaitAllow", "DecisionApproved")
-        // Sending statuses.
-        for (s in listOf("SendingHandoff", "SendingWait")) {
-            exp(s, "StatusReceived")
-            exp(s, "StatusStarted", "Playing", "Playing")
-            exp(s, "StatusRejected", "CantPlay:BUSY:hold=true:can=false".replace("hold=true:can=false", "hold=false:can=false"), "CantPlay:BUSY:can=false")
-        }
-        // Done paths.
-        exp("CheckBinding", "DoneCurrent", "Sending:NEW_HANDOFF_ID", "Sending", "NewId:HANDOFF_ID")
-        exp("ConsentingNewId", "DoneCurrent", "Consenting:SENDING_OFFER", "Sending", "Offer")
-        exp("ConsentingSendOffer", "DoneCurrent", "Consenting:WAIT_QUOTE", "Sending")
-        exp("ConsentingPersist", "DoneCurrent", "Sending:NEW_HANDOFF_ID", "Sending", "NewId:HANDOFF_ID")
-        exp("SendingNewId", "DoneCurrent", "Sending:SENDING_HANDOFF", "Sending", "Handoff")
-        exp("SendingHandoff", "DoneCurrent", "Sending:WAITING_STATUS", "Sending")
-        exp("CheckBinding", "DoneLookupNone", "Consenting:NEW_REQUEST_ID", "Sending", "NewId:CONSENT_REQUEST_ID")
-        exp("ConsentingPersist", "DonePersistFalse", "CantPlay:NOT_READY:hold=false:can=false", "CantPlay:NOT_READY:can=false", "Decision:false")
-        // Active failure / deadline current.
-        val pendingFixtures = fixtures.filter { it.pendingId != null }
-        for (f in pendingFixtures) {
-            if (f.name == "SendingHandoff") {
-                exp(f.name, "FailedCurrent", "CantPlay:DISCONNECTED:hold=true:can=true", "CantPlay:DISCONNECTED:can=true")
-                exp(f.name, "EffectDeadlineCurrent", "CantPlay:DISCONNECTED:hold=true:can=true", "CantPlay:DISCONNECTED:can=true")
-            } else {
-                exp(f.name, "FailedCurrent", "CantPlay:NOT_READY:hold=false:can=false", "CantPlay:NOT_READY:can=false")
-                exp(f.name, "EffectDeadlineCurrent", "CantPlay:NOT_READY:hold=false:can=false", "CantPlay:NOT_READY:can=false")
-            }
-        }
-        // Consenting deadlines.
-        for (s in listOf("ConsentingWaitQuote", "ConsentingPromptAwaitAllow", "ConsentingPromptWaitTv", "ConsentingPersist")) {
-            exp(s, "ConsentDeadline", "CantPlay:CONSENT_TIMEOUT:hold=false:can=false", "CantPlay:CONSENT_TIMEOUT:can=false", "Decision:false")
-        }
-        exp("SendingWait", "LaunchDeadline", "CantPlay:TIMEOUT:hold=false:can=false", "CantPlay:TIMEOUT:can=false")
-        // Dismiss/play here.
-        for (s in listOf("Playing", "CantPlayHold", "CantPlayNoHold", "Cancelled")) exp(s, "DismissCurrent", "Idle", "Idle")
-        exp("CantPlayHold", "PlayHereCurrent", "Idle", "Idle", "PlayLocal")
-        // Context changes.
-        for (s in all) exp(s, "CtxSame")
-        for (s in active) {
-            val reqId = (fixtures.first { it.name == s }.state.phase as? PhoneConsenting)?.requestId
-            val decline = if (reqId != null) "Decision:false" else null
-            val lockedEff = if (decline != null) arrayOf("Decision:false", "Revoke") else arrayOf("Revoke")
-            val switchEff = if (decline != null) arrayOf("Decision:false", "Revoke") else arrayOf("Revoke")
-            exp(s, "ProfileLocked", "CantPlay:PHONE_PROFILE_LOCKED:hold=false:can=false", "CantPlay:PHONE_PROFILE_LOCKED:can=false", *lockedEff)
-            exp(s, "ProfileSwitch", "CantPlay:PROFILE_MISMATCH:hold=false:can=false", "CantPlay:PROFILE_MISMATCH:can=false", *switchEff)
-            val disEff = if (decline != null) arrayOf("Decision:false") else emptyArray()
-            exp(s, "SessionClosed", "CantPlay:DISCONNECTED:hold=true:can=true", "CantPlay:DISCONNECTED:can=true", *disEff)
-            exp(s, "GrantLoss", "CantPlay:NOT_READY:hold=false:can=false", "CantPlay:NOT_READY:can=false")
-            exp(s, "Selector", "CantPlay:NOT_READY:hold=false:can=false", "CantPlay:NOT_READY:can=false")
-            exp(s, "Pause", "CantPlay:NOT_READY:hold=false:can=false", "CantPlay:NOT_READY:can=false")
-        }
-        exp("Idle", "ProfileLocked", "Idle", "Idle", "Revoke")
-        exp("Idle", "ProfileSwitch", "Idle", "Idle", "Revoke")
-        exp("Idle", "SessionClosed", "Idle", "Idle")
-        exp("Idle", "GrantLoss"); exp("Idle", "Selector"); exp("Idle", "Pause")
-        for (s in listOf("Playing", "Cancelled")) {
-            exp(s, "ProfileLocked", "Idle", "Idle", "Revoke")
-            exp(s, "ProfileSwitch", "Idle", "Idle", "Revoke")
-            exp(s, "SessionClosed", "Idle", "Idle")
-            exp(s, "GrantLoss", "Idle", "Idle")
-            exp(s, "Selector", "Idle", "Idle")
-            exp(s, "Pause", "Idle", "Idle")
-        }
-        for (s in listOf("CantPlayHold", "CantPlayNoHold")) {
-            exp(s, "ProfileLocked", "CantPlay:PHONE_PROFILE_LOCKED:hold=false:can=false", "CantPlay:PHONE_PROFILE_LOCKED:can=false", "Revoke")
-            exp(s, "ProfileSwitch", "CantPlay:PROFILE_MISMATCH:hold=false:can=false", "CantPlay:PROFILE_MISMATCH:can=false", "Revoke")
-            exp(s, "SessionClosed", if (s == "CantPlayHold") "CantPlay:DISCONNECTED:hold=true:can=true" else "CantPlay:DISCONNECTED:hold=false:can=true",
-                "CantPlay:DISCONNECTED:can=true")
-            exp(s, "GrantLoss", "CantPlay:NOT_READY:hold=false:can=false", "CantPlay:NOT_READY:can=false")
-            exp(s, "Selector", "CantPlay:NOT_READY:hold=false:can=false", "CantPlay:NOT_READY:can=false")
-            exp(s, "Pause", "CantPlay:NOT_READY:hold=false:can=false", "CantPlay:NOT_READY:can=false")
-        }
-    }
 
     @Test
-    fun matrix_explicit_expected_state_event_data_matches_all_pairs() {
-        buildExpected()
-        val names = fixtures.map { it.name }
-        val covered = names.flatMap { s -> allEventNames.map { e -> "$s|$e" } }.toSet()
-        assertEquals("missing expected cells", covered, expected.keys)
+    fun matrix_explicit_full_state_effect_cells_cover_every_pair() {
+        val cellTable = PHONE_MATRIX_CELLS
+        val states = fixtures.map { it.name }
+        val expectedKeys = states.flatMap { s -> allEventNames.map { e -> "$s|$e" } }.toSet()
+        assertEquals("expected map size", expectedKeys.size, cellTable.size)
+        assertEquals("expected keys", expectedKeys, cellTable.keys)
         for (f in fixtures) {
             val events = eventsFor(f)
+            assertEquals("events for ${f.name}", allEventNames.toSet(), events.map { it.first }.toSet())
             for ((name, event) in events) {
-                val e = expected["${f.name}|$name"] ?: error("missing cell ${f.name}|$name")
+                val expectedCell = cellTable["${f.name}|$name"] ?: error("missing explicit cell ${f.name}|$name")
                 val r = PhoneHandoffReducer.reduce(f.state, event)
-                val actualPhase = pTag(r.state.phase)
-                val actualStatus = sTag(r.state.status)
-                val actualEffects = r.effects.map(::eTag)
-                if (e.phase == null) assertEquals("${f.name}|$name phase", pTag(f.state.phase), actualPhase)
-                else assertEquals("${f.name}|$name phase", e.phase, actualPhase)
-                if (e.status == null) assertEquals("${f.name}|$name status", sTag(f.state.status), actualStatus)
-                else assertEquals("${f.name}|$name status", e.status, actualStatus)
-                assertEquals("${f.name}|$name effects", e.effects, actualEffects)
-                // Invariant checks supplement explicit cells.
+                assertEquals("full state+effects ${f.name}|$name", expectedCell, HandoffReducerSnapshots.phoneCell(r.state, r.effects))
                 assertEquals("unique effect ids ${f.name}|$name", r.effects.map { it.effectId }.distinct().size, r.effects.size)
                 assertTrue("bounds ${f.name}|$name", r.effects.all { it.boundUntil >= it.at })
                 assertTrue("seq ${f.name}|$name", r.state.effectSeq >= f.state.effectSeq)
@@ -409,11 +296,11 @@ class PhoneHandoffReducerTest {
         val consent = early.state.phase as PhoneConsenting
         assertEquals(PhoneConsentSubphase.PROMPT, consent.subphase)
         assertEquals(quote(), consent.quote)
-        assertEquals(62_000L, consent.consentDeadlineMs)
+        assertEquals(61_000L, consent.consentDeadlineMs)
         assertTrue(early.state.inFlight.isEmpty())
         val late = PhoneHandoffReducer.reduce(early.state, PhoneEffectDone("phone-1", origin, 1L, PhoneDone.OfferSent(5_000L), 5_000L))
         assertEquals(early.state.phase, late.state.phase)
-        assertEquals(62_000L, (late.state.phase as PhoneConsenting).consentDeadlineMs)
+        assertEquals(61_000L, (late.state.phase as PhoneConsenting).consentDeadlineMs)
         assertEquals(listOf("SafeLog"), late.effects.map(::eTag))
     }
 
@@ -535,4 +422,54 @@ class PhoneHandoffReducerTest {
         assertNotNull(newOp.actorOpId)
         assertFalse(r.state.inFlight.isEmpty())
     }
+    @Test
+    fun consent_deadline_starts_at_first_offer_issue_and_early_quote_preserves_it() {
+        val f = fixtures.first { it.name == "ConsentingNewId" }
+        val c = f.state.ctx!!
+        val origin = c.origin()
+        val issued = PhoneHandoffReducer.reduce(
+            f.state,
+            PhoneEffectDone("phone-1", origin, 1L, PhoneDone.Id(IdPurpose.CONSENT_REQUEST_ID, "req-new"), 1_000L),
+        )
+        val offer = issued.effects.single() as PhoneSendOffer
+        val cons = issued.state.phase as PhoneConsenting
+        assertEquals(PhoneConsentSubphase.SENDING_OFFER, cons.subphase)
+        assertEquals("req-new", cons.requestId)
+        assertEquals(1_000L, cons.offerIssuedAtMs)
+        assertNull(cons.offerSentAtMs)
+        assertEquals(61_000L, cons.consentDeadlineMs)
+        assertEquals(11_000L, offer.boundUntil)
+        val quoteAt1200 = PhoneWireQuote(origin, 1L, quote().copy(requestId = "req-new"), 1_200L)
+        val early = PhoneHandoffReducer.reduce(issued.state, quoteAt1200)
+        val earlyCons = early.state.phase as PhoneConsenting
+        assertEquals(PhoneConsentSubphase.PROMPT, earlyCons.subphase)
+        assertEquals(1_000L, earlyCons.offerIssuedAtMs)
+        assertNull(earlyCons.offerSentAtMs)
+        assertEquals(61_000L, earlyCons.consentDeadlineMs)
+        assertTrue(early.effects.isEmpty())
+        assertTrue(early.state.inFlight.isEmpty())
+        val lateDone = PhoneHandoffReducer.reduce(
+            early.state,
+            PhoneEffectDone(offer.effectId, origin, 1L, PhoneDone.OfferSent(1_500L), 1_500L),
+        )
+        assertEquals(earlyCons, lateDone.state.phase)
+        assertEquals(listOf("SafeLog"), lateDone.effects.map(::eTag))
+        // Normal order: actual sent event records sentAt but never resets the issued deadline.
+        val sent = PhoneHandoffReducer.reduce(
+            issued.state,
+            PhoneEffectDone(offer.effectId, origin, 1L, PhoneDone.OfferSent(1_500L), 1_500L),
+        )
+        val sentCons = sent.state.phase as PhoneConsenting
+        assertEquals(PhoneConsentSubphase.WAIT_QUOTE, sentCons.subphase)
+        assertEquals(1_000L, sentCons.offerIssuedAtMs)
+        assertEquals(1_500L, sentCons.offerSentAtMs)
+        assertEquals(61_000L, sentCons.consentDeadlineMs)
+        val lateDup = PhoneHandoffReducer.reduce(
+            sent.state,
+            PhoneEffectDone(offer.effectId, origin, 1L, PhoneDone.OfferSent(5_000L), 5_000L),
+        )
+        assertEquals(sentCons, lateDup.state.phase)
+        assertEquals(listOf("SafeLog"), lateDup.effects.map(::eTag))
+    }
+
 }

@@ -75,6 +75,8 @@ internal data class PhoneConsenting(
     val phoneDecision: ProfileBindingDecision? = null,
     val tvDecision: ProfileBindingDecision? = null,
     val consentDeadlineMs: Long? = null,
+    val offerIssuedAtMs: Long? = null,
+    val offerSentAtMs: Long? = null,
 ) : PhonePhase
 internal enum class PhoneSendStage { NEW_HANDOFF_ID, SENDING_HANDOFF, WAITING_STATUS }
 internal data class PhoneSending(
@@ -483,7 +485,12 @@ private class PhoneRun(initial: PhoneActorState) {
                         val eid = id()
                         add(PhoneSendOffer(eid, op.origin, op.actorOpId, offer, event.at, event.at + ACTOR_EFFECT_BOUND_MS),
                             PendingEffect<PhoneInFlight>(PhoneInFlight.SendOffer, event.at + ACTOR_EFFECT_BOUND_MS))
-                        st = st.copy(phase = phase.copy(subphase = PhoneConsentSubphase.SENDING_OFFER, requestId = done.id))
+                        st = st.copy(phase = phase.copy(
+                            subphase = PhoneConsentSubphase.SENDING_OFFER,
+                            requestId = done.id,
+                            offerIssuedAtMs = event.at,
+                            consentDeadlineMs = phase.consentDeadlineMs ?: (event.at + PROFILE_CONSENT_TIMEOUT_MS),
+                        ))
                     }
                     IdPurpose.HANDOFF_ID -> {
                         val phase = st.phase as? PhoneSending ?: return drop("phone-state-done", event.at)
@@ -500,8 +507,14 @@ private class PhoneRun(initial: PhoneActorState) {
                 val done = event.done as? PhoneDone.OfferSent ?: return drop("phone-kind-done", event.at)
                 val phase = st.phase as? PhoneConsenting ?: return drop("phone-state-done", event.at)
                 clear(event.effectId)
-                st = st.copy(phase = phase.copy(subphase = PhoneConsentSubphase.WAIT_QUOTE,
-                    consentDeadlineMs = phase.consentDeadlineMs ?: (done.sentAt + PROFILE_CONSENT_TIMEOUT_MS)))
+                st = st.copy(phase = phase.copy(
+                    subphase = PhoneConsentSubphase.WAIT_QUOTE,
+                    consentDeadlineMs = minOf(
+                        phase.consentDeadlineMs ?: Long.MAX_VALUE,
+                        done.sentAt + PROFILE_CONSENT_TIMEOUT_MS,
+                    ),
+                    offerSentAtMs = done.sentAt,
+                ))
             }
             PhoneInFlight.SendDecision -> {
                 if (event.done !is PhoneDone.DecisionSent) return drop("phone-kind-done", event.at)
@@ -634,8 +647,7 @@ private class PhoneRun(initial: PhoneActorState) {
                     val qOk = quote.bindingId.isNotBlank() && quote.tvAccountKeyIndex >= 0 && quote.tvProfileName.isNotBlank()
                     if (!qOk) return drop("phone-quote-invalid", event.at)
                     clear(sendPending.key)
-                    st = st.copy(phase = p.copy(subphase = PhoneConsentSubphase.PROMPT, quote = quote,
-                        consentDeadlineMs = p.consentDeadlineMs ?: (event.at + PROFILE_CONSENT_TIMEOUT_MS)))
+                    st = st.copy(phase = p.copy(subphase = PhoneConsentSubphase.PROMPT, quote = quote))
                 } else if (p.subphase == PhoneConsentSubphase.WAIT_QUOTE) {
                     st = st.copy(phase = p.copy(subphase = PhoneConsentSubphase.PROMPT, quote = event.quote))
                 } else return drop("phone-quote-late", event.at)
@@ -1512,9 +1524,13 @@ private class TvRun(initial: TvActorState) {
         val op = activeOp() ?: return drop("tv-stale-fail", event.at)
         if (event.origin != op.origin || event.actorOpId != op.actorOpId) return drop("tv-foreign-fail", event.at)
         if (phase is TvEnding) {
-            if (pending.kind is TvInFlight.Navigate || pending.kind is TvInFlight.InvalidateToken) {
+            val k = pending.kind
+            if (k is TvInFlight.Navigate) {
+                // Navigation effect failure before acceptance is a proven refusal; token invalidation failure is not WON.
                 failEnding(phase, event.at)
-            } else drop("tv-ending-fail", event.at)
+            } else {
+                drop("tv-ending-fail-deferred", event.at)
+            }
             return this
         }
         if (phase is TvLaunching && pending.kind is TvInFlight.Navigate) {
@@ -1549,6 +1565,10 @@ private class TvRun(initial: TvActorState) {
 
     private fun handleDeadline(event: TvEvent): TvRun {
         val op = activeOp() ?: return drop("tv-stale-timer", event.at)
+        if (st.phase is TvEnding && event is TvEffectDeadline) {
+            // Committed/ending navigation reconciles only on token WON or proven refusal; effect timers never fail it.
+            return drop("tv-ending-effect-deadline", event.at)
+        }
         when (event) {
             is TvConsentDeadline -> {
                 if (event.origin != op.origin || event.actorOpId != op.actorOpId) return drop("tv-foreign-timer", event.at)

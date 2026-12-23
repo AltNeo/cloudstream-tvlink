@@ -238,156 +238,23 @@ class TvHandoffReducerTest {
         return events
     }
 
-    private data class Exp(val phase: String? = null, val effects: List<String> = emptyList())
     private val fixtures = buildFixtures()
-    private val expected = HashMap<String, Exp>()
-    private fun exp(state: String, event: String, phase: String? = null, vararg effects: String) {
-        expected["$state|$event"] = Exp(phase, effects.toList())
-    }
-
-    private fun buildExpected() {
-        val names = fixtures.map { it.name }
-        for (s in names) for (e in allEventNames) expected["$s|$e"] = Exp(null, listOf("SafeLog"))
-        for (s in names) { exp(s, "CtxSame"); exp(s, "HostMain") }
-        // Idle.
-        exp("Idle", "OfferNew", "Consenting:NEW_BINDING_ID", "NewId:BINDING_ID")
-        exp("Idle", "HandoffNew", "Validating", "Lookup")
-        exp("Idle", "HandoffSecond", "Validating", "Lookup")
-        exp("Idle", "ProfileLocked", null, "Revoke")
-        exp("Idle", "ProfileSwitch", null, "Revoke")
-        for (e in listOf("SessionClosed", "GrantLoss", "Selector", "Pause")) exp("Idle", e)
-        // Validating.
-        exp("Validating", "OfferNew", null, "Decision:false")
-        exp("Validating", "HandoffSecond", null, "Status:REJECTED:busy")
-        exp("Validating", "DoneLookup", "Launching:cache=false:main=true:nav=false", "NewToken", "Status:RECEIVED:-", "Cache")
-        exp("Validating", "DoneLookupNone", "Idle", "Status:REJECTED:profile_mismatch", "Revoke")
-        exp("Validating", "FailedLookup", "Failed", "Status:REJECTED:not_ready")
-        exp("Validating", "DeadlineLookup", "Failed", "Status:REJECTED:not_ready")
-        exp("Validating", "ProfileLocked", "Failed", "Revoke", "Status:REJECTED:profile_locked")
-        exp("Validating", "ProfileSwitch", "Failed", "Revoke", "Status:REJECTED:profile_mismatch")
-        exp("Validating", "SessionClosed", "Failed")
-        for (e in listOf("GrantLoss", "Selector", "Pause")) exp("Validating", e, "Failed", "Status:REJECTED:not_ready")
-        // Consenting fixtures.
-        val consentStates = listOf("ConsentingNewBinding", "ConsentingSendQuote", "ConsentingAwaitDecisions", "ConsentingAwaitLocalOk", "ConsentingPersist")
-        for (s in consentStates) {
-            exp(s, "OfferNew", null, "Decision:false")
-            exp(s, "HandoffNew", null, "Status:REJECTED:busy")
-            exp(s, "HandoffSecond", null, "Status:REJECTED:busy")
-            exp(s, "Cancel", "Ended:DECLINED", "Decision:false")
-            exp(s, "DeadlineConsent", "Ended:CONSENT_TIMEOUT", "Decision:false")
-            exp(s, "ProfileLocked", "Ended:PROFILE_LOCKED", "Revoke", "Decision:false")
-            exp(s, "ProfileSwitch", "Ended:PROFILE_MISMATCH", "Revoke", "Decision:false")
-            exp(s, "SessionClosed", "Ended:DISCONNECTED", "Decision:false")
-            for (e in listOf("GrantLoss", "Selector", "Pause")) exp(s, e, "Ended:NOT_READY", "Decision:false")
-        }
-        for (s in listOf("ConsentingSendQuote", "ConsentingAwaitDecisions", "ConsentingAwaitLocalOk")) {
-            exp(s, "DecisionDeclined", "Ended:DECLINED", "Decision:false")
-        }
-        exp("ConsentingSendQuote", "DecisionApproved", "Consenting:AWAITING_DECISIONS")
-        exp("ConsentingAwaitDecisions", "DecisionApproved")
-        exp("ConsentingAwaitDecisions", "PromptVisible")
-        exp("ConsentingAwaitDecisions", "Ok")
-        exp("ConsentingAwaitLocalOk", "PromptVisible")
-        exp("ConsentingAwaitLocalOk", "Ok", "Consenting:PERSISTING", "Persist")
-        exp("ConsentingPersist", "DonePersistTrue", "AwaitHandoff", "Decision:true")
-        exp("ConsentingPersist", "DonePersistFalse", "Failed", "Decision:false")
-        exp("ConsentingNewBinding", "DoneNewId", "Consenting:SENDING_QUOTE", "Quote")
-        exp("ConsentingSendQuote", "DoneQuote", "Consenting:AWAITING_DECISIONS")
-        for ((s, e) in listOf("ConsentingNewBinding" to "FailedNewId", "ConsentingNewBinding" to "DeadlineNewId",
-            "ConsentingSendQuote" to "FailedQuote", "ConsentingSendQuote" to "DeadlineQuote",
-            "ConsentingPersist" to "FailedPersist", "ConsentingPersist" to "DeadlinePersist")) {
-            exp(s, e, "Failed", "Decision:false")
-        }
-        // AwaitHandoff.
-        exp("AwaitHandoff", "OfferNew", null, "Decision:false")
-        exp("AwaitHandoff", "HandoffNew", "Launching:cache=false:main=true:nav=false", "NewToken", "Status:RECEIVED:-", "Cache")
-        exp("AwaitHandoff", "HandoffSecond", null, "Status:REJECTED:busy")
-        exp("AwaitHandoff", "DeadlineConsent", "Ended:CONSENT_TIMEOUT")
-        exp("AwaitHandoff", "ProfileLocked", "Ended:PROFILE_LOCKED", "Revoke")
-        exp("AwaitHandoff", "ProfileSwitch", "Ended:PROFILE_MISMATCH", "Revoke")
-        exp("AwaitHandoff", "SessionClosed", "Ended:DISCONNECTED")
-        for (e in listOf("GrantLoss", "Selector", "Pause")) exp("AwaitHandoff", e, "Ended:NOT_READY")
-        // Launching fixtures.
-        val launchStates = listOf("LaunchingCaching", "LaunchingNavigate", "LaunchingSettings")
-        for (s in launchStates) {
-            exp(s, "OfferNew", null, "Decision:false")
-            exp(s, "HandoffSecond", null, "Status:REJECTED:busy")
-            exp(s, "DeadlineLaunch", "Ending:TIMEOUT:-", "InvalidateToken")
-            exp(s, "ProfileLocked", "Ending:PROFILE_LOCKED:-", "Revoke", "InvalidateToken")
-            exp(s, "ProfileSwitch", "Ending:PROFILE_MISMATCH:-", "Revoke", "InvalidateToken")
-            exp(s, "SessionClosed", "Ending:DISCONNECTED:-", "InvalidateToken")
-            for (e in listOf("GrantLoss", "Selector", "Pause")) exp(s, e, "Ending:PAUSE:-", "InvalidateToken")
-        }
-        exp("LaunchingCaching", "DoneCacheTrue", "Launching:cache=true:main=true:nav=true", "Navigate")
-        exp("LaunchingCaching", "DoneCacheFalse", "Ending:FAILURE:-", "InvalidateToken")
-        exp("LaunchingCaching", "FailedCache", "Ending:FAILURE:-", "InvalidateToken")
-        exp("LaunchingCaching", "DeadlineCache", "Ending:FAILURE:-", "InvalidateToken")
-        exp("LaunchingNavigate", "DoneNavAccepted", "Launched", "ClearNav:false", "Status:STARTED:-")
-        exp("LaunchingNavigate", "DoneNavRefused", "Failed", "ClearNav:true")
-        exp("LaunchingNavigate", "FailedNavigate", "Failed", "ClearNav:true")
-        exp("LaunchingNavigate", "DeadlineNavigate", "Failed", "ClearNav:true")
-        exp("LaunchingSettings", "DoneCacheTrue", "Launching:cache=true:main=false:nav=false")
-        exp("LaunchingSettings", "DoneCacheFalse", "Ending:FAILURE:-", "InvalidateToken")
-        exp("LaunchingSettings", "DoneTransition", "Launching:cache=false:main=true:nav=false")
-        exp("LaunchingSettings", "FailedCache", "Ending:FAILURE:-", "InvalidateToken")
-        exp("LaunchingSettings", "FailedTransition", "Ending:FAILURE:-", "InvalidateToken")
-        exp("LaunchingSettings", "DeadlineCache", "Ending:FAILURE:-", "InvalidateToken")
-        exp("LaunchingSettings", "DeadlineTransition", "Ending:FAILURE:-", "InvalidateToken")
-        // Ending fixtures.
-        exp("EndingInvalidating", "OfferNew", null, "Decision:false")
-        exp("EndingInvalidating", "HandoffSecond", null, "Status:REJECTED:busy")
-        exp("EndingInvalidating", "DoneTokensWon", "Failed", "ClearNav:true")
-        exp("EndingInvalidating", "DoneTokensNavigating", "Failed", "ClearNav:true")
-        exp("EndingInvalidating", "FailedInvalidate", "Failed", "ClearNav:true")
-        exp("EndingInvalidating", "DeadlineInvalidate", "Failed", "ClearNav:true")
-        exp("EndingNavigating", "OfferNew", null, "Decision:false")
-        exp("EndingNavigating", "HandoffSecond", null, "Status:REJECTED:busy")
-        exp("EndingNavigating", "DoneTokensWon", "Failed", "ClearNav:true")
-        exp("EndingNavigating", "DoneTokensNavigating", "Ending:TIMEOUT:NAVIGATING")
-        exp("EndingNavigating", "DoneNavAccepted", "Launched", "ClearNav:false", "Status:STARTED:-")
-        exp("EndingNavigating", "DoneNavRefused", "Failed", "ClearNav:true")
-        exp("EndingNavigating", "FailedNavigate", "Failed", "ClearNav:true")
-        exp("EndingNavigating", "FailedInvalidate", "Failed", "ClearNav:true")
-        exp("EndingNavigating", "DeadlineNavigate", "Failed", "ClearNav:true")
-        exp("EndingNavigating", "DeadlineInvalidate", "Failed", "ClearNav:true")
-        exp("EndingAwaitNav", "OfferNew", null, "Decision:false")
-        exp("EndingAwaitNav", "HandoffSecond", null, "Status:REJECTED:busy")
-        exp("EndingAwaitNav", "DoneNavAccepted", "Launched", "ClearNav:false", "Status:STARTED:-")
-        exp("EndingAwaitNav", "DoneNavRefused", "Failed", "ClearNav:true")
-        exp("EndingAwaitNav", "FailedNavigate", "Failed", "ClearNav:true")
-        exp("EndingAwaitNav", "DeadlineNavigate", "Failed", "ClearNav:true")
-        for (s in listOf("EndingInvalidating", "EndingNavigating", "EndingAwaitNav")) {
-            exp(s, "ProfileLocked", null, "Revoke")
-            exp(s, "ProfileSwitch", null, "Revoke")
-            for (e in listOf("SessionClosed", "GrantLoss", "Selector", "Pause")) exp(s, e)
-        }
-        // Terminal states new ops + context.
-        for (s in listOf("Launched", "Failed", "Ended")) {
-            exp(s, "OfferNew", "Consenting:NEW_BINDING_ID", "NewId:BINDING_ID")
-            exp(s, "HandoffNew", "Validating", "Lookup")
-            exp(s, "HandoffSecond", "Validating", "Lookup")
-            exp(s, "ProfileLocked", "Idle", "Revoke")
-            exp(s, "ProfileSwitch", "Idle", "Revoke")
-            for (e in listOf("SessionClosed", "GrantLoss", "Selector", "Pause")) exp(s, e, "Idle")
-        }
-    }
 
     @Test
-    fun matrix_explicit_expected_state_event_data_matches_all_pairs() {
-        buildExpected()
-        val names = fixtures.map { it.name }
-        val covered = names.flatMap { s -> allEventNames.map { e -> "$s|$e" } }.toSet()
-        assertEquals("missing expected cells", covered, expected.keys)
+    fun matrix_explicit_full_state_effect_cells_cover_every_pair() {
+        val cellTable = TV_MATRIX_CELLS
+        val states = fixtures.map { it.name }
+        val expectedKeys = states.flatMap { s -> allEventNames.map { e -> "$s|$e" } }.toSet()
+        assertEquals("expected map size", expectedKeys.size, cellTable.size)
+        assertEquals("expected keys", expectedKeys, cellTable.keys)
         for (f in fixtures) {
-            for ((name, event) in eventsFor(f)) {
-                val e = expected["${f.name}|$name"] ?: error("missing cell ${f.name}|$name")
+            val events = eventsFor(f)
+            assertEquals("events for ${f.name}", allEventNames.toSet(), events.map { it.first }.toSet())
+            for ((name, event) in events) {
+                val expectedCell = cellTable["${f.name}|$name"] ?: error("missing explicit cell ${f.name}|$name")
                 val r = TvHandoffReducer.reduce(f.state, event)
-                val actualPhase = pTag(r.state.phase)
-                val actualEffects = r.effects.map(::eTag)
-                if (e.phase == null) assertEquals("${f.name}|$name phase", pTag(f.state.phase), actualPhase)
-                else assertEquals("${f.name}|$name phase", e.phase, actualPhase)
-                assertEquals("${f.name}|$name effects", e.effects, actualEffects)
-                assertEquals("unique ids ${f.name}|$name", r.effects.map { it.effectId }.distinct().size, r.effects.size)
+                assertEquals("full state+effects ${f.name}|$name", expectedCell, HandoffReducerSnapshots.tvCell(r.state, r.effects))
+                assertEquals("unique effect ids ${f.name}|$name", r.effects.map { it.effectId }.distinct().size, r.effects.size)
                 assertTrue("bounds ${f.name}|$name", r.effects.all { it.boundUntil >= it.at })
                 assertTrue("seq ${f.name}|$name", r.state.effectSeq >= f.state.effectSeq)
             }
@@ -574,4 +441,91 @@ class TvHandoffReducerTest {
         assertNotNull((newOffer.state.phase as TvConsenting).op.actorOpId)
         assertNull((newOffer.state.phase as? TvAwaitHandoff))
     }
+    @Test
+    fun committed_navigation_deadline_while_navigating_reconciles_and_delayed_accept_wins() {
+        val f = fixtures.first { it.name == "LaunchingNavigate" }
+        val c = f.state.ctx!!
+        val origin = c.origin()
+        val ending = TvHandoffReducer.reduce(f.state, TvLaunchDeadline(origin, 1L, "handoff-1", 100_000L))
+        assertTrue(ending.state.phase is TvEnding)
+        val inv = ending.effects.single() as TvInvalidateToken
+        assertEquals("nav-1", inv.navRef)
+        // Effect timer during Ending never fails/clears committed navigation.
+        val deadline = TvHandoffReducer.reduce(ending.state, TvEffectDeadline("tv-1", origin, 1L, 20_000L))
+        assertEquals(ending.state.phase, deadline.state.phase)
+        assertEquals(listOf("SafeLog"), deadline.effects.map(::eTag))
+        val navigating = TvHandoffReducer.reduce(
+            ending.state,
+            TvEffectDone(inv.effectId, origin, 1L, TvDone.TokensInvalidated("nav-1", TokenInvalidationOutcome.NAVIGATING), 20_001L),
+        )
+        val navPhase = navigating.state.phase as TvEnding
+        assertEquals(TokenInvalidationOutcome.NAVIGATING, navPhase.outcome)
+        assertTrue(navigating.state.inFlight.containsKey("tv-1"))
+        assertFalse(navigating.state.inFlight.containsKey(inv.effectId))
+        val deadlineWhileNavigating = TvHandoffReducer.reduce(navigating.state, TvEffectDeadline("tv-1", origin, 1L, 20_002L))
+        assertEquals(navigating.state.phase, deadlineWhileNavigating.state.phase)
+        assertEquals(listOf("SafeLog"), deadlineWhileNavigating.effects.map(::eTag))
+        val accepted = TvHandoffReducer.reduce(
+            navigating.state,
+            TvEffectDone("tv-1", origin, 1L, TvDone.NavigateAccepted("nav-1"), 20_003L),
+        )
+        assertTrue(accepted.state.phase is TvLaunched)
+        val clearAccepted = accepted.effects.filterIsInstance<TvClearNavToken>().single()
+        assertFalse(clearAccepted.discardTemporaryGenerator)
+        assertTrue(accepted.effects.any { it is TvSendStatus && it.status.state == HandoffState.STARTED })
+        assertTrue(accepted.state.inFlight.isEmpty())
+        // Accepted registration is never cleared/failed by late callbacks/deadlines.
+        for (late in listOf(
+            TvEffectFailed("tv-1", origin, 1L, "E", 20_004L),
+            TvEffectDeadline("tv-1", origin, 1L, 20_005L),
+            TvEffectDone("tv-1", origin, 1L, TvDone.NavigateRefused("nav-1"), 20_006L),
+        )) {
+            val r = TvHandoffReducer.reduce(accepted.state, late)
+            assertEquals(accepted.state.phase, r.state.phase)
+            assertEquals(listOf("SafeLog"), r.effects.map(::eTag))
+        }
+        // NavigateAccepted wins even while token invalidation is still pending; late WON is ignored.
+        val acceptedBeforeToken = TvHandoffReducer.reduce(
+            ending.state,
+            TvEffectDone("tv-1", origin, 1L, TvDone.NavigateAccepted("nav-1"), 20_001L),
+        )
+        assertTrue(acceptedBeforeToken.state.phase is TvLaunched)
+        assertEquals(1, acceptedBeforeToken.effects.count { it is TvClearNavToken && !it.discardTemporaryGenerator })
+        val lateWon = TvHandoffReducer.reduce(
+            acceptedBeforeToken.state,
+            TvEffectDone(inv.effectId, origin, 1L, TvDone.TokensInvalidated("nav-1", TokenInvalidationOutcome.WON), 20_002L),
+        )
+        assertEquals(acceptedBeforeToken.state.phase, lateWon.state.phase)
+        assertEquals(listOf("SafeLog"), lateWon.effects.map(::eTag))
+        // Failure only after invalidation WON.
+        val won = TvHandoffReducer.reduce(
+            ending.state,
+            TvEffectDone(inv.effectId, origin, 1L, TvDone.TokensInvalidated("nav-1", TokenInvalidationOutcome.WON), 20_001L),
+        )
+        assertTrue(won.state.phase is TvFailed)
+        val wonClear = won.effects.filterIsInstance<TvClearNavToken>().single()
+        assertTrue(wonClear.discardTemporaryGenerator)
+        assertTrue(won.state.inFlight.isEmpty())
+        val afterWonAccepted = TvHandoffReducer.reduce(
+            won.state,
+            TvEffectDone("tv-1", origin, 1L, TvDone.NavigateAccepted("nav-1"), 20_002L),
+        )
+        assertEquals(won.state.phase, afterWonAccepted.state.phase)
+        assertEquals(listOf("SafeLog"), afterWonAccepted.effects.map(::eTag))
+        // Proven refusal terminalizes immediately once.
+        val refused = TvHandoffReducer.reduce(
+            ending.state,
+            TvEffectDone("tv-1", origin, 1L, TvDone.NavigateRefused("nav-1"), 20_001L),
+        )
+        assertTrue(refused.state.phase is TvFailed)
+        assertEquals(1, refused.effects.count { it is TvClearNavToken && it.discardTemporaryGenerator })
+        assertTrue(refused.state.inFlight.isEmpty())
+        val afterRefusedWon = TvHandoffReducer.reduce(
+            refused.state,
+            TvEffectDone(inv.effectId, origin, 1L, TvDone.TokensInvalidated("nav-1", TokenInvalidationOutcome.NAVIGATING), 20_002L),
+        )
+        assertEquals(refused.state.phase, afterRefusedWon.state.phase)
+        assertEquals(listOf("SafeLog"), afterRefusedWon.effects.map(::eTag))
+    }
+
 }
