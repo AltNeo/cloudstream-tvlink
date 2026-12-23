@@ -1,8 +1,13 @@
 package com.lagradost.cloudstream3.tvlink.handoff
 
+import com.lagradost.cloudstream3.lanlink.wire.Handoff
+import com.lagradost.cloudstream3.lanlink.wire.HandoffLimits
 import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingQuote
+import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingRef
+import com.lagradost.cloudstream3.lanlink.wire.WireCodec
+import com.lagradost.cloudstream3.lanlink.wire.WireFormatException
 import com.lagradost.cloudstream3.tvlink.BindingConsentPrompt
 import com.lagradost.cloudstream3.tvlink.ProfileBindingConsentUiState
 import com.lagradost.cloudstream3.tvlink.ProfileConsentRole
@@ -85,11 +90,13 @@ internal class TvLinkPhoneHandoff(
     override suspend fun send(peerId: String, request: SendToTvRequest) {
         val operationId = request.operationId
         val tvName = mutableTargets.value.firstOrNull { it.peerId == peerId }?.name ?: "TV"
+        // Claim/invalidate synchronously before any async header-cache or mapper I/O.
+        val operationToken = coordinator.begin(operationId)
         withContext(ioDispatcher) {
             currentCoroutineContext().ensureActive()
             if (!isSendable(peerId)) {
-                coordinator.begin(operationId)
                 coordinator.reject(
+                    operationToken = operationToken,
                     operationId = operationId,
                     tvName = tvName,
                     failure = HandoffFailure.DISCONNECTED,
@@ -107,8 +114,12 @@ internal class TvLinkPhoneHandoff(
                 null
             }
             if (cachedHeader == null || cachedHeader.id != parentId) {
-                coordinator.begin(operationId)
-                coordinator.reject(operationId, tvName, HandoffFailure.NO_LINKS)
+                coordinator.reject(
+                    operationToken = operationToken,
+                    operationId = operationId,
+                    tvName = tvName,
+                    failure = HandoffFailure.NO_LINKS,
+                )
                 return@withContext
             }
 
@@ -123,8 +134,12 @@ internal class TvLinkPhoneHandoff(
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
-                coordinator.begin(operationId)
-                coordinator.reject(operationId, tvName, HandoffFailure.UNSUPPORTED)
+                coordinator.reject(
+                    operationToken = operationToken,
+                    operationId = operationId,
+                    tvName = tvName,
+                    failure = HandoffFailure.UNSUPPORTED,
+                )
                 return@withContext
             }
 
@@ -137,24 +152,75 @@ internal class TvLinkPhoneHandoff(
                         mapped.hasOverflow -> HandoffFailure.UNSUPPORTED
                     else -> HandoffFailure.NO_LINKS
                 }
-                coordinator.begin(operationId)
-                coordinator.reject(operationId, tvName, failure)
+                coordinator.reject(
+                    operationToken = operationToken,
+                    operationId = operationId,
+                    tvName = tvName,
+                    failure = failure,
+                )
                 return@withContext
             }
             if (mapped.hasOverflow) {
-                coordinator.begin(operationId)
-                coordinator.reject(operationId, tvName, HandoffFailure.UNSUPPORTED)
+                coordinator.reject(
+                    operationToken = operationToken,
+                    operationId = operationId,
+                    tvName = tvName,
+                    failure = HandoffFailure.UNSUPPORTED,
+                )
+                return@withContext
+            }
+            if (!fitsWireBudget(mapped)) {
+                coordinator.reject(
+                    operationToken = operationToken,
+                    operationId = operationId,
+                    tvName = tvName,
+                    failure = HandoffFailure.UNSUPPORTED,
+                )
                 return@withContext
             }
 
             currentCoroutineContext().ensureActive()
             coordinator.send(
+                operationToken = operationToken,
                 operationId = operationId,
                 peerId = peerId,
                 tvName = tvName,
                 mapped = mapped,
                 startPositionMs = mapped.episode.position,
             )
+        }
+    }
+
+    /**
+     * Early pure preflight before any consent offer/prompt/store mutation. Uses fixed valid
+     * placeholder ids/numeric widths so it is conservative; placeholder is never sent/persisted.
+     * The final actual-ref encode guard in [HandoffCoordinator] still runs before transport send.
+     */
+    private fun fitsWireBudget(mapped: MappedHandoff): Boolean {
+        val placeholder = Handoff(
+            id = "a".repeat(HandoffLimits.MAX_ID_UTF8_BYTES),
+            leaseGen = Long.MAX_VALUE,
+            profile = ProfileBindingRef(
+                peerId = "a".repeat(HandoffLimits.MAX_PEER_ID_UTF8_BYTES),
+                phoneAccountKeyIndex = Int.MAX_VALUE,
+                tvAccountKeyIndex = Int.MAX_VALUE,
+                bindingId = "0".repeat(HandoffLimits.BINDING_ID_HEX_CHARS),
+            ),
+            header = mapped.header,
+            episode = mapped.episode,
+            siblings = null,
+            links = mapped.links,
+            subs = mapped.subs,
+            preferredLink = mapped.preferredLink,
+            startPositionMs = Long.MAX_VALUE,
+        )
+        return try {
+            WireCodec.encode(WireCodec.handoffEnvelope(placeholder, sequence = 0L))
+            true
+        } catch (_: WireFormatException) {
+            false
+        } catch (_: IllegalArgumentException) {
+            false
         }
     }
 

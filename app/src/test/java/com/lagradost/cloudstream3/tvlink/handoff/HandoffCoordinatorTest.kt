@@ -20,6 +20,9 @@ import com.lagradost.cloudstream3.utils.newDrmExtractorLink
 import java.io.File
 import java.nio.file.Files
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -436,7 +439,10 @@ class HandoffCoordinatorTest {
         runBlocking {
             backend.send(tvId, request("op-partial", links = listOf(healthy, credential)))
         }
-        assertEquals(listOf("https://media.example/healthy.mp4"), transport.handoffs.single().links.map { it.url })
+        assertEquals(
+            listOf("https://media.example/healthy.mp4"),
+            transport.handoffs.single().links.map { (it as com.lagradost.cloudstream3.lanlink.wire.WireLink.Direct).url },
+        )
         val partial = backend.status.value
         assertEquals(
             TvHandoffStatus.Sending("Living Room TV", drops = listOf(DroppedSource("CredSource", 1))),
@@ -526,11 +532,6 @@ class HandoffCoordinatorTest {
 
     @Test
     fun coordinator_rejects_final_handoff_over_60k_budget_before_transport() {
-        val store = newStore()
-        seedBinding(store)
-        val transport = FakeTransport()
-        val sessionPort = FakeSessionPort(session())
-        val backend = backend(store, transport, sessionPort, FakeHeaderCache())
         val headers = LinkedHashMap<String, String>()
         headers["User-Agent"] = "PlaceholderUA/1.0"
         for (index in 0 until 19) headers["X-H$index"] = "v".repeat(300)
@@ -542,6 +543,13 @@ class HandoffCoordinatorTest {
                 headers = headers,
             )
         }
+
+        // Existing binding: final actual-ref encode guard also rejects before transport.
+        val store = newStore()
+        seedBinding(store)
+        val transport = FakeTransport()
+        val sessionPort = FakeSessionPort(session())
+        val backend = backend(store, transport, sessionPort, FakeHeaderCache())
         runBlocking { backend.send(tvId, request("op-oversize", links = links)) }
         assertEquals(
             TvHandoffUpdate(
@@ -553,5 +561,76 @@ class HandoffCoordinatorTest {
         assertEquals("This link can't play on TV", HandoffText.reason(HandoffFailure.UNSUPPORTED))
         assertTrue(transport.handoffs.isEmpty())
         assertTrue(transport.offers.isEmpty())
+
+        // No existing binding: early pure preflight rejects without Offer/Quote/prompt/store effects.
+        val emptyStore = newStore()
+        val earlyTransport = FakeTransport()
+        val earlyBackend = backend(emptyStore, earlyTransport, sessionPort, FakeHeaderCache())
+        runBlocking { earlyBackend.send(tvId, request("op-oversize-no-binding", links = links)) }
+        assertEquals(
+            TvHandoffUpdate(
+                "op-oversize-no-binding",
+                TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.UNSUPPORTED),
+            ),
+            earlyBackend.status.value,
+        )
+        assertTrue(earlyTransport.offers.isEmpty())
+        assertTrue(earlyTransport.quotes.isEmpty())
+        assertTrue(earlyTransport.decisions.isEmpty())
+        assertTrue(earlyTransport.handoffs.isEmpty())
+        assertEquals(ProfileBindingConsentUiState.Idle, earlyBackend.consentState.value)
+        assertNull(earlyBackend.bindingConsentPrompt())
+        assertNull(emptyStore.bindingFor(tvId))
+    }
+
+    @Test
+    fun coordinator_newer_claim_survives_noncooperative_older_io() {
+        val store = newStore()
+        seedBinding(store)
+        val transport = FakeTransport()
+        val sessionPort = FakeSessionPort(session())
+        val enteredOldRead = CountDownLatch(1)
+        val releaseOldRead = CountDownLatch(1)
+        val reads = AtomicInteger(0)
+        val cached = header()
+        val blockingCache = object : HeaderCachePort {
+            override fun write(id: String, header: DownloadObjects.DownloadHeaderCached) = Unit
+            override fun read(id: String): DownloadObjects.DownloadHeaderCached? {
+                if (reads.incrementAndGet() == 1) {
+                    enteredOldRead.countDown()
+                    releaseOldRead.await(5, TimeUnit.SECONDS)
+                }
+                return cached
+            }
+        }
+        val backend = TvLinkPhoneHandoff(
+            sessionPort = sessionPort,
+            transport = transport,
+            headerCache = blockingCache,
+            capabilities = ProviderCapabilityLookup { ProviderCapabilities() },
+            bindingStore = store,
+            clockMillis = { 1_000L },
+            newConsentRequestId = counting("request"),
+            newHandoffId = counting("handoff"),
+            ioDispatcher = Dispatchers.IO,
+        )
+        backend.updateTargets(listOf(TvTarget(tvId, "Living Room TV", ready = true, playGranted = true)))
+
+        val oldJob = scope.launch { backend.send(tvId, request("op-old-slow")) }
+        assertTrue(enteredOldRead.await(5, TimeUnit.SECONDS))
+        val newJob = scope.launch { backend.send(tvId, request("op-new-fast")) }
+        runBlocking { newJob.join() }
+        assertEquals(1, transport.handoffs.size)
+        assertEquals("op-new-fast", backend.status.value.operationId)
+        assertTrue(backend.status.value.status is TvHandoffStatus.Sending)
+
+        releaseOldRead.countDown()
+        runBlocking { oldJob.join() }
+        assertEquals(1, transport.handoffs.size)
+        assertEquals("op-new-fast", backend.status.value.operationId)
+        assertTrue(backend.status.value.status is TvHandoffStatus.Sending)
+        assertTrue(backend.onHandoffStatus(HandoffStatus(transport.handoffs.single().id, HandoffState.STARTED), sessionPort.session))
+        assertEquals("op-new-fast", backend.status.value.operationId)
+        assertTrue(backend.status.value.status is TvHandoffStatus.Playing)
     }
 }
