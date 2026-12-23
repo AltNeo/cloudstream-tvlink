@@ -873,4 +873,91 @@ class PhoneHandoffReducerTest {
         assertTrue(state.inFlight.isEmpty())
     }
 
+    @Test
+    fun stale_old_session_close_while_connecting_preserves_deadline_and_resumes_same_operation() {
+        val oldCtx = ctx(instance = 1L)
+        val initial = PhoneActorState(ctx = oldCtx, nextOperationId = 5L)
+        val sendReq = request("op-connecting-close")
+        val send = PhoneHandoffReducer.reduce(
+            initial,
+            PhoneSend(
+                request = sendReq,
+                tvName = "Living Room TV",
+                peerId = tvId,
+                targetReady = false,
+                targetPaired = true,
+                origin = oldCtx.origin(),
+                actorOpId = 0L,
+                at = 1_000L,
+            ),
+        )
+        val connecting = send.state.phase as PhoneConnecting
+        val connState = send.state
+        val connOp = connecting.op
+        assertEquals(11_000L, connecting.connectDeadlineMs)
+        assertEquals(sendReq.operationId, connOp.uiOperationId)
+        val attempt = send.effects.single() as PhoneConnectAttempt
+        assertEquals(11_000L, attempt.deadlineMs)
+        assertTrue(send.state.inFlight.isEmpty())
+
+        // Old-session close queued after new Connecting (old origin, active op id stamped at enqueue):
+        // must not kill the connecting operation or clear its original absolute deadline/in-flight.
+        val staleClose = PhoneHandoffReducer.reduce(
+            connState,
+            PhoneSessionClosed(oldCtx.origin(), connOp.actorOpId, 11_500L),
+        )
+        assertTrue(staleClose.state.phase is PhoneConnecting)
+        val preserved = staleClose.state.phase as PhoneConnecting
+        assertEquals(connOp, preserved.op)
+        assertEquals(connecting.connectDeadlineMs, preserved.connectDeadlineMs)
+        assertEquals(connState.inFlight, staleClose.state.inFlight)
+        assertEquals(connState.status, staleClose.state.status)
+
+        // Fresh session context starts the SAME operation (same actor op id) on the new origin.
+        val freshCtx = ctx(instance = 2L)
+        val fresh = PhoneHandoffReducer.reduce(
+            staleClose.state,
+            PhoneContextChanged(freshCtx, oldCtx.origin(), 10_000L, connOp.actorOpId),
+        )
+        val check = fresh.state.phase as PhoneCheckBinding
+        assertEquals(connOp.actorOpId, check.op.actorOpId)
+        assertEquals(sendReq.operationId, check.op.uiOperationId)
+        assertEquals(freshCtx.origin(), check.op.origin)
+        val lookup = fresh.effects.single() as PhoneLookupBinding
+        assertEquals(connOp.actorOpId, lookup.actorOpId)
+        assertEquals(freshCtx.origin(), lookup.origin)
+        assertTrue(fresh.state.inFlight.containsKey(lookup.effectId))
+
+        val lookupDone = PhoneHandoffReducer.reduce(
+            fresh.state,
+            PhoneEffectDone(lookup.effectId, freshCtx.origin(), connOp.actorOpId, PhoneDone.Lookup(binding()), 10_001L),
+        )
+        val newId = lookupDone.effects.single() as PhoneNewId
+        assertEquals(connOp.actorOpId, newId.actorOpId)
+        assertEquals(IdPurpose.HANDOFF_ID, newId.purpose)
+        val newIdDone = PhoneHandoffReducer.reduce(
+            lookupDone.state,
+            PhoneEffectDone(newId.effectId, freshCtx.origin(), connOp.actorOpId,
+                PhoneDone.Id(IdPurpose.HANDOFF_ID, "handoff-1"), 10_002L),
+        )
+        val sendHandoff = newIdDone.effects.single() as PhoneSendHandoff
+        assertEquals(connOp.actorOpId, sendHandoff.actorOpId)
+        val handoffDone = PhoneHandoffReducer.reduce(
+            newIdDone.state,
+            PhoneEffectDone(sendHandoff.effectId, freshCtx.origin(), connOp.actorOpId,
+                PhoneDone.HandoffSent("handoff-1", 10_003L), 10_003L),
+        )
+        val playing = PhoneHandoffReducer.reduce(
+            handoffDone.state,
+            PhoneWireStatus(freshCtx.origin(), connOp.actorOpId,
+                HandoffStatus("handoff-1", HandoffState.STARTED), 10_004L),
+        )
+        val playingOp = playing.state.phase as PhonePlaying
+        assertEquals(connOp.actorOpId, playingOp.op.actorOpId)
+        assertEquals(sendReq.operationId, playingOp.op.uiOperationId)
+        assertEquals(freshCtx.origin(), playingOp.op.origin)
+        assertTrue(playing.state.status is TvHandoffStatus.Playing)
+    }
+
+
 }

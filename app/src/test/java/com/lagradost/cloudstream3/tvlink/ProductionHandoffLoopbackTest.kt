@@ -333,6 +333,10 @@ class ProductionHandoffLoopbackTest {
                 id = 2001,
             )
             phoneCache.entries["2001"] = HeaderCacheWriter.toDownloadHeaderCached(header, 1L)
+            val reconnectFreshSessionEntered = java.util.concurrent.CountDownLatch(1)
+            val releaseReconnectFreshSession = java.util.concurrent.CountDownLatch(1)
+            val reconnectGateArmed = java.util.concurrent.atomic.AtomicBoolean(false)
+            val reconnectGateUsed = java.util.concurrent.atomic.AtomicBoolean(false)
             val wiring = createProductionPhoneHandoff(
                 runtime = phoneRuntime,
                 state = phoneObserved,
@@ -341,6 +345,12 @@ class ProductionHandoffLoopbackTest {
                 capabilities = ProviderCapabilityLookup { ProviderCapabilities() },
                 scope = scope,
                 contextForTarget = { target ->
+                    if (reconnectGateArmed.get() &&
+                        reconnectGateUsed.compareAndSet(false, true)
+                    ) {
+                        reconnectFreshSessionEntered.countDown()
+                        releaseReconnectFreshSession.await(5, TimeUnit.SECONDS)
+                    }
                     ProfileBindingSessionContext(
                         authenticatedPeerId = target.peerId,
                         localDeviceId = phoneDeviceId,
@@ -475,6 +485,7 @@ class ProductionHandoffLoopbackTest {
                 directReadEntered.countDown()
                 releaseDirectRead.await(5, TimeUnit.SECONDS)
             }
+            reconnectGateArmed.set(true)
             val direct = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-e2e-direct")
             val directJob = scope.launch { wiring.backend.send(tvDeviceId, direct) }
             try {
@@ -490,7 +501,24 @@ class ProductionHandoffLoopbackTest {
                 releaseDirectRead.countDown()
                 phoneCache.onRead = null
             }
+            // Runtime reconnect publishes a live target; gate context publication while actor is Connecting.
+            assertTrue(
+                "fresh live target reached wiring context gate",
+                reconnectFreshSessionEntered.await(5, TimeUnit.SECONDS),
+            )
+            try {
+                val beforeOldClose = wiring.backend.status.value
+                assertEquals("op-e2e-direct", beforeOldClose.operationId)
+                assertTrue("actor is Connecting before fresh session publish", beforeOldClose.status is TvHandoffStatus.Sending)
+                // Old session-close event queued after new Connecting, before fresh live session is published.
+                wiring.backend.onSessionDisconnected()
+                // Fresh session publication follows in mailbox order; operation id must not change.
+                assertEquals("op-e2e-direct", wiring.backend.status.value.operationId)
+            } finally {
+                releaseReconnectFreshSession.countDown()
+            }
             awaitStatus(wiring.backend, "op-e2e-direct") { it is TvHandoffStatus.Playing }
+            assertEquals("op-e2e-direct", wiring.backend.status.value.operationId)
             assertTrue("TV must launch direct Handoff after automatic reconnect", tvHost.navigations.get() >= 3)
             directJob.join()
             assertProductionChooserShows(wiring, tvDeviceId, episode)
