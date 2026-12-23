@@ -10,3 +10,6 @@
 - **TV per-phone revoke.** Deferred.
 - **Scanner device checks.** NOT TESTED: actual phone camera scan, scanner open and cancel, download module flow, and API 23 scanner device. The emulator covers only the plain unavailable path.
 - **No exported deeplink.** Retained by decision; the obsolete camera-optional note is removed.
+- **P1.2 validation blocker (Director escalation).** `Referer`/`Origin` header matching is case-sensitive and userinfo in link, audio and subtitle URLs is not rejected. Two attempts exhausted on `tvlink/t02-validation`. Needs a decision before any third attempt.
+- **P1.4 profile binding fail-closed failures.** Two `ProfileBindingStoreTest` cases fail (pending-marker and stale-tombstone). Routed to author for correction.
+- **P1 URL and header policy.** Full host-scoped policy not implemented. Credential headers fail closed per link and subtitle until an approved H1–H6 hook exists.
