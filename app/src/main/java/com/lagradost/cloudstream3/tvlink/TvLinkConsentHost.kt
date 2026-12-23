@@ -61,6 +61,7 @@ import com.lagradost.cloudstream3.tvlink.handoff.TvAwaitHandoff
 import com.lagradost.cloudstream3.tvlink.handoff.IdPurpose
 import com.lagradost.cloudstream3.tvlink.handoff.TvCacheWrite
 import com.lagradost.cloudstream3.tvlink.handoff.TvRevokeBinding
+import com.lagradost.cloudstream3.tvlink.handoff.TvResumePositionWriter
 import com.lagradost.cloudstream3.tvlink.handoff.TvPersistBinding
 import com.lagradost.cloudstream3.tvlink.tvConsentProjection
 import java.util.IdentityHashMap
@@ -150,6 +151,7 @@ internal class TvLinkReceiverSessionPort(
         Thread(r, "tvlink-actor-timer").apply { isDaemon = true }
     },
     private val hostKindProvider: (ReceiverSessionTransport) -> TvHostKind? = { null },
+    private val resumePositionWriter: TvResumePositionWriter = TvResumePositionWriter(),
 ) : ReceiverSessionPort, AutoCloseable {
     private val core = HandoffActorCore("tv")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -540,7 +542,8 @@ internal class TvLinkReceiverSessionPort(
             block = { lease ->
                 val session = sessionById[effect.origin.sessionInstanceId] ?: error("ClosedSession")
                 val mapped = mappedByHandoff[effect.handoff.id] ?: error("MissingCache")
-                kotlinx.coroutines.withContext(mainDispatcher) {
+                data class NavPlan(val snapshot: TvLaunchHostSnapshot, val token: ActorNavToken)
+                val plan = kotlinx.coroutines.withContext(mainDispatcher) {
                     val snapshot = launcher.actorHostPort.captureSnapshot(effect.origin.peerId)
                     val token = tokens[effect.navRef]
                     if (snapshot == null || snapshot.kind != TvLaunchHostKind.MAIN || snapshot.authorization == null ||
@@ -548,11 +551,27 @@ internal class TvLinkReceiverSessionPort(
                         expectedProfile == null || snapshot.profile != expectedProfile || snapshot.profile?.locked != false ||
                         snapshot.profile?.accountKeyIndex != effect.handoff.profile.tvAccountKeyIndex ||
                         !session.isLive() || !session.authorizePlay() || !core.isCurrent(effect.origin, effect.actorOpId) || token == null) {
+                        null
+                    } else NavPlan(snapshot, token)
+                } ?: return@effect TvNavigationOutcome.NOT_RUN
+                resumePositionWriter.apply(
+                    handoff = effect.handoff,
+                    accountKeyIndex = effect.handoff.profile.tvAccountKeyIndex,
+                    beforeWrite = {
+                        lease.requireValid()
+                        check(core.isCurrent(effect.origin, effect.actorOpId)) { "StalePosition" }
+                        check(session.isLive() && session.authorizePlay()) { "ClosedSession" }
+                        check(plan.token.state.get() == ActorNavToken.VALID) { "StaleToken" }
+                    },
+                )
+                kotlinx.coroutines.withContext(mainDispatcher) {
+                    if (!session.isLive() || !session.authorizePlay() || !core.isCurrent(effect.origin, effect.actorOpId) ||
+                        plan.token.state.get() != ActorNavToken.VALID) {
                         TvNavigationOutcome.NOT_RUN
                     } else {
                         val generator = RemoteLinkGenerator(listOf(mapped.episode), mapped.links, mapped.subtitles, mapped.preferredLink)
-                        if (!token.tryNavigate()) TvNavigationOutcome.NOT_RUN
-                        else launcher.actorHostPort.navigateOutcome(snapshot, generator, session) { acceptedFact.set(true) }
+                        if (!plan.token.tryNavigate()) TvNavigationOutcome.NOT_RUN
+                        else launcher.actorHostPort.navigateOutcome(plan.snapshot, generator, session) { acceptedFact.set(true) }
                     }
                 }
             },

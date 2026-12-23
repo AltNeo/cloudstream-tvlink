@@ -24,6 +24,8 @@ import com.lagradost.cloudstream3.tvlink.TvLaunchHostPort
 import com.lagradost.cloudstream3.tvlink.TvLaunchHostSnapshot
 import com.lagradost.cloudstream3.tvlink.TvLaunchSession
 import com.lagradost.cloudstream3.tvlink.TvLinkReceiverSessionPort
+import com.lagradost.cloudstream3.utils.DataStoreHelper.PosDur
+import kotlinx.coroutines.Dispatchers
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import java.io.File
 import java.nio.file.Files
@@ -101,6 +103,22 @@ class ActorReceiverReviewCoverageTest {
         }
     }
 
+    private class FakePositionStore : TvResumePositionStore {
+        data class Write(val accountKeyIndex: Int, val episodeId: Int, val position: Long, val duration: Long)
+        val writes = CopyOnWriteArrayList<Write>()
+        val entries = HashMap<Pair<Int, Int>, PosDur>()
+        override fun read(accountKeyIndex: Int, episodeId: Int): PosDur? =
+            entries[accountKeyIndex to episodeId]
+        override fun write(accountKeyIndex: Int, episodeId: Int, position: Long, duration: Long) {
+            val value = PosDur(position, duration)
+            entries[accountKeyIndex to episodeId] = value
+            writes += Write(accountKeyIndex, episodeId, position, duration)
+        }
+        fun put(accountKeyIndex: Int, episodeId: Int, position: Long, duration: Long) {
+            entries[accountKeyIndex to episodeId] = PosDur(position, duration)
+        }
+    }
+
     private inner class Harness(
         val phone: String = "peer-A",
         val peerOthers: Boolean = false,
@@ -108,6 +126,7 @@ class ActorReceiverReviewCoverageTest {
         var now: Long = 1_000L,
     ) {
         val store = ProfileBindingStore(storeDir)
+        val resumeStore = FakePositionStore()
         val cache = FakeCache()
         val host = FakeTvHost()
         val captured = Captured()
@@ -142,6 +161,7 @@ class ActorReceiverReviewCoverageTest {
             },
             clockMillis = { now },
             playbackMapper = { WirePlaybackMapper.map(it) },
+            resumePositionWriter = TvResumePositionWriter(resumeStore, Dispatchers.Unconfined),
         )
         val session = ReceiverSessionTransport(
             canonicalSession = Any(),
@@ -179,7 +199,13 @@ class ActorReceiverReviewCoverageTest {
         return store.bindingFor(peer)!!
     }
 
-    private fun handoff(id: String = "handoff-1", binding: String = bindingId): Handoff = Handoff(
+    private fun handoff(
+        id: String = "handoff-1",
+        binding: String = bindingId,
+        startPositionMs: Long? = 0L,
+        duration: Long = 600_000L,
+        episodeId: Int = 1001,
+    ): Handoff = Handoff(
         id = id,
         leaseGen = 0L,
         profile = ProfileBindingRef(2, 4, binding),
@@ -190,7 +216,7 @@ class ActorReceiverReviewCoverageTest {
         episode = WireEpisode(
             headerName = "Placeholder Show", name = "Placeholder Episode", poster = null, episode = 1,
             seasonIndex = null, season = null, data = "placeholder", apiName = "PlaceholderProvider",
-            id = 1001, index = 0, position = 0L, duration = 0L, isFiller = null,
+            id = episodeId, index = 0, position = 0L, duration = duration, isFiller = null,
             tvType = WireMediaType.Movie, parentId = 2001, videoWatchState = WireWatchState.None,
         ),
         links = listOf(
@@ -202,7 +228,7 @@ class ActorReceiverReviewCoverageTest {
         ),
         subs = emptyList(),
         preferredLink = 0,
-        startPositionMs = 0L,
+        startPositionMs = startPositionMs,
     )
 
     private fun await(timeoutMs: Long = 3_000L, condition: () -> Boolean): Boolean {
@@ -270,7 +296,7 @@ class ActorReceiverReviewCoverageTest {
             h.port.onPayload(h.session, handoff("handoff-first"))
             assertTrue(cacheEntered.await(3, TimeUnit.SECONDS))
             // While first is active, the second peer gets an explicit busy rejection on its own session.
-            h.port.onPayload(secondSession, handoff("handoff-busy", bindingId))
+            h.port.onPayload(secondSession, handoff("handoff-busy", bindingId, startPositionMs = 358_000L))
             // Let the mailbox authorize the bounded cleanup effect while the first cache write holds I/O.
             Thread.sleep(100)
             releaseCache.countDown()
@@ -286,6 +312,7 @@ class ActorReceiverReviewCoverageTest {
             Thread.sleep(80)
             assertEquals(1, h.host.navigations.get())
             assertTrue(h.captured.statuses.any { it.id == "handoff-first" && it.state == HandoffState.STARTED })
+            assertTrue("busy rejection must not write resume position", h.resumeStore.writes.isEmpty())
         } finally { h.close() }
     }
 
@@ -484,5 +511,69 @@ class ActorReceiverReviewCoverageTest {
             assertEquals(0, h.host.navigations.get())
             assertNotNull(h.port.prompt.value)
         } finally { h.close() }
+    }
+
+    @Test
+    fun receiver_actor_persists_farther_phone_position_in_explicit_bound_profile() {
+        val ahead = Harness()
+        try {
+            seed(ahead.store)
+            ahead.resumeStore.put(4, 1001, 100_000L, 600_000L)
+            ahead.open()
+            ahead.port.onPayload(ahead.session, handoff("handoff-position", startPositionMs = 358_000L, duration = 600_000L))
+            assertTrue("navigation", await { ahead.host.navigations.get() == 1 })
+            assertEquals(
+                listOf(FakePositionStore.Write(4, 1001, 358_000L, 600_000L)),
+                ahead.resumeStore.writes.toList(),
+            )
+            assertEquals(PosDur(358_000L, 600_000L), ahead.resumeStore.read(4, 1001))
+        } finally { ahead.close() }
+
+        val tvAhead = Harness()
+        try {
+            seed(tvAhead.store)
+            tvAhead.resumeStore.put(4, 1001, 566_000L, 600_000L)
+            tvAhead.open()
+            tvAhead.port.onPayload(tvAhead.session, handoff("handoff-tv-ahead", startPositionMs = 358_000L, duration = 600_000L))
+            assertTrue("navigation", await { tvAhead.host.navigations.get() == 1 })
+            assertTrue("TV ahead must not be rewound", tvAhead.resumeStore.writes.isEmpty())
+            assertEquals(PosDur(566_000L, 600_000L), tvAhead.resumeStore.read(4, 1001))
+        } finally { tvAhead.close() }
+    }
+
+    @Test
+    fun receiver_actor_rejected_declined_cancelled_stale_never_writes_resume_position() {
+        val rejected = Harness()
+        try {
+            rejected.open()
+            rejected.port.onPayload(rejected.session, handoff("handoff-rejected", startPositionMs = 358_000L))
+            assertTrue(
+                "unapproved handoff rejected",
+                await { rejected.captured.statuses.any { it.id == "handoff-rejected" && it.state == HandoffState.REJECTED } },
+            )
+            assertEquals(0, rejected.host.navigations.get())
+            assertTrue(rejected.resumeStore.writes.isEmpty())
+        } finally { rejected.close() }
+
+        val cancelled = Harness()
+        try {
+            seed(cancelled.store)
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            cancelled.cache.onWrite = {
+                entered.countDown()
+                release.await(3, TimeUnit.SECONDS)
+            }
+            cancelled.open()
+            cancelled.port.onPayload(cancelled.session, handoff("handoff-stale-cancel", startPositionMs = 358_000L))
+            assertTrue("cache write entered", entered.await(3, TimeUnit.SECONDS))
+            cancelled.session.markClosed()
+            cancelled.live.set(false)
+            cancelled.port.onSessionClosed(cancelled.session)
+            release.countDown()
+            Thread.sleep(250)
+            assertEquals(0, cancelled.host.navigations.get())
+            assertTrue("cancelled/stale operation must not write position", cancelled.resumeStore.writes.isEmpty())
+        } finally { cancelled.close() }
     }
 }

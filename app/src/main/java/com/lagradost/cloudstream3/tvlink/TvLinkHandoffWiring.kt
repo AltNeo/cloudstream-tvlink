@@ -7,6 +7,7 @@ import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingStore
 import com.lagradost.cloudstream3.tvlink.handoff.ProviderCapabilityLookup
 import com.lagradost.cloudstream3.tvlink.handoff.TvHostKind
 import com.lagradost.cloudstream3.tvlink.handoff.TvLauncher
+import com.lagradost.cloudstream3.tvlink.handoff.TvResumePositionWriter
 import com.lagradost.cloudstream3.tvlink.handoff.TvLinkPhoneHandoff
 import com.lagradost.cloudstream3.tvlink.handoff.TvTarget
 import kotlinx.coroutines.CoroutineDispatcher
@@ -102,10 +103,12 @@ internal fun createProductionReceiverSessionPort(
     contextProvider: (ReceiverSessionTransport) -> ProfileBindingSessionContext?,
     onConsentState: (ReceiverSessionTransport, ProfileBindingConsentUiState) -> Unit = { _, _ -> },
     hostKindProvider: (ReceiverSessionTransport) -> TvHostKind? = { null },
+    resumePositionWriter: TvResumePositionWriter = TvResumePositionWriter(),
 ): TvLinkReceiverSessionPort = TvLinkReceiverSessionPort(
     store = bindingStore,
     launcher = launcher,
     contextProvider = contextProvider,
     onConsentState = onConsentState,
     hostKindProvider = hostKindProvider,
+    resumePositionWriter = resumePositionWriter,
 )
