@@ -206,7 +206,7 @@ class ProfileBindingStore(
             readCommittedFile(base)
         } catch (_: IOException) {
             return LinkedHashMap()
-        }
+        } ?: return LinkedHashMap()
         return parse(bytes) ?: LinkedHashMap()
     }
 
