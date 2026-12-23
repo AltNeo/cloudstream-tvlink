@@ -252,7 +252,7 @@ class ProductionHandoffLoopbackTest {
                 preSharedKeys: List<ByteArray>,
             ): NoiseHandshake {
                 if (reconnectHandshakeArmed.get() && role == NoiseRole.RESPONDER &&
-                    protocolName == TvLinkReceiverRuntime.RECONNECT_PROTOCOL &&
+                    protocolName == "Noise_IK_25519_ChaChaPoly_SHA256" &&
                     reconnectHandshakeUsed.compareAndSet(false, true)
                 ) {
                     reconnectHandshakeEntered.countDown()
