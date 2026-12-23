@@ -297,6 +297,8 @@ dependencies {
     implementation(project(":library"))
     implementation(project(":shared"))
     implementation(project(":lanlink"))
+    // TV Link phone QR scanner: runs in Play services, no camera permission, minSdk 21+
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
 }
 
 tasks.register<Jar>("androidSourcesJar") {

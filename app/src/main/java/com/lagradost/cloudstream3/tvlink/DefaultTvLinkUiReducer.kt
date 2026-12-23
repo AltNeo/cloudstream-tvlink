@@ -21,7 +21,7 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
             is TvLinkUiEvent.PhoneStateChanged -> phoneStateChanged(state, event)
             is TvLinkUiEvent.QrExpired -> qrExpired(state, event)
             TvLinkUiEvent.Hidden -> hidden(state)
-            TvLinkUiEvent.ToggleInviteText -> toggleInviteText(state)
+            is TvLinkUiEvent.ScanUnavailable -> scanUnavailable(state, event)
             TvLinkUiEvent.RuntimeFailed -> runtimeFailed(state)
         }
 
@@ -35,7 +35,6 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
             qrGeneration = generation,
             error = null,
             qrExpired = false,
-            showInviteText = false,
             pairedPhoneName = null,
         )
         return TvLinkUiUpdate(next, TvLinkUiEffect.RequestQr(generation))
@@ -51,7 +50,6 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
             pending = TvLinkUiPending.NONE,
             qr = event.payload,
             error = null,
-            showInviteText = false,
         )
         return TvLinkUiUpdate(next)
     }
@@ -69,7 +67,6 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
             pending = TvLinkUiPending.NONE,
             qr = null,
             error = "Could not create pairing QR code",
-            showInviteText = false,
         )
         return TvLinkUiUpdate(next)
     }
@@ -77,15 +74,8 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
     private fun submitPairUri(state: TvLinkUiState, event: TvLinkUiEvent.SubmitPairUri): TvLinkUiUpdate {
         if (state.role != TvLinkUiRole.PHONE || state.runtimeFailed) return TvLinkUiUpdate(state)
         if (state.pending != TvLinkUiPending.NONE) return TvLinkUiUpdate(state)
-        if (event.uri.isBlank()) {
-            return TvLinkUiUpdate(
-                state.copy(
-                    status = TvLinkUiStatus.ERROR,
-                    pending = TvLinkUiPending.NONE,
-                    error = "Pairing invitation is required",
-                ),
-            )
-        }
+        // An empty entry is never an action: the UI disables Pair, and a stray IME Done must not error.
+        if (event.uri.isBlank()) return TvLinkUiUpdate(state)
         val next = state.copy(
             status = TvLinkUiStatus.CONNECTING,
             pending = TvLinkUiPending.PAIR,
@@ -278,7 +268,6 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
                 status = TvLinkUiStatus.READY,
                 qr = null,
                 qrExpired = false,
-                showInviteText = false,
                 error = null,
                 peers = peers,
                 pairedPhoneName = name,
@@ -331,7 +320,6 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
                 qr = null,
                 qrExpired = true,
                 error = null,
-                showInviteText = false,
             ),
             TvLinkUiEffect.InvalidateOffer,
         )
@@ -347,18 +335,22 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
                 qrGeneration = state.qrGeneration + 1,
                 qrExpired = false,
                 error = null,
-                showInviteText = false,
                 pairedPhoneName = null,
             ),
             TvLinkUiEffect.InvalidateOffer,
         )
     }
 
-    private fun toggleInviteText(state: TvLinkUiState): TvLinkUiUpdate {
-        if (state.role != TvLinkUiRole.TV || state.runtimeFailed || state.qr == null) {
+    private fun scanUnavailable(state: TvLinkUiState, event: TvLinkUiEvent.ScanUnavailable): TvLinkUiUpdate {
+        if (state.role != TvLinkUiRole.PHONE || state.pending != TvLinkUiPending.NONE) {
             return TvLinkUiUpdate(state)
         }
-        return TvLinkUiUpdate(state.copy(showInviteText = !state.showInviteText))
+        val message = if (event.downloading) {
+            "The scanner is still downloading. Try again in a moment."
+        } else {
+            "The scanner is not available on this phone. Use Can't scan? to paste the link."
+        }
+        return TvLinkUiUpdate(state.copy(status = TvLinkUiStatus.ERROR, error = message))
     }
 
     private fun runtimeFailed(state: TvLinkUiState): TvLinkUiUpdate {
@@ -367,7 +359,6 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
             pending = TvLinkUiPending.NONE,
             runtimeFailed = true,
             qr = if (state.role == TvLinkUiRole.TV) null else state.qr,
-            showInviteText = false,
             error = "TV Link could not start on this device",
         )
         val invalidate = state.role == TvLinkUiRole.TV && (state.qr != null || state.qrGeneration > 0)

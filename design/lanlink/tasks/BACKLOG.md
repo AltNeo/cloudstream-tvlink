@@ -8,4 +8,5 @@
 - **TV storage (superseded).** At `b2ea9db0e`, ARM-only install failed on insufficient storage twice. Only our stale test package was removed. At `885c2b071`, the correct artifacts installed with app data preserved. Prior reboot PASS stands; no second reboot.
 - **Trust duplicates (low).** Same static key with a new device ID can create a duplicate peer entry. Decide whether to merge or reject.
 - **TV per-phone revoke.** Deferred.
-- **Camera and deeplink.** Not integrated. An optional selectable TV URI fallback exists.
+- **Scanner device checks.** NOT TESTED: actual phone camera scan, scanner open and cancel, download module flow, and API 23 scanner device. The emulator covers only the plain unavailable path.
+- **No exported deeplink.** Retained by decision; the obsolete camera-optional note is removed.
