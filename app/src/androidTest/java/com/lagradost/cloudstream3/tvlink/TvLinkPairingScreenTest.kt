@@ -24,54 +24,26 @@ class TvLinkPairingScreenTest {
             scenario.onActivity { activity ->
                 activity.setContent { TvLinkPairingScreen(TvLinkUiState(TvLinkUiRole.TV)) { synchronized(events) { events += it } } }
             }
-            val button = waitForNode("Pair a phone") { it.isFocusable }
-            assertNotNull("Pair a phone must be focusable", button)
+            val button = waitForNode("Show QR code") { it.isFocusable }
+            assertNotNull("Show QR code must be focusable", button)
             assertTrue(button!!.performAction(AccessibilityNodeInfo.ACTION_CLICK))
             assertTrue(waitUntil { synchronized(events) { events.any { it == TvLinkUiEvent.IssueQr } } })
         }
     }
 
     @Test
-    fun tv_screen_shows_qr_and_optional_selectable_link() {
-        val events = mutableListOf<TvLinkUiEvent>()
-        val state = TvLinkUiState(
-            TvLinkUiRole.TV,
-            qr = TvLinkQrPayload(invite),
-            showInviteText = true,
-        )
-        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-            scenario.onActivity { activity ->
-                activity.setContent { TvLinkPairingScreen(state) { synchronized(events) { events += it } } }
-            }
-            waitForNode("Waiting for phone...")
-            val root = requireRoot()
-            assertTrue(root.findAccessibilityNodeInfosByText("Waiting for phone...").isNotEmpty())
-            assertTrue(root.findAccessibilityNodeInfosByText("Pairing QR code").isNotEmpty())
-            assertTrue(root.findAccessibilityNodeInfosByText(invite).isNotEmpty())
-            assertTrue(root.findAccessibilityNodeInfosByText("Hide pairing link").isNotEmpty())
-            val toggle = waitForNode("Hide pairing link") { it.isFocusable }
-            assertTrue(toggle != null && toggle.performAction(AccessibilityNodeInfo.ACTION_CLICK))
-            assertTrue(waitUntil { synchronized(events) { events.any { it == TvLinkUiEvent.ToggleInviteText } } })
-        }
-    }
-
-    @Test
-    fun tv_screen_shows_paired_phone_list_and_keeps_primary_control_focusable() {
-        val state = TvLinkUiState(
-            TvLinkUiRole.TV,
-            status = TvLinkUiStatus.READY,
-            pairedPhoneName = "Pixel 9",
-            peers = listOf(TvLinkUiPeer("p-1", "Pixel 9")),
-        )
+    fun tv_screen_shows_qr_and_no_raw_link() {
+        val state = TvLinkUiState(TvLinkUiRole.TV, qr = TvLinkQrPayload(invite))
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
                 activity.setContent { TvLinkPairingScreen(state) {} }
             }
-            waitForNode("Paired with Pixel 9")
+            waitForNode("Waiting for phone...")
             val root = requireRoot()
-            assertTrue(root.findAccessibilityNodeInfosByText("Paired phones").isNotEmpty())
-            assertTrue(root.findAccessibilityNodeInfosByText("Pixel 9").isNotEmpty())
-            assertNotNull(waitForNode("Pair another phone") { it.isFocusable })
+            assertTrue(root.findAccessibilityNodeInfosByText("Pairing QR code").isNotEmpty())
+            assertTrue(root.findAccessibilityNodeInfosByText(invite).isEmpty())
+            assertTrue(root.findAccessibilityNodeInfosByText("Show pairing link").isEmpty())
+            assertTrue(root.findAccessibilityNodeInfosByText("Hide pairing link").isEmpty())
         }
     }
 
@@ -92,8 +64,8 @@ class TvLinkPairingScreenTest {
             assertTrue(root.findAccessibilityNodeInfosByText("Living Room TV").isNotEmpty())
             assertTrue(root.findAccessibilityNodeInfosByText("Reconnect").isNotEmpty())
             assertTrue(root.findAccessibilityNodeInfosByText("Forget").isNotEmpty())
-            assertTrue(root.findAccessibilityNodeInfosByText("Pairing link").isNotEmpty())
-            assertTrue(root.findAccessibilityNodeInfosByText("Pair with TV").isNotEmpty())
+            assertTrue(root.findAccessibilityNodeInfosByText("Scan QR code").isNotEmpty())
+            assertTrue(root.findAccessibilityNodeInfosByText("Can't scan?").isNotEmpty())
             assertTrue(root.findAccessibilityNodeInfosByText("Connect by address").isNotEmpty())
             assertTrue(root.findAccessibilityNodeInfosByText("TV address").isNotEmpty())
         }

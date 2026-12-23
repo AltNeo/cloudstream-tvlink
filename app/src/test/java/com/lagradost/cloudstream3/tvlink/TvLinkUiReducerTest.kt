@@ -32,7 +32,7 @@ class TvLinkUiReducerTest {
         assertFalse(unsolicited.state.status == TvLinkUiStatus.READY)
         assertNull(unsolicited.state.pairedPeerId)
         val rejected = DefaultTvLinkUiReducer.reduce(state, TvLinkUiEvent.SubmitPairUri(" "))
-        assertEquals(TvLinkUiStatus.ERROR, rejected.state.status)
+        assertEquals(TvLinkUiStatus.IDLE, rejected.state.status)
         assertNull(rejected.effect)
         val pending = DefaultTvLinkUiReducer.reduce(state, TvLinkUiEvent.SubmitPairUri("fixture invite"))
         assertEquals(TvLinkUiStatus.CONNECTING, pending.state.status)
@@ -127,31 +127,26 @@ class TvLinkUiReducerPhase3Test {
     }
 
     @Test
-    fun invite_text_toggle_requires_current_qr_and_clears_on_expire_hidden() {
-        val idle = TvLinkUiState(TvLinkUiRole.TV)
-        assertEquals(idle, DefaultTvLinkUiReducer.reduce(idle, TvLinkUiEvent.ToggleInviteText).state)
-        val issued = DefaultTvLinkUiReducer.reduce(idle, TvLinkUiEvent.IssueQr).state
-        val shown = DefaultTvLinkUiReducer.reduce(issued, TvLinkUiEvent.QrIssued(1, TvLinkQrPayload("link"))).state
-        val toggled = DefaultTvLinkUiReducer.reduce(shown, TvLinkUiEvent.ToggleInviteText).state
-        assertTrue(toggled.showInviteText)
-        assertFalse(DefaultTvLinkUiReducer.reduce(toggled, TvLinkUiEvent.ToggleInviteText).state.showInviteText)
-        val expired = DefaultTvLinkUiReducer.reduce(toggled, TvLinkUiEvent.QrExpired(1)).state
-        assertFalse(expired.showInviteText)
-        val hidden = DefaultTvLinkUiReducer.reduce(toggled, TvLinkUiEvent.Hidden).state
-        assertFalse(hidden.showInviteText)
-        val reissued = DefaultTvLinkUiReducer.reduce(toggled, TvLinkUiEvent.IssueQr).state
-        assertFalse(reissued.showInviteText)
+    fun blank_pair_entry_is_a_silent_no_op_and_scan_messages_are_plain() {
+        val phone = TvLinkUiState(TvLinkUiRole.PHONE)
+        val blank = DefaultTvLinkUiReducer.reduce(phone, TvLinkUiEvent.SubmitPairUri("  "))
+        assertEquals(phone, blank.state)
+        assertNull(blank.effect)
+        val down = DefaultTvLinkUiReducer.reduce(phone, TvLinkUiEvent.ScanUnavailable(true)).state
+        assertTrue(down.error!!.contains("downloading"))
+        val gone = DefaultTvLinkUiReducer.reduce(phone, TvLinkUiEvent.ScanUnavailable(false)).state
+        assertTrue(gone.error!!.contains("not available"))
+        val tv = TvLinkUiState(TvLinkUiRole.TV)
+        assertEquals(tv, DefaultTvLinkUiReducer.reduce(tv, TvLinkUiEvent.ScanUnavailable(true)).state)
     }
 
     @Test
     fun runtime_failed_clears_tv_offer_and_ignores_late_phone_state() {
         val issued = DefaultTvLinkUiReducer.reduce(TvLinkUiState(TvLinkUiRole.TV), TvLinkUiEvent.IssueQr).state
         val shown = DefaultTvLinkUiReducer.reduce(issued, TvLinkUiEvent.QrIssued(1, TvLinkQrPayload("link"))).state
-        val revealed = DefaultTvLinkUiReducer.reduce(shown, TvLinkUiEvent.ToggleInviteText).state
-        val failed = DefaultTvLinkUiReducer.reduce(revealed, TvLinkUiEvent.RuntimeFailed)
+        val failed = DefaultTvLinkUiReducer.reduce(shown, TvLinkUiEvent.RuntimeFailed)
         assertTrue(failed.state.runtimeFailed)
         assertNull(failed.state.qr)
-        assertFalse(failed.state.showInviteText)
         assertTrue(failed.effect === TvLinkUiEffect.InvalidateOffer)
 
         val phone = DefaultTvLinkUiReducer.reduce(TvLinkUiState(TvLinkUiRole.PHONE), TvLinkUiEvent.RuntimeFailed).state
@@ -181,14 +176,14 @@ class TvLinkUiReducerPhase3Test {
             DefaultTvLinkUiReducer.reduce(TvLinkUiState(TvLinkUiRole.TV), TvLinkUiEvent.IssueQr).state,
             TvLinkUiEvent.QrIssued(1, TvLinkQrPayload("link")),
         ).state
-        assertEquals(listOf("pair-phone", "show-link"), tvLinkControls(shown).map { it.id })
+        assertEquals(listOf("pair-phone"), tvLinkControls(shown).map { it.id })
         var s = DefaultTvLinkUiReducer.reduce(TvLinkUiState(TvLinkUiRole.PHONE), TvLinkUiEvent.PeersLoaded(peers)).state
         assertEquals(
-            listOf("reconnect:tv-1", "forget:tv-1", "pair-uri", "pair-tv", "address", "connect-address"),
+            listOf("scan-qr", "reconnect:tv-1", "forget:tv-1", "paste-toggle", "address", "connect-address"),
             tvLinkControls(s).map { it.id },
         )
         s = s.copy(pending = TvLinkUiPending.PAIR)
-        assertTrue(tvLinkControls(s).filter { it.id != "forget:tv-1" }.none { it.enabled })
+        assertTrue(tvLinkControls(s).filter { it.id != "forget:tv-1" && it.id != "paste-toggle" }.none { it.enabled })
         val failed = DefaultTvLinkUiReducer.reduce(s, TvLinkUiEvent.RuntimeFailed).state
         assertTrue(tvLinkControls(failed).none { it.enabled })
     }
@@ -271,5 +266,46 @@ class TvLinkUiReducerTvSuccessTest {
         val late = DefaultTvLinkUiReducer.reduce(failed, TvLinkUiEvent.PairingSucceeded("p-1", "Pixel 9")).state
         assertNull(late.pairedPhoneName)
         assertEquals(TvLinkUiStatus.ERROR, late.status)
+    }
+}
+
+class TvLinkPairingModelTest {
+    private val tv = listOf(TvLinkUiPeer("tv-1", "Living Room TV"))
+    private fun phone(peers: List<TvLinkUiPeer> = emptyList()) =
+        DefaultTvLinkUiReducer.reduce(TvLinkUiState(TvLinkUiRole.PHONE), TvLinkUiEvent.PeersLoaded(peers)).state
+
+    @Test
+    fun empty_phone_state_leads_with_scan_and_paste_pair_needs_text() {
+        val s = phone()
+        assertEquals(listOf("scan-qr", "paste-toggle"), tvLinkControls(s).map { it.id })
+        assertTrue(tvLinkControls(s).first().enabled)
+        assertEquals("No saved TV", tvLinkStatusText(s))
+        val open = tvLinkControls(s, pasteOpen = true, linkText = "").associate { it.id to it.enabled }
+        assertFalse(open.getValue("pair-link"))
+        val filled = tvLinkControls(s, pasteOpen = true, linkText = "x").associate { it.id to it.enabled }
+        assertTrue(filled.getValue("pair-link"))
+        assertEquals(null, s.error)
+    }
+
+    @Test
+    fun busy_phone_disables_scan_and_pair() {
+        val s = phone(tv).copy(pending = TvLinkUiPending.PAIR)
+        val c = tvLinkControls(s, true, "x").associate { it.id to it.enabled }
+        assertFalse(c.getValue("scan-qr"))
+        assertFalse(c.getValue("pair-link"))
+    }
+
+    @Test
+    fun tv_paired_list_is_bounded_and_has_no_link_control() {
+        val many = (1..9).map { TvLinkUiPeer("p$it", "Phone $it") }
+        assertEquals(listOf("Phone 1", "Phone 2", "+7 more"), tvLinkPairedSummary(many))
+        assertEquals(emptyList<String>(), tvLinkPairedSummary(emptyList()))
+        assertEquals(listOf("pair-phone"), tvLinkControls(TvLinkUiState(TvLinkUiRole.TV, qr = TvLinkQrPayload("x"))).map { it.id })
+    }
+
+    @Test
+    fun scan_failures_classify_downloading_vs_unavailable() {
+        assertTrue(classifyScanFailure(RuntimeException("Waiting for the module to be downloaded")) is TvLinkScanResult.Downloading)
+        assertTrue(classifyScanFailure(RuntimeException("API not available")) is TvLinkScanResult.Unavailable)
     }
 }
