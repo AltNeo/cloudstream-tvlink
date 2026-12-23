@@ -10,6 +10,7 @@ object HandoffLimits {
     const val MAX_SUBS = 64
     const val MAX_AUDIO = 16
     const val MAX_HEADERS = 64
+    const val MAX_SIBLINGS = 64
     const val MAX_HEADER_NAME_UTF8_BYTES = 32
     const val MAX_HEADER_VALUE_UTF8_BYTES = 4096
     const val MAX_URL_UTF8_BYTES = 8192
@@ -46,8 +47,13 @@ object HandoffValidation {
         validateProfile(value.profile)
         validateHeader(value.header)
         validateEpisode("Handoff.episode", value.episode)
-        value.siblings?.forEachIndexed { index, episode ->
-            validateEpisode("Handoff.siblings[$index]", episode)
+        value.siblings?.let { siblings ->
+            if (siblings.size > HandoffLimits.MAX_SIBLINGS) {
+                throw WireFormatException("Handoff.siblings exceeds 64 entries")
+            }
+            siblings.forEachIndexed { index, episode ->
+                validateEpisode("Handoff.siblings[$index]", episode)
+            }
         }
         if (value.links.size > HandoffLimits.MAX_LINKS) {
             throw WireFormatException("Handoff.links exceeds 64 entries")
@@ -158,11 +164,10 @@ object HandoffValidation {
         if (scheme != "http" && scheme != "https") {
             throw WireFormatException("$field must use http or https")
         }
-        val rawAuthority: String? = uri.rawAuthority
-        if (rawAuthority.isNullOrEmpty() || uri.rawUserInfo != null || rawAuthority.indexOf('@') >= 0) {
+        val authority = uri.rawAuthority
+        if (authority.isNullOrEmpty() || uri.rawUserInfo != null || authority.indexOf('@') >= 0) {
             throw WireFormatException("$field must be a valid http(s) URL")
         }
-        val authority = rawAuthority ?: throw WireFormatException("$field must be a valid http(s) URL")
         val (host, port) = splitAuthority(field, authority)
         if (port != null) {
             val portNumber = port.toIntOrNull()
@@ -177,8 +182,13 @@ object HandoffValidation {
         if (headers.size > HandoffLimits.MAX_HEADERS) {
             throw WireFormatException("$field exceeds 64 entries")
         }
+        val seenNames = HashSet<String>(headers.size)
         for ((name, value) in headers) {
-            if (isCredentialHeaderName(name)) {
+            val normalizedName = name.lowercase(Locale.ROOT)
+            if (!seenNames.add(normalizedName)) {
+                throw WireFormatException("$field contains duplicate header names")
+            }
+            if (normalizedName in CREDENTIAL_HEADER_NAMES) {
                 throw WireFormatException("$field contains a credential header")
             }
             if (name.isEmpty() ||
@@ -197,7 +207,12 @@ object HandoffValidation {
     }
 
     private fun validateProfile(value: ProfileBindingRef) {
-        validateOpaqueId("ProfileBindingRef.peerId", value.peerId)
+        validateText(
+            "ProfileBindingRef.peerId",
+            value.peerId,
+            allowBlank = false,
+            maxBytes = HandoffLimits.MAX_ID_UTF8_BYTES,
+        )
         requireNonNegative(value.phoneAccountKeyIndex, "ProfileBindingRef.phoneAccountKeyIndex")
         requireNonNegative(value.tvAccountKeyIndex, "ProfileBindingRef.tvAccountKeyIndex")
         requirePositive(value.bindingGen, "ProfileBindingRef.bindingGen")
@@ -211,6 +226,10 @@ object HandoffValidation {
     }
 
     private fun validateEpisode(field: String, value: WireEpisode) {
+        if (value.episode < 0) throw WireFormatException("$field.episode must be non-negative")
+        if (value.index < 0) throw WireFormatException("$field.index must be non-negative")
+        if (value.position < 0) throw WireFormatException("$field.position must be non-negative")
+        if (value.duration < 0) throw WireFormatException("$field.duration must be non-negative")
         validateName("$field.headerName", value.headerName)
         value.name?.let { validateName("$field.name", it) }
         value.poster?.let { validateUrl("$field.poster", it) }
@@ -224,9 +243,7 @@ object HandoffValidation {
                 validateName("$field.name", value.name)
                 validateName("$field.source", value.source)
                 validateHeaders("$field.headers", value.headers)
-                if (value.referer.isNotEmpty()) {
-                    validateUrl("$field.referer", value.referer)
-                }
+                validateReferer("$field.referer", value.referer)
                 validateUrl("$field.url", value.url)
                 if (value.audio.size > HandoffLimits.MAX_AUDIO) {
                     throw WireFormatException("$field.audio exceeds 16 entries")
@@ -250,6 +267,17 @@ object HandoffValidation {
         validateName("$field.mimeType", value.mimeType)
         value.languageCode?.let { validateName("$field.languageCode", it) }
         validateHeaders("$field.headers", value.headers)
+    }
+
+    private fun validateReferer(field: String, value: String) {
+        if (value.isEmpty()) return
+        if (value.isBlank()) throw WireFormatException("$field must not be blank")
+        if (utf8Size(value) > HandoffLimits.MAX_URL_UTF8_BYTES) {
+            throw WireFormatException("$field exceeds 8192 bytes")
+        }
+        if (containsForbiddenText(value)) {
+            throw WireFormatException("$field contains disallowed characters")
+        }
     }
 
     private fun validateName(field: String, value: String) {
@@ -279,9 +307,6 @@ object HandoffValidation {
     private fun requirePositive(value: Long, field: String) {
         if (value < 1L) throw WireFormatException("$field must be positive")
     }
-
-    private fun isCredentialHeaderName(name: String): Boolean =
-        name.lowercase(Locale.ROOT) in CREDENTIAL_HEADER_NAMES
 
     private fun isHeaderNameToken(name: String): Boolean {
         for (ch in name) {
@@ -327,20 +352,24 @@ object HandoffValidation {
             type == Character.SURROGATE.toInt()
     }
 
+    private val URL_SCHEME_NAMES = setOf(
+        "http", "https", "ftp", "ftps", "file", "content", "data",
+        "javascript", "rtsp", "rtmp", "ws", "wss", "magnet", "mailto",
+        "tel", "blob", "android-app",
+    )
+
     private fun looksLikeUrl(value: String): Boolean {
         if (value.contains("://")) return true
         if (value.startsWith("//")) return true
-        if (value.contains("www.", ignoreCase = true)) return true
-        var index = 0
-        while (index < value.length) {
-            val ch = value[index]
-            if (ch == ':' && index > 0) {
-                val prefix = value.substring(0, index)
-                if (prefix.all { it.isLetterOrDigit() || it == '+' || it == '.' || it == '-' }) {
-                    return true
-                }
-            }
-            index++
+        if (value.startsWith("www.", ignoreCase = true) ||
+            value.contains(" www.", ignoreCase = true)
+        ) {
+            return true
+        }
+        val colon = value.indexOf(':')
+        if (colon > 0) {
+            val prefix = value.substring(0, colon).lowercase(Locale.ROOT)
+            if (prefix in URL_SCHEME_NAMES) return true
         }
         return false
     }
@@ -394,8 +423,8 @@ object HandoffValidation {
                 throw WireFormatException("$field has an invalid numeric host")
             }
             val ipv4 = parseNumericIpv4(field, parts)
-            if (((ipv4 ushr 24) and 0xFFL) == 127L) {
-                throw WireFormatException("$field must not use a loopback host")
+            if (isBlockedIpv4FirstOctet(((ipv4 ushr 24) and 0xFFL).toInt())) {
+                throw WireFormatException("$field must not use a local or loopback host")
             }
             return
         }
@@ -487,19 +516,20 @@ object HandoffValidation {
     }
 
     private fun validateIpv6(field: String, raw: String) {
-        val bytes = parseIpv6(field, raw)
+        val rawBytes = parseIpv6(field, raw)
+        val bytes = IntArray(rawBytes.size) { rawBytes[it].toInt() and 0xFF }
         var allZero = true
         for (byte in bytes) {
-            if (byte.toInt() != 0) {
+            if (byte != 0) {
                 allZero = false
                 break
             }
         }
-        if (allZero) throw WireFormatException("$field must not use a loopback host")
-        var loopback = bytes[15].toInt() == 1
+        if (allZero) throw WireFormatException("$field must not use a local or loopback host")
+        var loopback = bytes[15] == 1
         if (loopback) {
             for (index in 0 until 15) {
-                if (bytes[index].toInt() != 0) {
+                if (bytes[index] != 0) {
                     loopback = false
                     break
                 }
@@ -507,22 +537,25 @@ object HandoffValidation {
         }
         if (loopback) throw WireFormatException("$field must not use a loopback host")
 
-        val ipv4Mapped = (0 until 10).all { bytes[it].toInt() == 0 } &&
-            bytes[10].toInt() == 0xFF && bytes[11].toInt() == 0xFF
-        if (ipv4Mapped && bytes[12].toInt() == 127) {
-            throw WireFormatException("$field must not use a loopback host")
+        val ipv4Mapped = (0 until 10).all { bytes[it] == 0 } &&
+            bytes[10] == 0xFF && bytes[11] == 0xFF
+        if (ipv4Mapped && isBlockedIpv4FirstOctet(bytes[12])) {
+            throw WireFormatException("$field must not use a local or loopback host")
         }
-        val ipv4Compatible = (0 until 12).all { bytes[it].toInt() == 0 }
-        if (ipv4Compatible && bytes[12].toInt() == 127) {
-            throw WireFormatException("$field must not use a loopback host")
+        val ipv4Compatible = (0 until 12).all { bytes[it] == 0 }
+        if (ipv4Compatible && isBlockedIpv4FirstOctet(bytes[12])) {
+            throw WireFormatException("$field must not use a local or loopback host")
         }
-        val ipv4Translated = (0 until 8).all { bytes[it].toInt() == 0 } &&
-            bytes[8].toInt() == 0xFF && bytes[9].toInt() == 0xFF &&
-            bytes[10].toInt() == 0 && bytes[11].toInt() == 0
-        if (ipv4Translated && bytes[12].toInt() == 127) {
-            throw WireFormatException("$field must not use a loopback host")
+        val ipv4Translated = (0 until 8).all { bytes[it] == 0 } &&
+            bytes[8] == 0xFF && bytes[9] == 0xFF &&
+            bytes[10] == 0 && bytes[11] == 0
+        if (ipv4Translated && isBlockedIpv4FirstOctet(bytes[12])) {
+            throw WireFormatException("$field must not use a local or loopback host")
         }
     }
+
+    private fun isBlockedIpv4FirstOctet(firstOctet: Int): Boolean =
+        firstOctet == 127 || firstOctet == 0
 
     private fun parseIpv6(field: String, raw: String): ByteArray {
         if (raw.isEmpty() || raw.contains('%')) {
@@ -553,8 +586,8 @@ object HandoffValidation {
                     throw WireFormatException("$field must be a valid http(s) URL")
                 }
                 val ipv4 = parseEmbeddedIpv4(field, token)
-                groups.add((ipv4 ushr 8) and 0xFF)
-                groups.add(ipv4 and 0xFF)
+                groups.add((ipv4 ushr 16) and 0xFFFF)
+                groups.add(ipv4 and 0xFFFF)
             } else {
                 if (token.length !in 1..4 || !token.all { it in '0'..'9' || it in 'a'..'f' }) {
                     throw WireFormatException("$field must be a valid http(s) URL")

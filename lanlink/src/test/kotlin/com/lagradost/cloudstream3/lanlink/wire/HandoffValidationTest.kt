@@ -49,21 +49,27 @@ class HandoffValidationTest {
             "https://[::ffff:127.0.0.1]/video",
             "https://[::ffff:7f00:1]/video",
             "https://[::ffff:0:127.0.0.1]/video",
+            "https://[::ffff:127.255.0.1]/video",
+            "https://[::ffff:127.255.255.254]/video",
+            "https://[::127.0.0.1]/video",
+            "https://[::ffff:0.0.0.0]/video",
+            "https://0.0.0.0/video",
+            "https://0/video",
+            "https://0x0/video",
+            "https://0.0/video",
         )
-        for (bad in badUrls) {
-            assertRejected(sample.copy(links = listOf(link.copy(url = bad)) + sample.links.drop(1)))
+        badUrls.forEachIndexed { index, bad ->
+            try {
+                assertRejected(sample.copy(links = listOf(link.copy(url = bad)) + sample.links.drop(1)))
+            } catch (error: AssertionError) {
+                throw AssertionError("badUrls index $index failed", error)
+            }
         }
 
         // Every URL-shaped field uses the same policy.
         assertRejected(sample.copy(header = sample.header.copy(url = "file:///etc/passwd")))
         assertRejected(sample.copy(header = sample.header.copy(poster = "https://127.0.0.1/poster.png")))
         assertRejected(sample.copy(episode = sample.episode.copy(poster = "https://localhost/poster.png")))
-        assertRejected(
-            sample.copy(
-                links = listOf(link.copy(referer = "https://user:pass@media.example/page")) +
-                    sample.links.drop(1),
-            ),
-        )
         assertRejected(
             sample.copy(
                 links = listOf(
@@ -74,6 +80,35 @@ class HandoffValidationTest {
         assertRejected(
             sample.copy(subs = listOf(sample.subs[0].copy(url = "file:///tmp/sub.vtt"))),
         )
+
+        // Referer is metadata, not a fetched URL: non-http/local/userinfo values stay as safe text.
+        val referers = listOf(
+            "android-app://com.example/page",
+            "http://localhost/page",
+            "https://user:pass@media.example/page",
+            "https://media.example/page",
+        )
+        for (referer in referers) {
+            val withReferer = sample.copy(
+                links = listOf(link.copy(referer = referer)) + sample.links.drop(1),
+            )
+            val decoded = WireCodec.decode(
+                WireCodec.encode(WireCodec.handoffEnvelope(withReferer, 4)),
+            ) as WireMessage.Known
+            assertEquals(referer, ((decoded.payload as Handoff).links[0]).referer)
+        }
+        for (badReferer in listOf(
+            "https://media.example/page\r\nX-Injected: yes",
+            "https://media.example/page\u0000tail",
+            "https://media.example/page\u202Etail",
+            "a".repeat(8_193),
+        )) {
+            assertRejected(
+                sample.copy(
+                    links = listOf(link.copy(referer = badReferer)) + sample.links.drop(1),
+                ),
+            )
+        }
 
         // Decode validates too, before returning any known payload.
         val validEncoded = WireCodec.encode(WireCodec.handoffEnvelope(sample, 1))
@@ -426,6 +461,11 @@ class HandoffValidationTest {
         }
         assertRejected(sample.copy(profile = sample.profile.copy(peerId = id128 + "a")))
         assertAccepted(sample.copy(profile = sample.profile.copy(peerId = id128)))
+        assertAccepted(sample.copy(profile = sample.profile.copy(peerId = "peer 客厅-1")))
+        assertRejected(sample.copy(profile = sample.profile.copy(peerId = "peer\u0000id")))
+        val peerText = sample.copy(profile = sample.profile.copy(peerId = "peer 客厅-1"))
+        assertFalse(peerText.profile.toString().contains("客厅"))
+        assertFalse(peerText.profile.toString().contains("peer "))
 
         // Binding generations are positive; account indices are non-negative.
         assertAccepted(sample.copy(profile = sample.profile.copy(bindingGen = 1)))
@@ -435,6 +475,14 @@ class HandoffValidationTest {
         assertAccepted(sample.copy(profile = sample.profile.copy(phoneAccountKeyIndex = 0)))
         assertRejected(sample.copy(profile = sample.profile.copy(tvAccountKeyIndex = -1)))
         assertAccepted(sample.copy(profile = sample.profile.copy(tvAccountKeyIndex = 0)))
+
+        // Episode numeric fields are non-negative; future siblings are bounded.
+        assertRejected(sample.copy(episode = sample.episode.copy(episode = -1)))
+        assertRejected(sample.copy(episode = sample.episode.copy(index = -1)))
+        assertRejected(sample.copy(episode = sample.episode.copy(position = -1L)))
+        assertRejected(sample.copy(episode = sample.episode.copy(duration = -1L)))
+        assertAccepted(sample.copy(siblings = listOf(sample.episode)))
+        assertRejected(sample.copy(siblings = List(65) { sample.episode }))
 
         val offer = ProfileBindingOffer("request-1", 0, "Phone Profile", "Pixel 9")
         val quote = ProfileBindingQuote("request-1", 0, "TV Profile", "Living Room TV", "Pixel 9", 1)
@@ -539,10 +587,19 @@ class HandoffValidationTest {
             )
         }
 
+        // Case-variant duplicates fail closed instead of dropping or overriding a value.
+        assertRejected(
+            sample.copy(
+                links = listOf(
+                    link.copy(headers = mapOf("X-Metadata" to "one", "x-metadata" to "two")),
+                ) + sample.links.drop(1),
+            ),
+        )
+
         // Non-credential names remain accepted and preserve original casing/value.
         val allowed = mapOf(
             "Referer" to "https://media.example/page",
-            "referer" to "https://media.example/other",
+            "Referer-Info" to "https://media.example/other",
             "User-Agent" to "TVLinkTest/1.0",
             "X-Cookie" to "value-1",
             "X-Authorization" to "value-2",
@@ -623,6 +680,12 @@ class HandoffValidationTest {
         assertTrue(
             WireCodec.handoffStatusEnvelope(rejected.copy(reasonDetail = null), 89).t == "HandoffStatus",
         )
+        val colonName = WireCodec.decode(
+            WireCodec.encode(
+                WireCodec.handoffStatusEnvelope(rejected.copy(reasonDetail = "Kids: A"), 93),
+            ),
+        ) as WireMessage.Known
+        assertEquals("Kids: A", (colonName.payload as HandoffStatus).reasonDetail)
         val badDetails = listOf(
             "a\u0000b", "a\nb", "a\rb", "a\u202Eb", "a\u2028b", "a\u2029b",
             "https://evil.example/profile", "//evil.example/profile", "www.evil.example",
@@ -684,11 +747,34 @@ class HandoffValidationTest {
             assertNoValue(error, value)
         }
 
-        // Unknown envelope type remains Ignore; unknown JSON keys are ignored.
+        // Unknown envelope type remains Ignore even with an otherwise invalid re;
+        // unknown JSON keys are ignored.
         val unknownEnvelope = WireCodec.encode(
-            WireEnvelope(1, 1, t = "FutureType", body = JsonObject(mapOf("future" to JsonPrimitive("x")))),
+            WireEnvelope(
+                1,
+                1,
+                re = "not an opaque/id",
+                t = "FutureType",
+                body = JsonObject(mapOf("future" to JsonPrimitive("x"))),
+            ),
         )
         assertEquals(WireMessage.Ignore, WireCodec.decode(unknownEnvelope))
+        assertThrowsWireFormat {
+            WireCodec.encode(
+                WireEnvelope(
+                    1,
+                    1,
+                    re = "not an opaque/id",
+                    t = "HandoffStatus",
+                    body = JsonObject(
+                        mapOf(
+                            "id" to JsonPrimitive("status-1"),
+                            "state" to JsonPrimitive("RECEIVED"),
+                        ),
+                    ),
+                ),
+            )
+        }
 
         // Error messages and toString never echo untrusted values.
         val secretUrl = "https://127.0.0.1/secret-path?token=secret-token-value"

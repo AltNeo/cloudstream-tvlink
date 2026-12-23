@@ -55,6 +55,14 @@ object WireCodec {
 
     private const val VERSION_MISMATCH_REASON = "version"
 
+    private val STRICT_RE_TYPES = setOf(
+        "Handoff",
+        "HandoffStatus",
+        "ProfileBindingOffer",
+        "ProfileBindingQuote",
+        "ProfileBindingDecision",
+    )
+
     private val json = Json {
         ignoreUnknownKeys = true
         explicitNulls = false
@@ -193,7 +201,9 @@ object WireCodec {
             || (envelope.gen != null && envelope.gen < 0) || envelope.body !is JsonObject) {
             throw WireFormatException("invalid envelope fields")
         }
-        envelope.re?.let { HandoffValidation.validateOpaqueId("WireEnvelope.re", it) }
+        if (envelope.t in STRICT_RE_TYPES) {
+            envelope.re?.let { HandoffValidation.validateOpaqueId("WireEnvelope.re", it) }
+        }
         if (envelope.t == "Handoff") {
             val bodySize = try {
                 utf8Size(json.encodeToString(JsonElement.serializer(), envelope.body))
