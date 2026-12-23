@@ -45,9 +45,12 @@ class PortabilityCheckTest {
         type = type,
     )
 
-    private fun drmLink(url: String = "https://media.example/drm.mpd"): ExtractorLink = runBlocking {
+    private fun drmLink(
+        url: String = "https://media.example/drm.mpd",
+        source: String = "PlainProvider",
+    ): ExtractorLink = runBlocking {
         newDrmExtractorLink(
-            source = "PlainProvider",
+            source = source,
             name = "Placeholder DRM",
             url = url,
             type = ExtractorLinkType.DASH,
@@ -55,8 +58,8 @@ class PortabilityCheckTest {
         )
     }
 
-    private fun playlistLink(): ExtractorLink = ExtractorLinkPlayList(
-        source = "PlainProvider",
+    private fun playlistLink(source: String = "PlainProvider"): ExtractorLink = ExtractorLinkPlayList(
+        source = source,
         name = "Placeholder playlist",
         playlist = listOf(PlayListItem("https://media.example/part-1.mp4", 1_000_000L)),
         referer = "https://media.example/watch",
@@ -288,5 +291,150 @@ class PortabilityCheckTest {
             assertFalse(forbidden, diagnostics.contains(forbidden))
         }
         assertTrue(diagnostics.contains("sendable=1"))
+    }
+
+    @Test
+    fun portability_counts_by_source_without_urls_or_logs() {
+        val lookup = lookup()
+        val validOne = directLink(
+            source = "ProviderOne",
+            url = "https://media.example/one-valid.mp4",
+            referer = "https://media.example/one-watch",
+            headers = mapOf(
+                "User-Agent" to "ProviderOneUA/1.0",
+                "X-Custom" to "one-keep-me",
+            ),
+        )
+        val validTwo = directLink(
+            source = "ProviderTwo",
+            url = "https://media.example/two-valid.m3u8",
+            type = ExtractorLinkType.M3U8,
+            referer = "https://media.example/two-watch",
+        )
+        val oneCredential = directLink(
+            source = "ProviderOne",
+            url = "https://media.example/one-credential.mp4",
+            headers = mapOf("aUtHoRiZaTiOn" to "Bearer placeholder-one-secret-token"),
+        )
+        val oneDrm = drmLink(
+            url = "https://media.example/one-drm.mpd",
+            source = "ProviderOne",
+        )
+        val twoCredential = directLink(
+            source = "ProviderTwo",
+            url = "https://media.example/two-credential.mp4",
+            headers = mapOf("cOoKiE" to "session=placeholder-two-cookie-secret"),
+        )
+        val twoPlaylist = playlistLink(source = "ProviderTwo")
+        val twoMagnet = directLink(
+            source = "ProviderTwo",
+            url = "magnet:?xt=urn:btih:placeholder-two-magnet",
+            type = ExtractorLinkType.MAGNET,
+        )
+        val inputs = listOf(
+            validOne,
+            twoCredential,
+            oneDrm,
+            validTwo,
+            twoPlaylist,
+            oneCredential,
+            twoMagnet,
+        )
+
+        val capturedOut = ByteArrayOutputStream()
+        val capturedErr = ByteArrayOutputStream()
+        val originalOut = System.out
+        val originalErr = System.err
+        val result: PortabilityResult
+        val rendered: String
+        val renderedCounts: String
+        val renderedSourceValues: String
+        val renderedSourceMap: String
+        try {
+            System.setOut(PrintStream(capturedOut))
+            System.setErr(PrintStream(capturedErr))
+            result = PortabilityCheck.evaluate(inputs, lookup)
+            rendered = result.toString()
+            renderedCounts = result.counts.toString()
+            renderedSourceValues = result.droppedBySource.values.joinToString { it.toString() }
+            renderedSourceMap = result.droppedBySource.toString()
+        } finally {
+            System.setOut(originalOut)
+            System.setErr(originalErr)
+        }
+
+        assertEquals(PortabilityCounts(sendable = 2, requiresPhone = 2, unsupported = 3), result.counts)
+        assertEquals(listOf(validOne, validTwo), result.links)
+        assertSame(validOne, result.links[0])
+        assertEquals("https://media.example/one-watch", result.links[0].referer)
+        assertEquals(
+            mapOf("User-Agent" to "ProviderOneUA/1.0", "X-Custom" to "one-keep-me"),
+            result.links[0].headers,
+        )
+        assertEquals(setOf("ProviderOne", "ProviderTwo"), result.droppedBySource.keys)
+        assertEquals(
+            SourceDropCounts(requiresPhone = 1, unsupported = 1),
+            result.droppedBySource["ProviderOne"],
+        )
+        assertEquals(
+            SourceDropCounts(requiresPhone = 1, unsupported = 2),
+            result.droppedBySource["ProviderTwo"],
+        )
+        assertEquals(2, result.droppedBySource.getValue("ProviderOne").dropped)
+        assertEquals(3, result.droppedBySource.getValue("ProviderTwo").dropped)
+
+        @Suppress("UNCHECKED_CAST")
+        val mutableSourceCounts = result.droppedBySource as MutableMap<String, SourceDropCounts>
+        var immutable = false
+        try {
+            mutableSourceCounts.clear()
+        } catch (_: UnsupportedOperationException) {
+            immutable = true
+        }
+        assertTrue(immutable)
+
+        assertEquals("", capturedOut.toByteArray().decodeToString())
+        assertEquals("", capturedErr.toByteArray().decodeToString())
+        assertEquals(
+            "PortabilityResult(sendable=2, requiresPhone=2, unsupported=3)",
+            rendered,
+        )
+        val countsOnly = rendered + "\n" + renderedCounts + "\n" + renderedSourceValues
+        listOf(
+            "media.example",
+            "one-valid",
+            "two-valid",
+            "one-credential",
+            "two-credential",
+            "placeholder-one-secret-token",
+            "placeholder-two-cookie-secret",
+            "ProviderOneUA",
+            "Authorization",
+            "Cookie",
+            "User-Agent",
+            "X-Custom",
+            "ProviderOne",
+            "ProviderTwo",
+        ).forEach { forbidden ->
+            assertFalse(forbidden, countsOnly.contains(forbidden))
+        }
+        listOf(
+            "media.example",
+            "one-valid",
+            "two-valid",
+            "one-credential",
+            "two-credential",
+            "placeholder-one-secret-token",
+            "placeholder-two-cookie-secret",
+            "ProviderOneUA",
+            "Authorization",
+            "Cookie",
+            "User-Agent",
+            "X-Custom",
+        ).forEach { forbidden ->
+            assertFalse(forbidden, renderedSourceMap.contains(forbidden))
+        }
+        assertTrue(renderedSourceMap.contains("ProviderOne"))
+        assertTrue(renderedSourceMap.contains("ProviderTwo"))
     }
 }

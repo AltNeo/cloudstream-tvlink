@@ -6,6 +6,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkPlayList
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import java.net.URI
 import java.net.URISyntaxException
+import java.util.Collections
 import java.util.Locale
 
 enum class PortabilityDecision {
@@ -34,16 +35,28 @@ data class PortabilityCounts(
         "PortabilityCounts(sendable=$sendable, requiresPhone=$requiresPhone, unsupported=$unsupported)"
 }
 
+data class SourceDropCounts(
+    val requiresPhone: Int,
+    val unsupported: Int,
+) {
+    val dropped: Int get() = requiresPhone + unsupported
+
+    override fun toString(): String =
+        "SourceDropCounts(requiresPhone=$requiresPhone, unsupported=$unsupported, dropped=$dropped)"
+}
+
 class PortabilityResult internal constructor(
     val links: List<ExtractorLink>,
     val counts: PortabilityCounts,
+    /** Explicit source-name-only dropped summary; no URLs, headers or secrets. */
+    val droppedBySource: Map<String, SourceDropCounts>,
 ) {
     val sendableCount: Int get() = counts.sendable
     val requiresPhoneCount: Int get() = counts.requiresPhone
     val unsupportedCount: Int get() = counts.unsupported
     val totalCount: Int get() = counts.total
 
-    /** Counts only: never include links, URLs, headers or credential values. */
+    /** Aggregate counts only: never dump links, source names, URLs or headers implicitly. */
     override fun toString(): String = "PortabilityResult($counts)"
 }
 
@@ -83,6 +96,7 @@ object PortabilityCheck {
         capabilities: ProviderCapabilityLookup,
     ): PortabilityResult {
         val kept = ArrayList<ExtractorLink>()
+        val droppedBySource = LinkedHashMap<String, MutableSourceDropCounts>()
         var sendable = 0
         var requiresPhone = 0
         var unsupported = 0
@@ -92,14 +106,37 @@ object PortabilityCheck {
                     kept += link
                     sendable += 1
                 }
-                PortabilityDecision.RequiresPhone -> requiresPhone += 1
-                PortabilityDecision.Unsupported -> unsupported += 1
+                PortabilityDecision.RequiresPhone -> {
+                    requiresPhone += 1
+                    droppedBySource.getOrPut(link.source) { MutableSourceDropCounts() }
+                        .requiresPhone += 1
+                }
+                PortabilityDecision.Unsupported -> {
+                    unsupported += 1
+                    droppedBySource.getOrPut(link.source) { MutableSourceDropCounts() }
+                        .unsupported += 1
+                }
+            }
+        }
+        val sourceCounts = LinkedHashMap<String, SourceDropCounts>()
+        for ((source, value) in droppedBySource) {
+            if (value.requiresPhone > 0 || value.unsupported > 0) {
+                sourceCounts[source] = SourceDropCounts(
+                    requiresPhone = value.requiresPhone,
+                    unsupported = value.unsupported,
+                )
             }
         }
         return PortabilityResult(
-            links = kept,
+            links = Collections.unmodifiableList(kept),
             counts = PortabilityCounts(sendable, requiresPhone, unsupported),
+            droppedBySource = Collections.unmodifiableMap(sourceCounts),
         )
+    }
+
+    private class MutableSourceDropCounts {
+        var requiresPhone: Int = 0
+        var unsupported: Int = 0
     }
 
     private val credentialHeaders = setOf(
