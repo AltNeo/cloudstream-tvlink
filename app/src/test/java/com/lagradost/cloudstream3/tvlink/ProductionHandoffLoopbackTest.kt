@@ -128,15 +128,20 @@ class ProductionHandoffLoopbackTest {
 
     private suspend fun awaitStatus(
         backend: TvLinkPhoneHandoff,
+        operationId: String,
         timeoutMillis: Long = 8_000L,
         predicate: (TvHandoffStatus) -> Boolean,
     ) {
         val deadline = System.nanoTime() + timeoutMillis * 1_000_000L
         while (System.nanoTime() < deadline) {
-            if (predicate(backend.status.value.status)) return
+            val update = backend.status.value
+            if (update.operationId == operationId && predicate(update.status)) return
             delay(20)
         }
-        throw AssertionError("expected phone status not reached; last=${backend.status.value.status::class.simpleName}")
+        val last = backend.status.value
+        throw AssertionError(
+            "expected phone status for op=$operationId not reached; lastOp=${last.operationId} last=${last.status::class.simpleName}",
+        )
     }
 
     @Test
@@ -324,13 +329,13 @@ class ProductionHandoffLoopbackTest {
             // Second active send (different id and same id) is rejected busy, preserving first.
             val second = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-e2e-2")
             withContext(Dispatchers.IO) { wiring.backend.send(tvDeviceId, second) }
-            awaitStatus(wiring.backend) {
+            awaitStatus(wiring.backend, "op-e2e-2") {
                 it is TvHandoffStatus.CantPlay && it.failure == HandoffFailure.BUSY
             }
             assertEquals("TV is busy", HandoffText.reason(HandoffFailure.BUSY))
             val sameId = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-e2e-1")
             withContext(Dispatchers.IO) { wiring.backend.send(tvDeviceId, sameId) }
-            awaitStatus(wiring.backend) {
+            awaitStatus(wiring.backend, "op-e2e-1") {
                 it is TvHandoffStatus.CantPlay && it.failure == HandoffFailure.BUSY
             }
             assertEquals("op-e2e-1", wiring.backend.status.value.operationId)
@@ -343,7 +348,7 @@ class ProductionHandoffLoopbackTest {
             assertTrue(receiverPort.tvOk(tvPrompt.handle))
             assertTrue(withContext(Dispatchers.IO) { phoneOperation.allow() })
 
-            awaitStatus(wiring.backend) { it is TvHandoffStatus.Playing }
+            awaitStatus(wiring.backend, "op-e2e-1") { it is TvHandoffStatus.Playing }
             assertTrue("TV must launch player", tvHost.navigations.get() >= 1)
             sendJob.join()
 
@@ -365,7 +370,7 @@ class ProductionHandoffLoopbackTest {
             // Existing approved binding sends Handoff directly after reconnect.
             val direct = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-e2e-direct")
             val directJob = scope.launch { wiring.backend.send(tvDeviceId, direct) }
-            awaitStatus(wiring.backend) { it is TvHandoffStatus.Playing }
+            awaitStatus(wiring.backend, "op-e2e-direct") { it is TvHandoffStatus.Playing }
             assertTrue("TV must launch direct Handoff", tvHost.navigations.get() >= 2)
             directJob.join()
 
@@ -378,7 +383,7 @@ class ProductionHandoffLoopbackTest {
             awaitTvPrompt(receiverPort)
             val declinePhoneHandle = requireNotNull(wiring.backend.promptOwner(declinePhonePrompt.requestId))
             assertTrue(withContext(Dispatchers.IO) { declinePhoneHandle.cancel() })
-            awaitStatus(wiring.backend) { it == TvHandoffStatus.Declined }
+            awaitStatus(wiring.backend, "op-decline-phone") { it == TvHandoffStatus.Declined }
             declinePhoneJob.join()
             val tvClearDeadline = System.nanoTime() + 2_000_000_000L
             while (receiverPort.prompt.value != null && System.nanoTime() < tvClearDeadline) delay(20)
@@ -390,7 +395,7 @@ class ProductionHandoffLoopbackTest {
             val declineTvPrompt = awaitTvPrompt(receiverPort)
             assertTrue(receiverPort.promptRendered(declineTvPrompt.handle, resumed = true))
             assertTrue(receiverPort.tvCancel(declineTvPrompt.handle))
-            awaitStatus(wiring.backend) { it == TvHandoffStatus.Declined }
+            awaitStatus(wiring.backend, "op-decline-tv") { it == TvHandoffStatus.Declined }
             declineTvJob.join()
             delay(100)
 
@@ -400,7 +405,7 @@ class ProductionHandoffLoopbackTest {
             val reconnectPrompt = awaitPhonePrompt(wiring.backend)
             awaitTvPrompt(receiverPort)
             phoneRuntime.disconnect()
-            awaitStatus(wiring.backend) {
+            awaitStatus(wiring.backend, "op-reconnect-prompt") {
                 it is TvHandoffStatus.CantPlay && it.failure == HandoffFailure.DISCONNECTED && it.canPlayHere
             }
             assertNull(wiring.backend.promptOwner(reconnectPrompt.requestId))
