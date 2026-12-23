@@ -30,12 +30,13 @@ internal class HandoffActorCore(private val label: String) : AutoCloseable {
     val effectDispatcher: kotlinx.coroutines.CoroutineDispatcher get() = dispatcher
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val closed = AtomicBoolean(false)
-    private var current: Lease? = null
+    @Volatile private var current: Lease? = null
     private val sessions = ConcurrentHashMap<ActorOrigin, AtomicBoolean>()
     private val notifications = ConcurrentHashMap<ActorOrigin, Lease>()
 
-    internal class Lease(val origin: ActorOrigin, val operation: Long, val valid: AtomicBoolean) {
-        fun requireValid() { check(valid.get()) { "EndedEffect" } }
+    internal class Lease(val origin: ActorOrigin, val operation: Long, val valid: AtomicBoolean,
+                         private val session: AtomicBoolean) {
+        fun requireValid() { check(valid.get() && session.get()) { "EndedEffect" } }
     }
 
     fun post(block: () -> Unit): Boolean {
@@ -57,8 +58,8 @@ internal class HandoffActorCore(private val label: String) : AutoCloseable {
             current = null
         }
         if (origin != null && live && operation > 0 && current == null) {
-            sessions.computeIfAbsent(origin) { AtomicBoolean(true) }
-            current = Lease(origin, operation, AtomicBoolean(true))
+            val session = sessions.computeIfAbsent(origin) { AtomicBoolean(true) }
+            current = Lease(origin, operation, AtomicBoolean(true), session)
         }
     }
 
@@ -67,13 +68,26 @@ internal class HandoffActorCore(private val label: String) : AutoCloseable {
         val old = notifications[origin]
         if (old?.operation == operation) return
         old?.valid?.set(false)
-        notifications[origin] = Lease(origin, operation, AtomicBoolean(true))
+        notifications[origin] = Lease(origin, operation, AtomicBoolean(true),
+            sessions.computeIfAbsent(origin) { AtomicBoolean(true) })
     }
 
     fun closeSession(origin: ActorOrigin) {
         sessions.computeIfAbsent(origin) { AtomicBoolean(false) }.set(false)
         current?.takeIf { it.origin == origin }?.valid?.set(false)
         notifications.remove(origin)?.valid?.set(false)
+    }
+
+    /** Synchronous revocation fence; it never waits for the mailbox or I/O lane. */
+    fun fencePeer(peerId: String) {
+        sessions.keys.filter { it.peerId == peerId }.forEach(::closeSession)
+        current?.takeIf { it.origin.peerId == peerId }?.let { closeSession(it.origin) }
+    }
+
+    fun isCurrent(origin: ActorOrigin, operation: Long): Boolean {
+        val lease = current
+        return lease?.origin == origin && lease.operation == operation && lease.valid.get() &&
+            sessions[origin]?.get() == true
     }
 
     /** Mailbox only. Cleanup is session-bound but may finish after an operation becomes terminal. */

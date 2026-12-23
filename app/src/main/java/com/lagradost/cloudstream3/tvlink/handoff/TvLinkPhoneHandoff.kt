@@ -189,6 +189,15 @@ internal class TvLinkPhoneHandoff(
     private fun isActivePhase(p: PhonePhase): Boolean =
         p is PhoneCheckBinding || p is PhoneConsenting || p is PhoneSending || p is PhoneConnecting
 
+    fun onPeerForgotten(peerId: String) {
+        core.fencePeer(peerId)
+        submit {
+            val origin = currentActiveOrigin()?.takeIf { it.peerId == peerId }
+                ?: ActorOrigin(0L, peerId)
+            reduceAndApply(PhoneForget(origin, currentActiveId(), peerId, clockMillis()))
+        }
+    }
+
     private fun submit(block: () -> Unit) { core.post(block) }
 
     private fun submitEvent(event: PhoneEvent) = submit {
@@ -446,6 +455,7 @@ internal class TvLinkPhoneHandoff(
                         tvProfile = effect.tvProfile,
                         phoneDecision = effect.phoneDecision,
                         tvDecision = effect.tvDecision,
+                        stillCurrent = { core.isCurrent(effect.origin, effect.actorOpId) },
                     ) }
                     PhoneDone.PersistDone(ok)
                 }

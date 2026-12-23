@@ -180,6 +180,15 @@ internal class TvLinkReceiverSessionPort(
         }
     }
 
+    fun onPeerForgotten(peerId: String) {
+        core.fencePeer(peerId)
+        submit {
+            val origin = currentActiveOrigin()?.takeIf { it.peerId == peerId }
+                ?: ActorOrigin(0L, peerId)
+            reduceAndApply(com.lagradost.cloudstream3.tvlink.handoff.TvForget(origin, currentActiveId(), peerId, clockMillis()))
+        }
+    }
+
     private fun submit(block: () -> Unit) { core.post(block) }
 
     private fun sessionOrigin(session: ReceiverSessionTransport): ActorOrigin? {
@@ -416,6 +425,7 @@ internal class TvLinkReceiverSessionPort(
                         tvProfile = effect.tvProfile,
                         phoneDecision = effect.phoneDecision,
                         tvDecision = effect.tvDecision,
+                        stillCurrent = { core.isCurrent(effect.origin, effect.actorOpId) },
                     ) }
                     TvDone.PersistDone(ok)
                 }
@@ -535,7 +545,7 @@ internal class TvLinkReceiverSessionPort(
                         snapshot.caller?.peerId != effect.origin.peerId || snapshot.caller?.hasPlayGrant != true ||
                         expectedProfile == null || snapshot.profile != expectedProfile || snapshot.profile?.locked != false ||
                         snapshot.profile?.accountKeyIndex != effect.handoff.profile.tvAccountKeyIndex ||
-                        !session.isLive() || !session.authorizePlay() || !lease.valid.get() || token == null) {
+                        !session.isLive() || !session.authorizePlay() || !core.isCurrent(effect.origin, effect.actorOpId) || token == null) {
                         TvNavigationOutcome.NOT_RUN
                     } else {
                         val generator = RemoteLinkGenerator(listOf(mapped.episode), mapped.links, mapped.subtitles, mapped.preferredLink)

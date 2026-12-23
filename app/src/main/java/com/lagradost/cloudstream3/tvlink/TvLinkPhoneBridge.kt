@@ -12,8 +12,15 @@ internal object TvLinkPhoneBridge {
         this.bindingStore = bindingStore
     }
 
+    @Volatile private var handoff: com.lagradost.cloudstream3.tvlink.handoff.TvLinkPhoneHandoff? = null
+
+    fun installHandoff(backend: com.lagradost.cloudstream3.tvlink.handoff.TvLinkPhoneHandoff?) {
+        handoff = backend
+    }
+
     fun onPeerForgotten(peerId: String) {
-        try { bindingStore?.forgetPeer(peerId) } catch (_: Throwable) {}
+        handoff?.onPeerForgotten(peerId)
         runtime?.onPeerForgotten(peerId)
+        try { bindingStore?.forgetPeer(peerId) } catch (_: Throwable) {}
     }
 }

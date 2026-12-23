@@ -101,8 +101,9 @@ internal object TvLinkReceiverBridge {
     }
 
     fun onPeerForgotten(peerId: String) {
-        try { bindingStore?.forgetPeer(peerId) } catch (_: Throwable) {}
+        (sessionPort as? TvLinkReceiverSessionPort)?.onPeerForgotten(peerId)
         runtime?.onPeerForgotten(peerId)
+        try { bindingStore?.forgetPeer(peerId) } catch (_: Throwable) {}
     }
 
     fun setPairingScreenVisible(visible: Boolean) {
