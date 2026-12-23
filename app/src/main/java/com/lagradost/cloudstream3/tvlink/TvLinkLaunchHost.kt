@@ -61,7 +61,7 @@ interface TvLaunchHostPort {
         authenticatedPeerId: String,
     ): TvLaunchHostSnapshot?
 
-    suspend fun navigateToPlayer(
+    fun navigateToPlayer(
         mainSnapshot: TvLaunchHostSnapshot,
         generator: RemoteLinkGenerator,
         session: TvLaunchSession,
@@ -123,13 +123,13 @@ internal class TvLinkLaunchHost(
         null
     }
 
-    override suspend fun navigateToPlayer(
+    override fun navigateToPlayer(
         mainSnapshot: TvLaunchHostSnapshot,
         generator: RemoteLinkGenerator,
         session: TvLaunchSession,
         onAccepted: () -> Unit,
-    ): Boolean = withContext(mainDispatcher) {
-        if (mainSnapshot.kind != TvLaunchHostKind.MAIN) return@withContext false
+    ): Boolean {
+        if (mainSnapshot.kind != TvLaunchHostKind.MAIN) return false
         session.withLive {
             val current = TvLink.currentLaunchHost() ?: return@withLive false
             if (current.host != ReceiverHost.MAIN) return@withLive false

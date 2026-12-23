@@ -105,7 +105,7 @@ class TvLauncherTest {
             return afterSettings
         }
 
-        override suspend fun navigateToPlayer(
+        override fun navigateToPlayer(
             mainSnapshot: TvLaunchHostSnapshot,
             generator: RemoteLinkGenerator,
             session: TvLaunchSession,

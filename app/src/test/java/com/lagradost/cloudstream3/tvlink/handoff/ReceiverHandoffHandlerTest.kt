@@ -112,7 +112,7 @@ class ReceiverHandoffHandlerTest {
             settingsSnapshot: TvLaunchHostSnapshot,
             authenticatedPeerId: String,
         ): TvLaunchHostSnapshot? = snapshot
-        override suspend fun navigateToPlayer(
+        override fun navigateToPlayer(
             mainSnapshot: TvLaunchHostSnapshot,
             generator: RemoteLinkGenerator,
             session: TvLaunchSession,

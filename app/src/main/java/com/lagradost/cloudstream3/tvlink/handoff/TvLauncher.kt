@@ -8,6 +8,7 @@ import com.lagradost.cloudstream3.tvlink.TvLaunchHostKind
 import com.lagradost.cloudstream3.tvlink.TvLaunchHostPort
 import com.lagradost.cloudstream3.tvlink.TvLaunchHostSnapshot
 import com.lagradost.cloudstream3.tvlink.TvLaunchSession
+import com.lagradost.cloudstream3.tvlink.TvLinkFailureLog
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -210,13 +211,15 @@ class TvLauncher(
                 }
             }
             if (!navigated) {
+                started.set(false)
                 return rejected(request, HandoffReason.not_ready)
             }
             started.set(true)
             return TvLaunchResult.Started(request.handoffId, request.episode.id)
         } catch (cancel: CancellationException) {
             throw cancel
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            TvLinkFailureLog.log("tv-launch", error)
             return rejected(request, HandoffReason.not_ready)
         } finally {
             if (!started.get()) {
@@ -255,7 +258,8 @@ class TvLauncher(
             bindingLookup(request.authenticatedPeerId)
         } catch (cancel: CancellationException) {
             throw cancel
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            TvLinkFailureLog.log("binding-lookup", error)
             null
         }
         val gate = ProfileGate.evaluate(

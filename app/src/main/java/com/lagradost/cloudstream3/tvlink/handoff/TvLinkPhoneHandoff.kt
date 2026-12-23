@@ -11,6 +11,7 @@ import com.lagradost.cloudstream3.tvlink.BindingConsentPrompt
 import com.lagradost.cloudstream3.tvlink.ProfileBindingConsentUiState
 import com.lagradost.cloudstream3.tvlink.ProfileConsentRole
 import com.lagradost.cloudstream3.tvlink.TvLinkFailureLog
+import com.lagradost.cloudstream3.tvlink.TvLinkPhoneInbound
 import com.lagradost.cloudstream3.tvlink.TvLinkProfileConsent
 import java.util.Collections
 import kotlinx.coroutines.CancellationException
@@ -260,15 +261,20 @@ internal class TvLinkPhoneHandoff(
         session: ProfileBindingSessionContext,
     ): Boolean = coordinator.onHandoffStatus(status, session)
 
-    /** Generic adapter dispatch; [session] must be the captured origin snapshot of the frame. */
+    /** Typed adapter dispatch; [session] must be the captured origin snapshot of the frame. */
     fun deliverMessage(
-        payload: Any,
+        payload: TvLinkPhoneInbound,
         session: ProfileBindingSessionContext,
     ): Boolean = when (payload) {
-        is ProfileBindingQuote -> coordinator.onQuote(payload, session)
-        is ProfileBindingDecision -> coordinator.onTvDecision(payload, session)
-        is HandoffStatus -> coordinator.onHandoffStatus(payload, session)
-        else -> false
+        is TvLinkPhoneInbound.Quote -> coordinator.onQuote(payload.quote, session)
+        is TvLinkPhoneInbound.Decision -> coordinator.onTvDecision(payload.decision, session)
+        is TvLinkPhoneInbound.Status -> coordinator.onHandoffStatus(payload.status, session)
+        is TvLinkPhoneInbound.Offer -> {
+            // Offer is TV-bound; receiving it here is unexpected input: log safe class + end op.
+            TvLinkFailureLog.log("phone-inbound-unexpected", IllegalArgumentException())
+            coordinator.onUnexpectedInbound()
+            false
+        }
     }
 
     /** Owner of the phone prompt being shown; the UI captures it once and then acts only through it. */

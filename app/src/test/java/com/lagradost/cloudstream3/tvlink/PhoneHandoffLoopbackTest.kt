@@ -104,7 +104,7 @@ class PhoneHandoffLoopbackTest {
             settingsSnapshot: TvLaunchHostSnapshot,
             authenticatedPeerId: String,
         ): TvLaunchHostSnapshot = snapshotFor(authenticatedPeerId)
-        override suspend fun navigateToPlayer(
+        override fun navigateToPlayer(
             mainSnapshot: TvLaunchHostSnapshot,
             generator: RemoteLinkGenerator,
             session: TvLaunchSession,
@@ -334,8 +334,8 @@ class PhoneHandoffLoopbackTest {
                 }
             }
             assertEquals(phoneDeviceId, tvPrompt!!.authenticatedPeerId)
-            assertTrue(receiverPort.queuePromptRendered(requestId, resumed = true))
-            assertTrue(receiverPort.queueApprove(requestId))
+            assertTrue(receiverPort.promptRendered(requireNotNull(tvPrompt).handle, resumed = true))
+            assertTrue(receiverPort.tvOk(requireNotNull(tvPrompt).handle))
 
             withTimeout(10_000L) {
                 while (backend.status.value.status !is TvHandoffStatus.Playing) {

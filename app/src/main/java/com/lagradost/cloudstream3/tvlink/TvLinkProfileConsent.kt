@@ -99,6 +99,13 @@ class TvLinkProfileConsent(
         null
     }
     private var phonePending: PhonePending? = null
+    @Volatile private var lastTvOutcomeValue: ProfileBindingOutcome? = null
+
+    internal fun resetTvOutcome() {
+        lastTvOutcomeValue = null
+    }
+
+    internal fun lastTvOutcome(): ProfileBindingOutcome? = lastTvOutcomeValue
 
     /** Maps the currently visible prompt to the existing consent UI component model. */
     internal fun bindingConsentPrompt(): BindingConsentPrompt? {
@@ -527,6 +534,7 @@ class TvLinkProfileConsent(
     private fun onTvResult(result: ProfileBindingResult) {
         synchronized(lock) {
             if (role != ProfileConsentRole.TV) return
+            lastTvOutcomeValue = result.outcome
             mutableState.value = when (result.outcome) {
                 ProfileBindingOutcome.APPROVED -> ProfileBindingConsentUiState.Idle
                 ProfileBindingOutcome.DECLINED ->

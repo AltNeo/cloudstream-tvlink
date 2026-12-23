@@ -5,6 +5,7 @@ import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingOffer
 import com.lagradost.cloudstream3.tvlink.handoff.MappedWirePlayback
+import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingOutcome
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingSessionContext
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingStore
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingTransport
@@ -16,18 +17,68 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
-/** Prompt state owned by one exact TV live session/request identity. */
+/** Opaque TV operation handle retained from consent through AwaitHandoff and Launching. */
+internal class TvLinkOperationHandle(
+    internal val authenticatedPeerId: String,
+    internal val sessionToken: String,
+    internal val sessionGeneration: Long,
+) {
+    private val endedRef = AtomicBoolean(false)
+    @Volatile internal var consentDeadlineMs: Long = Long.MAX_VALUE
+    @Volatile internal var launchDeadlineMs: Long? = null
+    @Volatile internal var consentApproved: Boolean = false
+
+    val ended: Boolean get() = endedRef.get()
+
+    internal fun beginConsent(nowMillis: Long, windowMs: Long = 60_000L) {
+        consentDeadlineMs = nowMillis + windowMs
+        launchDeadlineMs = null
+        consentApproved = false
+        endedRef.set(false)
+    }
+
+    internal fun markConsentApproved() {
+        consentApproved = true
+    }
+
+    internal fun beginLaunch(nowMillis: Long, windowMs: Long = 10_000L) {
+        consentDeadlineMs = Long.MAX_VALUE
+        launchDeadlineMs = nowMillis + windowMs
+    }
+
+    internal fun end(): Boolean = endedRef.compareAndSet(false, true)
+
+    internal fun expired(nowMillis: Long): Boolean {
+        if (ended) return false
+        val launch = launchDeadlineMs
+        return if (launch != null) nowMillis >= launch else nowMillis >= consentDeadlineMs
+    }
+
+    internal fun sameSession(session: ReceiverSessionTransport): Boolean =
+        authenticatedPeerId == session.authenticatedPeerId &&
+            sessionToken == session.sessionToken &&
+            sessionGeneration == session.sessionGeneration
+
+    override fun toString(): String =
+        "TvLinkOperationHandle(peerPresent=${authenticatedPeerId.isNotBlank()}, " +
+            "sessionGeneration=$sessionGeneration)"
+}
+
+/** Prompt state owned by one exact TV live session/operation handle. */
 internal data class TvLinkOwnedPrompt(
     val requestId: String,
     val prompt: BindingConsentPrompt,
     val authenticatedPeerId: String,
     val sessionToken: String,
     val sessionGeneration: Long,
+    val handle: TvLinkOperationHandle,
 ) {
     override fun toString(): String =
         "TvLinkOwnedPrompt(role=${prompt.role}, requestPresent=${requestId.isNotBlank()}, " +
@@ -61,10 +112,18 @@ internal class TvLinkConsentHost(
     private var renderedRequestId: String? = null
     private var resumed = false
     private var lastContext: ProfileBindingSessionContext? = null
+    @Volatile private var operationHandle: TvLinkOperationHandle? = null
+
+    internal fun setOperationHandle(handle: TvLinkOperationHandle?) {
+        operationHandle = handle
+    }
+
+    internal fun currentOperationHandle(): TvLinkOperationHandle? = operationHandle
 
     fun onOffer(offer: ProfileBindingOffer): Boolean {
         val context = contextProvider() ?: return false
         lastContext = context
+        runtime.resetTvOutcome()
         val result = runtime.onOffer(offer, context)
         publish()
         return result
@@ -74,6 +133,44 @@ internal class TvLinkConsentHost(
         val context = contextProvider() ?: return false
         lastContext = context
         val result = runtime.onPhoneDecision(decision, context)
+        publish()
+        return result
+    }
+
+    fun onPromptRenderedHandle(handle: TvLinkOperationHandle, resumed: Boolean): Boolean {
+        if (operationHandle !== handle || handle.ended) return false
+        val requestId = runtime.bindingConsentPrompt()?.requestId ?: return false
+        this.resumed = resumed
+        if (!resumed) {
+            renderedRequestId = null
+            val hidden = runtime.onTvPromptHidden(requestId)
+            publish()
+            return hidden
+        }
+        renderedRequestId = requestId
+        val visible = runtime.onTvPromptVisible(requestId)
+        publish()
+        return visible
+    }
+
+    fun onTvOkHandle(handle: TvLinkOperationHandle): Boolean {
+        if (operationHandle !== handle || handle.ended) return false
+        if (!resumed) return false
+        val requestId = runtime.bindingConsentPrompt()?.requestId ?: return false
+        if (renderedRequestId != requestId) return false
+        val context = contextProvider() ?: return false
+        lastContext = context
+        val result = runtime.onTvOk(requestId, context)
+        publish()
+        return result
+    }
+
+    fun onTvCancelHandle(handle: TvLinkOperationHandle): Boolean {
+        if (operationHandle !== handle) return false
+        val requestId = runtime.bindingConsentPrompt()?.requestId ?: return false
+        val context = contextProvider() ?: return false
+        lastContext = context
+        val result = runtime.onTvCancel(requestId, context)
         publish()
         return result
     }
@@ -165,17 +262,25 @@ internal class TvLinkConsentHost(
 
     fun currentPrompt(): BindingConsentPrompt? = runtime.bindingConsentPrompt()
 
+    fun lastOutcome(): ProfileBindingOutcome? = runtime.lastTvOutcome()
+
+    fun isEligibleNow(): Boolean = contextProvider()?.isConsentEligible() == true
+
     private fun publish() {
         val ui = runtime.state.value
         val prompt = runtime.bindingConsentPrompt()
-        mutablePrompt.value = if (prompt != null && ui is ProfileBindingConsentUiState.Prompt) {
+        val handle = operationHandle
+        mutablePrompt.value = if (prompt != null && ui is ProfileBindingConsentUiState.Prompt &&
+            handle != null && !handle.ended
+        ) {
             val context = lastContext
             TvLinkOwnedPrompt(
                 requestId = prompt.requestId,
                 prompt = prompt,
-                authenticatedPeerId = context?.authenticatedPeerId.orEmpty(),
-                sessionToken = context?.sessionToken.orEmpty(),
-                sessionGeneration = context?.sessionGeneration ?: 0L,
+                authenticatedPeerId = context?.authenticatedPeerId ?: handle.authenticatedPeerId,
+                sessionToken = context?.sessionToken ?: handle.sessionToken,
+                sessionGeneration = context?.sessionGeneration ?: handle.sessionGeneration,
+                handle = handle,
             )
         } else {
             null
@@ -209,8 +314,9 @@ internal class TvLinkReceiverSessionPort(
         val handler: ReceiverHandoffHandler,
         var ticker: ScheduledFuture<*>? = null,
         /** Single in-flight handoff per session; cancelled with the session (terminal fence). */
-        val handoffJob: java.util.concurrent.atomic.AtomicReference<kotlinx.coroutines.Job?> =
-            java.util.concurrent.atomic.AtomicReference(null),
+        val handoffJob: AtomicReference<kotlinx.coroutines.Job?> = AtomicReference(null),
+        /** Opaque one-operation handle retained across consent, AwaitHandoff and Launching. */
+        val operation: AtomicReference<TvLinkOperationHandle?> = AtomicReference(null),
     )
 
     private val handoffScope = kotlinx.coroutines.CoroutineScope(
@@ -220,18 +326,48 @@ internal class TvLinkReceiverSessionPort(
     private val sessions = IdentityHashMap<ReceiverSessionTransport, SessionState>()
     private val mutablePrompt = MutableStateFlow<TvLinkOwnedPrompt?>(null)
     val prompt: StateFlow<TvLinkOwnedPrompt?> = mutablePrompt
-    @Volatile
-    private var activeState: SessionState? = null
-
     override fun onSessionOpened(session: ReceiverSessionTransport) {
         var hostRef: TvLinkConsentHost? = null
+        val stateRef = AtomicReference<SessionState?>(null)
         val host = TvLinkConsentHost(
             store = store,
             transport = session,
             contextProvider = { contextProvider(session) },
             clockMillis = clockMillis,
             onStateChanged = { state ->
-                mutablePrompt.value = hostRef?.prompt?.value
+                val sessionState = stateRef.get()
+                val owned = hostRef?.prompt?.value
+                synchronized(lock) {
+                    if (owned != null) {
+                        mutablePrompt.value = owned
+                    } else if (mutablePrompt.value?.handle?.sameSession(session) == true) {
+                        mutablePrompt.value = null
+                    }
+                }
+                if (sessionState != null) {
+                    when (state) {
+                        ProfileBindingConsentUiState.Idle -> {
+                            val op = sessionState.operation.get()
+                            if (op != null && !op.ended) {
+                                if (sessionState.host.lastOutcome() == ProfileBindingOutcome.APPROVED) {
+                                    op.markConsentApproved()
+                                } else if (!op.consentApproved) {
+                                    endOperation(sessionState, "consent-cleared")
+                                }
+                            }
+                        }
+                        is ProfileBindingConsentUiState.Status -> {
+                            when (state.message) {
+                                BindingConsentText.DECLINED,
+                                BindingConsentText.TIMED_OUT,
+                                BindingConsentText.PIN_LOCKED,
+                                PROFILE_BINDING_SAVE_FAILED,
+                                -> endOperation(sessionState, state.message)
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
                 try {
                     onConsentState(session, state)
                 } catch (error: Throwable) {
@@ -242,25 +378,38 @@ internal class TvLinkReceiverSessionPort(
         hostRef = host
         val handler = ReceiverHandoffHandler(launcher, playbackMapper)
         val state = SessionState(session, host, handler)
+        stateRef.set(state)
         synchronized(lock) {
             sessions[session] = state
-            activeState = state
         }
         state.ticker = try {
             scheduler.scheduleAtFixedRate(
                 {
                     try {
-                        ioExecutor.execute {
-                            try {
-                                host.tick(clockMillis())
-                                host.onHostStateChanged()
-                            } catch (error: Throwable) {
-                                failOwnedSession(session, "consent-timeout-tick", error)
+                        val now = clockMillis()
+                        // Deadline owner never waits behind consent network/store or its lock.
+                        val op = state.operation.get()
+                        if (op != null && op.expired(now)) {
+                            endOperation(state, "deadline")
+                        }
+                        try {
+                            ioExecutor.execute {
+                                try {
+                                    host.tick(now)
+                                    if (!host.isEligibleNow()) {
+                                        endOperation(state, "eligibility")
+                                    }
+                                    host.onHostStateChanged()
+                                } catch (error: Throwable) {
+                                    failOwnedSession(session, "consent-timeout-tick", error)
+                                }
                             }
+                        } catch (error: Throwable) {
+                            TvLinkFailureLog.log("consent-timer-executor", error)
+                            failOwnedSession(session, "consent-timer-executor", error)
                         }
                     } catch (error: Throwable) {
-                        TvLinkFailureLog.log("consent-timer-executor", error)
-                        failOwnedSession(session, "consent-timer-executor", error)
+                        failOwnedSession(session, "consent-timeout-tick", error)
                     }
                 },
                 TICK_MILLIS,
@@ -277,12 +426,15 @@ internal class TvLinkReceiverSessionPort(
     override fun onSessionClosed(session: ReceiverSessionTransport) {
         val state = synchronized(lock) {
             val removed = sessions.remove(session)
-            if (activeState === removed) activeState = null
+            if (mutablePrompt.value?.handle?.sameSession(session) == true) {
+                mutablePrompt.value = null
+            }
             removed
         } ?: return
         state.ticker?.cancel(false)
         state.handoffJob.get()?.cancel()
-        mutablePrompt.value = null
+        state.operation.getAndSet(null)?.end()
+        endOwnedPrompt(session)
         try {
             ioExecutor.execute {
                 try {
@@ -296,49 +448,90 @@ internal class TvLinkReceiverSessionPort(
         }
     }
 
-    private fun queue(operation: String, action: (SessionState) -> Unit): Boolean {
-        val state = activeState ?: return false
+    private fun endOwnedPrompt(session: ReceiverSessionTransport) {
+        synchronized(lock) {
+            if (mutablePrompt.value?.handle?.sameSession(session) == true) {
+                mutablePrompt.value = null
+            }
+        }
+    }
+
+    private fun endOperation(state: SessionState, operation: String) {
+        val handle = state.operation.getAndSet(null) ?: return
+        if (!handle.end()) return
+        endOwnedPrompt(state.session)
+        state.handoffJob.getAndSet(null)?.cancel()
+        if (operation == "deadline") {
+            try {
+                ioExecutor.execute {
+                    try {
+                        state.host.onSessionDisconnected()
+                    } catch (error: Throwable) {
+                        TvLinkFailureLog.log("consent-deadline-clear", error)
+                    }
+                }
+            } catch (error: Throwable) {
+                TvLinkFailureLog.log("consent-deadline-executor", error)
+            }
+        }
+    }
+
+    fun hostStateChanged(): Boolean {
+        val snapshot = synchronized(lock) { sessions.values.toList() }
+        if (snapshot.isEmpty()) return false
+        return try {
+            ioExecutor.execute {
+                snapshot.forEach { state ->
+                    try {
+                        if (!state.host.isEligibleNow()) {
+                            endOperation(state, "eligibility")
+                        }
+                        state.host.onHostStateChanged()
+                    } catch (error: Throwable) {
+                        TvLinkFailureLog.log("consent-host-state", error)
+                    }
+                }
+            }
+            true
+        } catch (error: Throwable) {
+            TvLinkFailureLog.log("consent-host-state-executor", error)
+            false
+        }
+    }
+
+    private fun queueOperation(
+        operation: String,
+        action: (SessionState) -> Unit,
+    ): Boolean {
+        val snapshot = synchronized(lock) { sessions.values.firstOrNull() } ?: return false
         return try {
             ioExecutor.execute {
                 try {
-                    action(state)
+                    action(snapshot)
                 } catch (error: Throwable) {
-                    failOwnedSession(state.session, operation, error)
+                    failOwnedSession(snapshot.session, operation, error)
                 }
             }
             true
         } catch (error: Throwable) {
             TvLinkFailureLog.log("$operation-executor", error)
-            failOwnedSession(state.session, "$operation-executor", error)
             false
         }
     }
 
-    /** Queue UI callback onto the IO owner; never runs directly on UI thread. */
-    fun queuePromptRendered(requestId: String, resumed: Boolean): Boolean =
-        queue("consent-prompt-rendered") { state -> state.host.onPromptRendered(requestId, resumed).let { } }
-
-    fun queueApprove(requestId: String): Boolean =
-        queue("consent-approve") { state -> state.host.onApprove(requestId).let { } }
-
-    fun queueCancel(requestId: String): Boolean =
-        queue("consent-cancel") { state -> state.host.onCancel(requestId).let { } }
-
-    fun queueHostStateChanged(): Boolean =
-        queue("consent-host-state") { state -> state.host.onHostStateChanged().let { } }
-
-    /** Host adapter failure hook for exact active session (safe static operation name only). */
-    fun queueFailure(operation: String, error: Throwable): Boolean {
-        val state = activeState ?: return false
-        return try {
-            ioExecutor.execute { failOwnedSession(state.session, operation, error) }
-            true
-        } catch (executorError: Throwable) {
-            TvLinkFailureLog.log("$operation-executor", executorError)
-            failOwnedSession(state.session, "$operation-executor", executorError)
-            false
+    fun promptRendered(handle: TvLinkOperationHandle, resumed: Boolean): Boolean =
+        routeHandle(handle, "consent-prompt-rendered") { state ->
+            state.host.onPromptRenderedHandle(handle, resumed).let { }
         }
-    }
+
+    fun tvOk(handle: TvLinkOperationHandle): Boolean =
+        routeHandle(handle, "consent-approve") { state -> state.host.onTvOkHandle(handle).let { } }
+
+    fun tvCancel(handle: TvLinkOperationHandle): Boolean =
+        routeHandle(handle, "consent-cancel") { state -> state.host.onTvCancelHandle(handle).let { } }
+
+    fun queueFailure(operation: String, error: Throwable): Boolean =
+        queueOperation(operation) { state -> failOwnedSession(state.session, operation, error) }
 
     private fun failOwnedSession(
         session: ReceiverSessionTransport,
@@ -350,10 +543,11 @@ internal class TvLinkReceiverSessionPort(
         TvLinkFailureLog.log(operation, error)
         val state = synchronized(lock) {
             val removed = sessions.remove(session)
-            if (activeState === removed) activeState = null
+            if (mutablePrompt.value?.handle?.sameSession(session) == true) {
+                mutablePrompt.value = null
+            }
             removed
         }
-        mutablePrompt.value = null
         if (state != null) {
             state.ticker?.cancel(false)
             state.handoffJob.get()?.cancel()
@@ -382,54 +576,123 @@ internal class TvLinkReceiverSessionPort(
         session.failClosed()
     }
 
+    private fun rejectOffer(session: ReceiverSessionTransport, requestId: String) {
+        try {
+            session.sendDecision(ProfileBindingDecision(requestId, approved = false))
+        } catch (error: Throwable) {
+            TvLinkFailureLog.log("consent-offer-reject", error)
+        }
+    }
+
     override fun onPayload(session: ReceiverSessionTransport, payload: Any): Boolean {
         val state = synchronized(lock) { sessions[session] } ?: return false
         return when (payload) {
             is Handoff -> {
-                // One handoff at a time per session: a second is rejected explicitly (phone must not wait).
-                val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
-                val job = handoffScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
-                    gate.await()
-                    try {
-                        state.handler.handle(payload, session)
-                    } catch (cancel: kotlinx.coroutines.CancellationException) {
-                        throw cancel
-                    } catch (error: Throwable) {
-                        failOwnedSession(session, "handoff-runtime", error, handoffId = payload.id)
-                    }
-                }
-                val previous = state.handoffJob.get()
-                if ((previous != null && previous.isActive) || !state.handoffJob.compareAndSet(previous, job)) {
-                    job.cancel()
-                    try {
-                        session.sendStatus(
-                            HandoffStatus(
-                                id = payload.id,
-                                state = com.lagradost.cloudstream3.lanlink.wire.HandoffState.REJECTED,
-                                reason = com.lagradost.cloudstream3.lanlink.wire.HandoffReason.busy,
-                            ),
-                        )
-                    } catch (error: Throwable) {
-                        TvLinkFailureLog.log("handoff-busy-reject", error)
-                    }
+                val now = clockMillis()
+                if (contextProvider(session)?.isConsentEligible() != true) {
+                    // Denied actions never touch the launcher or emit a status (fresh eligibility at use).
+                    TvLinkFailureLog.log("handoff-not-eligible", IllegalStateException())
                     return false
                 }
-                gate.complete(Unit)
-                job.start()
-                true
+                var rejectReason: com.lagradost.cloudstream3.lanlink.wire.HandoffReason? = null
+                val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+                val accepted = synchronized(state) {
+                    if (state.handoffJob.get() != null) {
+                        rejectReason = com.lagradost.cloudstream3.lanlink.wire.HandoffReason.busy
+                        false
+                    } else {
+                        val existing = state.operation.get()
+                        val handle = if (existing != null) {
+                            if (existing.ended || existing.expired(now)) {
+                                endOperation(state, "deadline")
+                                rejectReason = com.lagradost.cloudstream3.lanlink.wire.HandoffReason.not_ready
+                                null
+                            } else if (state.host.currentOperationHandle() === existing &&
+                                !existing.consentApproved
+                            ) {
+                                rejectReason = com.lagradost.cloudstream3.lanlink.wire.HandoffReason.not_ready
+                                null
+                            } else {
+                                existing.beginLaunch(now)
+                                existing
+                            }
+                        } else {
+                            TvLinkOperationHandle(
+                                authenticatedPeerId = session.authenticatedPeerId,
+                                sessionToken = session.sessionToken,
+                                sessionGeneration = session.sessionGeneration,
+                            ).also {
+                                it.beginLaunch(now)
+                                state.operation.set(it)
+                                state.host.setOperationHandle(it)
+                            }
+                        }
+                        if (handle == null) {
+                            false
+                        } else {
+                            val job = handoffScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                                gate.await()
+                                try {
+                                    state.handler.handle(payload, session)
+                                } catch (cancel: kotlinx.coroutines.CancellationException) {
+                                    throw cancel
+                                } catch (error: Throwable) {
+                                    failOwnedSession(session, "handoff-runtime", error, handoffId = payload.id)
+                                } finally {
+                                    if (state.operation.compareAndSet(handle, null)) handle.end()
+                                }
+                            }
+                            state.handoffJob.set(job)
+                            job.invokeOnCompletion { state.handoffJob.compareAndSet(job, null) }
+                            gate.complete(Unit)
+                            job.start()
+                            true
+                        }
+                    }
+                }
+                if (!accepted) {
+                    rejectHandoff(
+                        session,
+                        payload.id,
+                        rejectReason ?: com.lagradost.cloudstream3.lanlink.wire.HandoffReason.busy,
+                    )
+                }
+                accepted
             }
             is ProfileBindingOffer -> {
                 try {
                     ioExecutor.execute {
                         try {
-                            state.host.onOffer(payload)
+                            val repeat = synchronized(state) {
+                                if (state.operation.get() != null) {
+                                    val activePrompt = state.host.prompt.value
+                                    if (activePrompt == null || activePrompt.requestId != payload.requestId) {
+                                        rejectOffer(session, payload.requestId)
+                                    }
+                                    true
+                                } else {
+                                    val now = clockMillis()
+                                    val handle = TvLinkOperationHandle(
+                                        authenticatedPeerId = session.authenticatedPeerId,
+                                        sessionToken = session.sessionToken,
+                                        sessionGeneration = session.sessionGeneration,
+                                    )
+                                    handle.beginConsent(now)
+                                    state.operation.set(handle)
+                                    state.host.setOperationHandle(handle)
+                                    false
+                                }
+                            }
+                            if (!repeat) {
+                                val accepted = state.host.onOffer(payload)
+                                if (!accepted) {
+                                    val op = state.operation.getAndSet(null)
+                                    op?.end()
+                                    endOwnedPrompt(session)
+                                }
+                            }
                         } catch (error: Throwable) {
-                            failOwnedSession(
-                                session,
-                                "consent-offer",
-                                error,
-                                requestId = payload.requestId,
-                            )
+                            failOwnedSession(session, "consent-offer", error, requestId = payload.requestId)
                         }
                     }
                 } catch (error: Throwable) {
@@ -445,12 +708,7 @@ internal class TvLinkReceiverSessionPort(
                         try {
                             state.host.onPhoneDecision(payload)
                         } catch (error: Throwable) {
-                            failOwnedSession(
-                                session,
-                                "consent-decision",
-                                error,
-                                requestId = payload.requestId,
-                            )
+                            failOwnedSession(session, "consent-decision", error, requestId = payload.requestId)
                         }
                     }
                 } catch (error: Throwable) {
@@ -461,46 +719,67 @@ internal class TvLinkReceiverSessionPort(
                 true
             }
             is HandoffStatus -> true
-            else -> false
-        }
-    }
-
-    /**
-     * UI callbacks. Bound to the exact [TvLinkOwnedPrompt] (request + session token + generation) the
-     * UI rendered; a different session's prompt with the same request id is never touched. Returns
-     * false when no live session still owns exactly that prompt, or the IO owner rejected the work.
-     */
-    fun promptRendered(owner: TvLinkOwnedPrompt, resumed: Boolean): Boolean =
-        routePrompt(owner, "promptRendered") { it.host.onPromptRendered(owner.requestId, resumed) }
-
-    fun tvOk(owner: TvLinkOwnedPrompt): Boolean =
-        routePrompt(owner, "tvOk") { it.host.onTvOk(owner.requestId) }
-
-    fun tvCancel(owner: TvLinkOwnedPrompt): Boolean =
-        routePrompt(owner, "tvCancel") { it.host.onTvCancel(owner.requestId) }
-
-    private fun routePrompt(owner: TvLinkOwnedPrompt, operation: String, action: (SessionState) -> Unit): Boolean {
-        val target = synchronized(lock) {
-            sessions.values.firstOrNull { it.host.prompt.value.isSameOwner(owner) }
-        } ?: return false
-        // Re-check on the IO owner so a prompt replaced meanwhile is not acted on.
-        ioExecutor.execute {
-            try {
-                if (target.host.prompt.value.isSameOwner(owner)) action(target)
-            } catch (error: Exception) {
-                logHostFailure(operation, error)
+            else -> {
+                TvLinkFailureLog.log("receiver-inbound-unexpected", IllegalArgumentException())
+                failOwnedSession(session, "receiver-inbound-unexpected", IllegalArgumentException())
+                false
             }
         }
-        return true
     }
 
-    private fun TvLinkOwnedPrompt?.isSameOwner(owner: TvLinkOwnedPrompt): Boolean =
-        this != null && requestId == owner.requestId &&
-            sessionToken == owner.sessionToken && sessionGeneration == owner.sessionGeneration
+    private fun rejectHandoff(
+        session: ReceiverSessionTransport,
+        handoffId: String,
+        reason: com.lagradost.cloudstream3.lanlink.wire.HandoffReason,
+    ): Boolean = try {
+        session.sendStatus(
+            HandoffStatus(
+                id = handoffId,
+                state = com.lagradost.cloudstream3.lanlink.wire.HandoffState.REJECTED,
+                reason = reason,
+            ),
+        )
+    } catch (error: Throwable) {
+        TvLinkFailureLog.log("handoff-reject", error)
+        false
+    }
 
-    /** Test hook: drive pending consent deadlines deterministically on the IO owner. */
+    private fun routeHandle(
+        handle: TvLinkOperationHandle,
+        operation: String,
+        action: (SessionState) -> Unit,
+    ): Boolean {
+        val target = synchronized(lock) {
+            sessions.values.firstOrNull { it.operation.get() === handle && !handle.ended }
+        } ?: return false
+        if (!handle.sameSession(target.session)) return false
+        return try {
+            ioExecutor.execute {
+                try {
+                    if (target.operation.get() === handle && !handle.ended) action(target)
+                } catch (error: Throwable) {
+                    TvLinkFailureLog.log(operation, error)
+                }
+            }
+            true
+        } catch (error: Throwable) {
+            TvLinkFailureLog.log("$operation-executor", error)
+            failOwnedSession(target.session, "$operation-executor", error)
+            false
+        }
+    }
+
+    /** Test hook: drive pending consent/launch deadlines without waiting behind IO/network. */
     fun checkTimeouts(nowMillis: Long) {
         val snapshot = synchronized(lock) { sessions.values.toList() }
+        snapshot.forEach { state ->
+            val op = state.operation.get()
+            if (op != null && op.expired(nowMillis)) {
+                endOperation(state, "deadline")
+            } else if (op != null && !state.host.isEligibleNow()) {
+                endOperation(state, "eligibility")
+            }
+        }
         try {
             ioExecutor.execute {
                 snapshot.forEach { state ->

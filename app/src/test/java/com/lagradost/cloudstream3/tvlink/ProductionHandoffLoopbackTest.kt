@@ -19,11 +19,14 @@ import com.lagradost.cloudstream3.tvlink.handoff.ProviderCapabilities
 import com.lagradost.cloudstream3.tvlink.handoff.ProviderCapabilityLookup
 import com.lagradost.cloudstream3.tvlink.handoff.RemoteLinkGenerator
 import com.lagradost.cloudstream3.tvlink.handoff.SendToTvRequest
+import com.lagradost.cloudstream3.tvlink.handoff.HandoffFailure
+import com.lagradost.cloudstream3.tvlink.handoff.HandoffText
 import com.lagradost.cloudstream3.tvlink.handoff.TvHandoffStatus
-import com.lagradost.cloudstream3.tvlink.handoff.TvLaunchCaller
-import com.lagradost.cloudstream3.tvlink.handoff.TvLaunchHostKind
-import com.lagradost.cloudstream3.tvlink.handoff.TvLaunchHostPort
-import com.lagradost.cloudstream3.tvlink.handoff.TvLaunchHostSnapshot
+import com.lagradost.cloudstream3.tvlink.handoff.TvLinkPhoneHandoff
+import com.lagradost.cloudstream3.tvlink.TvLaunchCaller
+import com.lagradost.cloudstream3.tvlink.TvLaunchHostKind
+import com.lagradost.cloudstream3.tvlink.TvLaunchHostPort
+import com.lagradost.cloudstream3.tvlink.TvLaunchHostSnapshot
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
@@ -45,6 +48,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -92,7 +96,7 @@ class ProductionHandoffLoopbackTest {
             authenticatedPeerId: String,
         ): TvLaunchHostSnapshot = snapshotFor(authenticatedPeerId)
 
-        override suspend fun navigateToPlayer(
+        override fun navigateToPlayer(
             mainSnapshot: TvLaunchHostSnapshot,
             generator: RemoteLinkGenerator,
             session: TvLaunchSession,
@@ -102,6 +106,37 @@ class ProductionHandoffLoopbackTest {
             onAccepted()
             true
         } ?: false
+    }
+
+    private suspend fun awaitPhonePrompt(backend: TvLinkPhoneHandoff): com.lagradost.cloudstream3.tvlink.BindingConsentPrompt {
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (System.nanoTime() < deadline) {
+            backend.bindingConsentPrompt()?.let { return it }
+            delay(20)
+        }
+        throw AssertionError("phone prompt must appear through production inbound wiring")
+    }
+
+    private suspend fun awaitTvPrompt(port: TvLinkReceiverSessionPort): TvLinkOwnedPrompt {
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (System.nanoTime() < deadline) {
+            port.prompt.value?.let { return it }
+            delay(20)
+        }
+        throw AssertionError("TV prompt must appear")
+    }
+
+    private suspend fun awaitStatus(
+        backend: TvLinkPhoneHandoff,
+        timeoutMillis: Long = 8_000L,
+        predicate: (TvHandoffStatus) -> Boolean,
+    ) {
+        val deadline = System.nanoTime() + timeoutMillis * 1_000_000L
+        while (System.nanoTime() < deadline) {
+            if (predicate(backend.status.value.status)) return
+            delay(20)
+        }
+        throw AssertionError("expected phone status not reached; last=${backend.status.value.status::class.simpleName}")
     }
 
     @Test
@@ -280,48 +315,96 @@ class ProductionHandoffLoopbackTest {
             val request = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-e2e-1")
             val sendJob = scope.launch { wiring.backend.send(tvDeviceId, request) }
 
-            // TV receives the Offer and publishes its prompt; if this fails the setup is wrong.
-            var tvPrompt = receiverPort.prompt.value
-            val promptDeadline = System.nanoTime() + 5_000_000_000L
-            while (tvPrompt == null && System.nanoTime() < promptDeadline) {
-                delay(20)
-                tvPrompt = receiverPort.prompt.value
-            }
-            assertNotNull("TV prompt must appear after Offer", tvPrompt)
-            assertEquals(phoneDeviceId, tvPrompt?.authenticatedPeerId)
+            val tvPrompt = awaitTvPrompt(receiverPort)
+            assertEquals(phoneDeviceId, tvPrompt.authenticatedPeerId)
+            val phonePrompt = awaitPhonePrompt(wiring.backend)
+            val requestId = phonePrompt.requestId
+            val phoneOperation = requireNotNull(wiring.backend.promptOwner(requestId))
 
-            // Phone must receive TV Quote through the production inbound wiring; on the red
-            // commit the sealed TvLinkPhoneInbound wrapper is dropped by deliverMessage.
-            var phonePrompt = wiring.backend.bindingConsentPrompt()
-            val inboundDeadline = System.nanoTime() + 5_000_000_000L
-            while (phonePrompt == null && System.nanoTime() < inboundDeadline) {
-                delay(20)
-                phonePrompt = wiring.backend.bindingConsentPrompt()
+            // Second active send (different id and same id) is rejected busy, preserving first.
+            val second = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-e2e-2")
+            withContext(Dispatchers.IO) { wiring.backend.send(tvDeviceId, second) }
+            awaitStatus(wiring.backend) {
+                it is TvHandoffStatus.CantPlay && it.failure == HandoffFailure.BUSY
             }
-            assertNotNull(
-                "phone prompt must appear after TV quote; production inbound wrapper was dropped",
-                phonePrompt,
-            )
-
-            val requestId = requireNotNull(phonePrompt).requestId
-            assertTrue(withContext(Dispatchers.IO) {
-                requireNotNull(wiring.backend.promptOwner(requestId)).allow()
-            })
-            assertTrue(receiverPort.queuePromptRendered(requestId, resumed = true))
-            assertTrue(receiverPort.queueApprove(requestId))
-
-            var playing = false
-            val playDeadline = System.nanoTime() + 8_000_000_000L
-            while (System.nanoTime() < playDeadline) {
-                if (wiring.backend.status.value.status is TvHandoffStatus.Playing) {
-                    playing = true
-                    break
-                }
-                delay(25)
+            assertEquals("TV is busy", HandoffText.reason(HandoffFailure.BUSY))
+            val sameId = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-e2e-1")
+            withContext(Dispatchers.IO) { wiring.backend.send(tvDeviceId, sameId) }
+            awaitStatus(wiring.backend) {
+                it is TvHandoffStatus.CantPlay && it.failure == HandoffFailure.BUSY
             }
-            assertTrue("phone must reach Playing after launch", playing)
+            assertEquals("op-e2e-1", wiring.backend.status.value.operationId)
+            assertEquals(requestId, wiring.backend.bindingConsentPrompt()?.requestId)
+            assertTrue(phoneOperation === wiring.backend.promptOwner(requestId))
+            assertEquals(tvPrompt.handle, receiverPort.prompt.value?.handle)
+
+            // Approvals in TV-first order; both are independent.
+            assertTrue(receiverPort.promptRendered(tvPrompt.handle, resumed = true))
+            assertTrue(receiverPort.tvOk(tvPrompt.handle))
+            assertTrue(withContext(Dispatchers.IO) { phoneOperation.allow() })
+
+            awaitStatus(wiring.backend) { it is TvHandoffStatus.Playing }
             assertTrue("TV must launch player", tvHost.navigations.get() >= 1)
             sendJob.join()
+
+            // Disconnect after Playing ends the phone target; reconnect replaces the session.
+            phoneRuntime.disconnect()
+            val goneDeadline = System.nanoTime() + 5_000_000_000L
+            while (phoneRuntime.targets.value.isNotEmpty() && System.nanoTime() < goneDeadline) {
+                delay(20)
+            }
+            assertTrue(phoneRuntime.targets.value.isEmpty())
+            assertTrue(phoneRuntime.reconnect(tvDeviceId, endpoint))
+            val backDeadline = System.nanoTime() + 5_000_000_000L
+            while (System.nanoTime() < backDeadline) {
+                if (phoneRuntime.targets.value.isNotEmpty() && wiring.backend.isSendable(tvDeviceId)) break
+                delay(20)
+            }
+            assertTrue(wiring.backend.isSendable(tvDeviceId))
+
+            // Existing approved binding sends Handoff directly after reconnect.
+            val direct = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-e2e-direct")
+            val directJob = scope.launch { wiring.backend.send(tvDeviceId, direct) }
+            awaitStatus(wiring.backend) { it is TvHandoffStatus.Playing }
+            assertTrue("TV must launch direct Handoff", tvHost.navigations.get() >= 2)
+            directJob.join()
+
+            // Decline each side on explicit new consent.
+            assertTrue(phoneBindingStore.forgetPeer(tvDeviceId))
+            assertTrue(tvBindingStore.forgetPeer(phoneDeviceId))
+            val declinePhoneReq = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-decline-phone")
+            val declinePhoneJob = scope.launch { wiring.backend.send(tvDeviceId, declinePhoneReq) }
+            val declinePhonePrompt = awaitPhonePrompt(wiring.backend)
+            awaitTvPrompt(receiverPort)
+            val declinePhoneHandle = requireNotNull(wiring.backend.promptOwner(declinePhonePrompt.requestId))
+            assertTrue(withContext(Dispatchers.IO) { declinePhoneHandle.cancel() })
+            awaitStatus(wiring.backend) { it == TvHandoffStatus.Declined }
+            declinePhoneJob.join()
+            val tvClearDeadline = System.nanoTime() + 2_000_000_000L
+            while (receiverPort.prompt.value != null && System.nanoTime() < tvClearDeadline) delay(20)
+            delay(50)
+
+            val declineTvReq = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-decline-tv")
+            val declineTvJob = scope.launch { wiring.backend.send(tvDeviceId, declineTvReq) }
+            awaitPhonePrompt(wiring.backend)
+            val declineTvPrompt = awaitTvPrompt(receiverPort)
+            assertTrue(receiverPort.promptRendered(declineTvPrompt.handle, resumed = true))
+            assertTrue(receiverPort.tvCancel(declineTvPrompt.handle))
+            awaitStatus(wiring.backend) { it == TvHandoffStatus.Declined }
+            declineTvJob.join()
+            delay(100)
+
+            // Reconnect during an active prompt ends the old op locally and clears its owner.
+            val reconnectReq = SendToTvRequest(episode, listOf(link), emptyList(), operationId = "op-reconnect-prompt")
+            val reconnectJob = scope.launch { wiring.backend.send(tvDeviceId, reconnectReq) }
+            val reconnectPrompt = awaitPhonePrompt(wiring.backend)
+            awaitTvPrompt(receiverPort)
+            phoneRuntime.disconnect()
+            awaitStatus(wiring.backend) {
+                it is TvHandoffStatus.CantPlay && it.failure == HandoffFailure.DISCONNECTED && it.canPlayHere
+            }
+            assertNull(wiring.backend.promptOwner(reconnectPrompt.requestId))
+            reconnectJob.join()
         } finally {
             scope.cancel()
             phoneRuntime.close()

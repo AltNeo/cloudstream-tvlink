@@ -65,6 +65,9 @@ internal fun TvLinkHandoffOverlay(
             tonalElevation = 6.dp,
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                state.notice?.let { notice ->
+                    Text(notice, style = MaterialTheme.typography.bodyMedium)
+                }
                 val picker = state.picker
                 if (picker != null) {
                     Text(HandoffText.PICKER_TITLE, style = MaterialTheme.typography.titleMedium)

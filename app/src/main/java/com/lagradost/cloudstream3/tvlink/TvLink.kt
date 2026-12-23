@@ -55,6 +55,7 @@ internal object TvLink {
     private var mounted = false
     @Volatile
     private var receiverState: ObservedTvLinkState? = null
+    private val receiverOwnedPromptFlow = MutableStateFlow<TvLinkOwnedPrompt?>(null)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
@@ -114,20 +115,10 @@ internal object TvLink {
     internal fun receiverConsentPort(): TvLinkReceiverSessionPort? =
         receiverSessionPort as? TvLinkReceiverSessionPort
 
+    internal val receiverOwnedPrompt: StateFlow<TvLinkOwnedPrompt?> = receiverOwnedPromptFlow
+
     internal val receiverConsentPrompt: StateFlow<TvLinkOwnedPrompt?>?
         get() = receiverConsentPort()?.prompt
-
-    internal fun queueReceiverConsentRendered(requestId: String, resumed: Boolean): Boolean =
-        receiverConsentPort()?.queuePromptRendered(requestId, resumed) ?: false
-
-    internal fun queueReceiverConsentApprove(requestId: String): Boolean =
-        receiverConsentPort()?.queueApprove(requestId) ?: false
-
-    internal fun queueReceiverConsentCancel(requestId: String): Boolean =
-        receiverConsentPort()?.queueCancel(requestId) ?: false
-
-    internal fun queueReceiverConsentHostStateChanged(): Boolean =
-        receiverConsentPort()?.queueHostStateChanged() ?: false
 
     internal fun queueReceiverConsentFailure(operation: String, error: Throwable): Boolean =
         receiverConsentPort()?.queueFailure(operation, error) ?: false
@@ -256,7 +247,11 @@ internal object TvLink {
                         onConsentState = { session, uiState ->
                             TvLinkReceiverBridge.onConsentState(session, uiState)
                         },
-                    )
+                    ).also { port ->
+                        ioScope.launch {
+                            port.prompt.collect { receiverOwnedPromptFlow.value = it }
+                        }
+                    }
                 } catch (_: Throwable) {
                     null
                 }
@@ -315,11 +310,11 @@ internal object TvLink {
             handoffBackendDeferred.complete(wiring.backend)
         }
         fun updateActive(pairedCount: Int) {
-            val started = foregroundOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-            phoneHostEligible = started
-            discoveryHints.setActive(started && pairedCount > 0)
+            val resumed = foregroundOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            phoneHostEligible = resumed
+            discoveryHints.setActive(resumed && pairedCount > 0)
             phone.setPairedPeerCount(pairedCount)
-            phone.setForeground(started)
+            phone.setForeground(resumed)
         }
         foregroundOwner.lifecycle.addObserver(LifecycleEventObserver { _, _ ->
             updateActive(state.pairedPeerCount.value)
@@ -343,8 +338,13 @@ internal object TvLink {
             when (event) {
                 Lifecycle.Event.ON_START -> onActivityStarted(activity)
                 Lifecycle.Event.ON_RESUME -> {
+                    foregroundOwner.resumed(activity)
                     refreshConsentHostEligible()
                     if (receiverHost(activity) != ReceiverHost.OTHER) startSupervisor.ensure()
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    foregroundOwner.paused(activity)
+                    refreshConsentHostEligible()
                 }
                 Lifecycle.Event.ON_STOP -> {
                     foregroundOwner.stopped(activity)
@@ -633,24 +633,42 @@ internal object TvLink {
             currentState = Lifecycle.State.CREATED
         }
         private val started = HashSet<ComponentActivity>()
+        private val resumedSet = HashSet<ComponentActivity>()
 
         fun started(activity: ComponentActivity) {
             started += activity
             update()
         }
 
+        fun resumed(activity: ComponentActivity) {
+            started += activity
+            resumedSet += activity
+            update()
+        }
+
+        fun paused(activity: ComponentActivity) {
+            resumedSet -= activity
+            update()
+        }
+
         fun stopped(activity: ComponentActivity) {
             started -= activity
+            resumedSet -= activity
             update()
         }
 
         fun remove(activity: ComponentActivity) {
             started -= activity
+            resumedSet -= activity
             update()
         }
 
         private fun update() {
-            val target = if (started.isEmpty()) Lifecycle.State.CREATED else Lifecycle.State.STARTED
+            val target = when {
+                resumedSet.isNotEmpty() -> Lifecycle.State.RESUMED
+                started.isNotEmpty() -> Lifecycle.State.STARTED
+                else -> Lifecycle.State.CREATED
+            }
             if (lifecycle.currentState != target) lifecycle.currentState = target
         }
     }

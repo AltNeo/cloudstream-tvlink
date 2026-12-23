@@ -105,6 +105,7 @@ internal object HandoffText {
     const val UNAVAILABLE_ROW = "Open CloudStream on TV"
     const val PLAY_HERE = "Play here"
     const val DISMISS = "Dismiss"
+    const val ALREADY_SENDING = "Already sending to TV"
 
     fun reason(failure: HandoffFailure, detail: String? = null): String = when (failure) {
         HandoffFailure.NOT_READY -> "Open CloudStream on TV"
@@ -142,8 +143,10 @@ internal data class TvPicker(val rows: List<TvTarget>)
 internal data class HandoffUiState(
     val picker: TvPicker? = null,
     val status: TvHandoffStatus = TvHandoffStatus.Idle,
+    /** Non-destructive feedback while the active operation stays visible. */
+    val notice: String? = null,
 ) {
-    val visible: Boolean get() = picker != null || status != TvHandoffStatus.Idle
+    val visible: Boolean get() = picker != null || status != TvHandoffStatus.Idle || notice != null
 }
 
 /**
@@ -180,7 +183,7 @@ internal class SendToTvController(
         // A second send while the first operation is still active is rejected without
         // invalidating/hiding it: its send job, prompt, session and deadline stay intact.
         if (currentOp != null && !terminal) {
-            TvLinkLog.log("op=send-busy")
+            mutable.value = mutable.value.copy(notice = HandoffText.ALREADY_SENDING)
             return
         }
         invalidate()
@@ -204,6 +207,7 @@ internal class SendToTvController(
     fun choose(peerId: String) {
         val request = held ?: return
         if (mutable.value.picker == null || currentOp != request.operationId) return
+        if (mutable.value.notice != null) mutable.value = mutable.value.copy(notice = null)
         val target = backend.targets.value.firstOrNull { it.peerId == peerId && it.sendable }
         if (target == null) {
             mutable.value = HandoffUiState()

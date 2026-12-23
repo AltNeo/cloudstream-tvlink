@@ -27,6 +27,7 @@ import com.lagradost.cloudstream3.lanlink.wire.WireWatchState
 import com.lagradost.cloudstream3.tvlink.handoff.HeaderCachePort
 import com.lagradost.cloudstream3.tvlink.handoff.HeaderCacheWriter
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBinding
+import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingSessionContext
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingStore
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileSnapshot
 import com.lagradost.cloudstream3.tvlink.handoff.ReceiverHandoffHandler
@@ -138,7 +139,7 @@ class HandoffSessionRuntimeTest {
             settingsSnapshot: TvLaunchHostSnapshot,
             authenticatedPeerId: String,
         ): TvLaunchHostSnapshot? = snapshot
-        override suspend fun navigateToPlayer(
+        override fun navigateToPlayer(
             mainSnapshot: TvLaunchHostSnapshot,
             generator: RemoteLinkGenerator,
             session: TvLaunchSession,

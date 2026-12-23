@@ -57,7 +57,8 @@ internal class ReceiverSessionTransport(
 
     private fun encodeAndSend(build: () -> WireEnvelope): Boolean = try {
         sendEnvelope(build())
-    } catch (_: Exception) {
+    } catch (error: Exception) {
+        TvLinkFailureLog.log("receiver-send", error)
         false
     }
 

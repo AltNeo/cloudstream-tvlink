@@ -249,6 +249,8 @@ class SendToTvActionTest {
         assertEquals(listOf("peer-a"), backend.sent)
         assertEquals(opA, backend.lastOp)
         assertEquals(TvHandoffStatus.Sending("Living Room TV"), controller.state.value.status)
+        assertEquals("Already sending to TV", controller.state.value.notice)
+        assertEquals("Already sending to TV", HandoffText.ALREADY_SENDING)
 
         // A busy status for the rejected second attempt cannot replace the first card.
         backend.status.value = TvHandoffUpdate(

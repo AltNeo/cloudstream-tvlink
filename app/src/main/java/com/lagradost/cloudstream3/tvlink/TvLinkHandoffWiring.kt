@@ -2,11 +2,9 @@ package com.lagradost.cloudstream3.tvlink
 
 import com.lagradost.cloudstream3.tvlink.handoff.HeaderCachePort
 import com.lagradost.cloudstream3.tvlink.handoff.HeaderCacheWriter
-import com.lagradost.cloudstream3.tvlink.handoff.PhoneLiveHandoffAdapter
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingSessionContext
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingStore
 import com.lagradost.cloudstream3.tvlink.handoff.ProviderCapabilityLookup
-import com.lagradost.cloudstream3.tvlink.handoff.TvLaunchHostPort
 import com.lagradost.cloudstream3.tvlink.handoff.TvLauncher
 import com.lagradost.cloudstream3.tvlink.handoff.TvLinkPhoneHandoff
 import com.lagradost.cloudstream3.tvlink.handoff.TvTarget
@@ -19,8 +17,7 @@ import kotlinx.coroutines.launch
 /**
  * Shared production wiring for the phone handoff backend. Both the Android app bootstrap and
  * production-wired loopback tests use this exact factory so transport/session wrappers are never
- * bypassed. The current inbound branch passes the runtime's sealed wrapper to the backend as-is;
- * that behavior is intentionally preserved until a red test proves the inbound drop.
+ * bypassed. Inbound events are delivered as typed [TvLinkPhoneInbound] values end-to-end.
  */
 internal class ProductionPhoneHandoffWiring(
     val adapter: PhoneLiveHandoffAdapter,

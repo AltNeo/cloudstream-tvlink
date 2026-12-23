@@ -250,7 +250,7 @@ internal fun TvLinkHandoffHostContent(
     activity: ComponentActivity,
     role: TvLinkUiRole,
     phone: PhoneHandoffParts?,
-    tvConsent: ConsentUiPort?,
+    tvOwnedPrompt: StateFlow<TvLinkOwnedPrompt?>?,
 ) {
     var resumed by remember { mutableStateOf(activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
     DisposableEffect(activity) {
@@ -260,15 +260,16 @@ internal fun TvLinkHandoffHostContent(
         activity.lifecycle.addObserver(observer)
         onDispose { activity.lifecycle.removeObserver(observer) }
     }
-    val port = if (role == TvLinkUiRole.TV) tvConsent else phone?.consent
+    val port = if (role == TvLinkUiRole.TV) null else phone?.consent
     val rawState by (port?.state ?: IDLE_STATE).collectAsState()
     val revision by (port?.revision ?: IDLE_REVISION).collectAsState()
     val consentState = remember(rawState, revision, port) { port?.visible(rawState) ?: rawState }
     val uiRole = if (role == TvLinkUiRole.TV) BindingConsentRole.TV else BindingConsentRole.PHONE
+    val ownedPrompt by (tvOwnedPrompt ?: IDLE_OWNED_PROMPT).collectAsState()
     // Account/authorization are not observable: re-read them while mounted so visibility is never stale.
     var tvEligible by remember { mutableStateOf(role == TvLinkUiRole.TV && TvLink.consentUiEligible(activity)) }
     if (role == TvLinkUiRole.TV) {
-        val notifier = remember { HostStateNotifier { TvLink.queueReceiverConsentHostStateChanged() } }
+        val notifier = remember { HostStateNotifier { TvLink.tvConsentActions()?.hostStateChanged() == true } }
         LaunchedEffect(activity) {
             while (true) {
                 tvEligible = TvLink.consentUiEligible(activity)
@@ -279,7 +280,11 @@ internal fun TvLinkHandoffHostContent(
         DisposableEffect(activity) { onDispose { notifier.onChanged(resumed = false, eligible = false) } }
     }
     val eligible = if (role == TvLinkUiRole.TV) tvEligible && resumed else resumed
-    val prompt = consentPromptToShow(consentState, uiRole, resumed, eligible)
+    val prompt = if (role == TvLinkUiRole.TV) {
+        if (!resumed || !eligible) null else ownedPrompt?.prompt?.takeIf { it.role == BindingConsentRole.TV }
+    } else {
+        consentPromptToShow(consentState, uiRole, resumed, eligible)
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         phone?.let { parts ->
@@ -293,9 +298,21 @@ internal fun TvLinkHandoffHostContent(
                 )
             }
         }
-        if (prompt != null && port != null) ConsentLayer(prompt, port, resumed)
+        if (proofOwned(prompt, ownedPrompt, uiRole)) {
+            val owned = ownedPrompt
+            if (owned != null) OwnedConsentLayer(owned, TvLink.tvConsentActions(), resumed)
+        } else if (prompt != null && port != null) {
+            ConsentLayer(prompt, port, resumed)
+        }
     }
 }
+
+private fun proofOwned(
+    prompt: BindingConsentPrompt?,
+    owned: TvLinkOwnedPrompt?,
+    role: BindingConsentRole,
+): Boolean = role == BindingConsentRole.TV && prompt != null && owned != null &&
+    owned.prompt.requestId == prompt.requestId
 
 @Composable
 private fun ConsentLayer(prompt: BindingConsentPrompt, port: ConsentUiPort, resumed: Boolean) {
@@ -318,8 +335,32 @@ private fun ConsentLayer(prompt: BindingConsentPrompt, port: ConsentUiPort, resu
     }
 }
 
+@Composable
+private fun OwnedConsentLayer(
+    owned: TvLinkOwnedPrompt,
+    port: TvLinkReceiverSessionPort?,
+    resumed: Boolean,
+) {
+    val handle = owned.handle
+    var laidOut by remember(handle) { mutableStateOf(false) }
+    LaunchedEffect(handle, laidOut, resumed) {
+        renderReport(laidOut, resumed)?.let { port?.promptRendered(handle, it) }
+    }
+    DisposableEffect(handle) {
+        onDispose { port?.promptRendered(handle, false) }
+    }
+    Box(modifier = Modifier.fillMaxSize().onGloballyPositioned { laidOut = true }) {
+        TvLinkBindingConsent(
+            prompt = owned.prompt,
+            onAllow = { port?.tvOk(handle) },
+            onCancel = { port?.tvCancel(handle) },
+        )
+    }
+}
+
 private val IDLE_STATE: StateFlow<ProfileBindingConsentUiState> =
     MutableStateFlow(ProfileBindingConsentUiState.Idle)
+private val IDLE_OWNED_PROMPT: StateFlow<TvLinkOwnedPrompt?> = MutableStateFlow(null)
 private val IDLE_REVISION: StateFlow<Int> = MutableStateFlow(0)
 
 /* ---------- Attach / lifecycle ---------- */
@@ -339,25 +380,6 @@ internal object TvLinkHandoffHost {
     private val phonePartsFlow = MutableStateFlow<PhoneHandoffParts?>(null)
     private var phoneStarted = false
 
-    private val tvConsent: ConsentUiPort by lazy {
-        ExecutorConsentPort(
-            state = TvLinkReceiverBridge.consentState,
-            // The receiver session port queues these on its own IO owner; this hop is a no-op.
-            executor = Executor { it.run() },
-            // Exact identity: request + session token + generation of the prompt on screen.
-            ownerOf = { id -> TvLink.receiverConsentPrompt?.value?.takeIf { it.requestId == id } },
-            onRendered = { owner, resumed -> TvLink.tvConsentActions()?.promptRendered(owner, resumed) },
-            onAllow = { owner -> TvLink.tvConsentActions()?.tvOk(owner) },
-            onCancel = { owner -> TvLink.tvConsentActions()?.tvCancel(owner) },
-            // Allow/Cancel could not run: best-effort cancel of the exact owner so the runtime does not wait.
-            onFailed = { owner, _ ->
-                if (TvLink.tvConsentActions()?.tvCancel(owner) != true) {
-                    TvLinkLog.log("consent-host op=cleanupTvCancel error=NotAccepted")
-                }
-            },
-        )
-    }
-
     /** Main thread. Idempotent per activity. */
     fun attach(activity: ComponentActivity, role: TvLinkUiRole) {
         if (mounted.containsKey(activity)) return
@@ -370,7 +392,7 @@ internal object TvLinkHandoffHost {
                         activity = activity,
                         role = role,
                         phone = if (role == TvLinkUiRole.PHONE) parts else null,
-                        tvConsent = if (role == TvLinkUiRole.TV) tvConsent else null,
+                        tvOwnedPrompt = if (role == TvLinkUiRole.TV) TvLink.receiverOwnedPrompt else null,
                     )
                 }
             }
