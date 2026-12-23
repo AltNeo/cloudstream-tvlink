@@ -64,12 +64,14 @@ class ActorReceiverReviewCoverageTest {
         var throwAfterAccept: Boolean = false
         var grant: Boolean = true
         var profile: ProfileSnapshot? = ProfileSnapshot(4, "Living Room Profile")
+        private val hostInstance = Any()
+        private val hostAuthorization = Any()
         override suspend fun captureSnapshot(authenticatedPeerId: String): TvLaunchHostSnapshot =
             TvLaunchHostSnapshot(
                 kind = TvLaunchHostKind.MAIN,
-                instance = Any(),
+                instance = hostInstance,
                 profile = profile,
-                authorization = Any(),
+                authorization = hostAuthorization,
                 caller = TvLaunchCaller(authenticatedPeerId, hasPlayGrant = grant),
             )
         override suspend fun transitionSettingsToMain(
@@ -107,9 +109,16 @@ class ActorReceiverReviewCoverageTest {
         data class Write(val accountKeyIndex: Int, val episodeId: Int, val position: Long, val duration: Long)
         val writes = CopyOnWriteArrayList<Write>()
         val entries = HashMap<Pair<Int, Int>, PosDur>()
-        override fun read(accountKeyIndex: Int, episodeId: Int): PosDur? =
-            entries[accountKeyIndex to episodeId]
+        var onRead: (() -> Unit)? = null
+        var failRead: Boolean = false
+        var failWrite: Boolean = false
+        override fun read(accountKeyIndex: Int, episodeId: Int): PosDur? {
+            onRead?.invoke()
+            if (failRead) throw IllegalStateException("storage read failed")
+            return entries[accountKeyIndex to episodeId]
+        }
         override fun write(accountKeyIndex: Int, episodeId: Int, position: Long, duration: Long) {
+            if (failWrite) throw IllegalStateException("storage write failed")
             val value = PosDur(position, duration)
             entries[accountKeyIndex to episodeId] = value
             writes += Write(accountKeyIndex, episodeId, position, duration)
@@ -539,6 +548,52 @@ class ActorReceiverReviewCoverageTest {
             assertTrue("TV ahead must not be rewound", tvAhead.resumeStore.writes.isEmpty())
             assertEquals(PosDur(566_000L, 600_000L), tvAhead.resumeStore.read(4, 1001))
         } finally { tvAhead.close() }
+    }
+
+    @Test
+    fun receiver_actor_profile_change_while_writer_paused_never_writes_or_navigates() {
+        val h = Harness()
+        try {
+            seed(h.store)
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            h.resumeStore.onRead = {
+                entered.countDown()
+                release.await(3, TimeUnit.SECONDS)
+            }
+            h.open()
+            h.port.onPayload(h.session, handoff("handoff-profile-race", startPositionMs = 358_000L))
+            assertTrue("writer read entered", entered.await(3, TimeUnit.SECONDS))
+            h.profile = ProfileSnapshot(4, "Other TV Profile")
+            h.port.hostStateChanged()
+            Thread.sleep(60)
+            release.countDown()
+            Thread.sleep(250)
+            assertEquals(0, h.host.navigations.get())
+            assertTrue("profile-changed operation must not write", h.resumeStore.writes.isEmpty())
+        } finally { h.close() }
+    }
+
+    @Test
+    fun receiver_actor_resume_position_storage_failure_still_plays_with_tv_position() {
+        for (readFail in listOf(true, false)) {
+            val h = Harness()
+            try {
+                seed(h.store)
+                h.resumeStore.put(4, 1001, 100_000L, 600_000L)
+                h.resumeStore.failRead = readFail
+                h.resumeStore.failWrite = !readFail
+                h.open()
+                h.port.onPayload(h.session, handoff("handoff-storage-fail-$readFail", startPositionMs = 358_000L))
+                assertTrue("storage failure must still navigate", await { h.host.navigations.get() == 1 })
+                assertTrue(
+                    "storage failure must reach STARTED",
+                    await { h.captured.statuses.any { it.id == "handoff-storage-fail-$readFail" && it.state == HandoffState.STARTED } },
+                )
+                assertTrue("storage failure must not advance TV position", h.resumeStore.writes.isEmpty())
+                assertEquals(100_000L, h.resumeStore.entries[4 to 1001]?.position)
+            } finally { h.close() }
+        }
     }
 
     @Test

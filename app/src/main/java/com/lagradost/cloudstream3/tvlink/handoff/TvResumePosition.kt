@@ -3,7 +3,7 @@ package com.lagradost.cloudstream3.tvlink.handoff
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
 import com.lagradost.cloudstream3.lanlink.wire.Handoff
-import com.lagradost.cloudstream3.tvlink.TvLinkFailureLog
+import com.lagradost.cloudstream3.tvlink.TvLinkLog
 import com.lagradost.cloudstream3.utils.DataStoreHelper.PosDur
 import com.lagradost.cloudstream3.utils.VIDEO_POS_DUR
 import kotlinx.coroutines.CancellationException
@@ -45,8 +45,9 @@ internal class TvResumePositionWriter(
     suspend fun apply(
         handoff: Handoff,
         accountKeyIndex: Int,
-        beforeWrite: () -> Unit,
-    ): Boolean = withContext(ioDispatcher) {
+        effectDispatcher: CoroutineDispatcher = ioDispatcher,
+        beforeWrite: suspend () -> Unit,
+    ): Boolean = withContext(effectDispatcher) {
         if (accountKeyIndex < 0 || !isPhoneResumePositionEligible(handoff.startPositionMs, handoff.episode.duration)) {
             return@withContext false
         }
@@ -57,8 +58,8 @@ internal class TvResumePositionWriter(
             store.read(accountKeyIndex, episodeId)
         } catch (cancel: CancellationException) {
             throw cancel
-        } catch (error: Throwable) {
-            TvLinkFailureLog.log("tv-resume-read", error)
+        } catch (_: Throwable) {
+            TvLinkLog.log("tvresume step=read reason=failed")
             return@withContext false
         }
         val tvPosition = saved?.position?.takeIf { it > 0L } ?: 0L
@@ -68,8 +69,8 @@ internal class TvResumePositionWriter(
             store.write(accountKeyIndex, episodeId, phonePosition, duration)
         } catch (cancel: CancellationException) {
             throw cancel
-        } catch (error: Throwable) {
-            TvLinkFailureLog.log("tv-resume-write", error)
+        } catch (_: Throwable) {
+            TvLinkLog.log("tvresume step=write reason=failed")
             return@withContext false
         }
         true

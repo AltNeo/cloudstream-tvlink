@@ -559,19 +559,39 @@ internal class TvLinkReceiverSessionPort(
                     accountKeyIndex = effect.handoff.profile.tvAccountKeyIndex,
                     beforeWrite = {
                         lease.requireValid()
-                        check(core.isCurrent(effect.origin, effect.actorOpId)) { "StalePosition" }
-                        check(session.isLive() && session.authorizePlay()) { "ClosedSession" }
+                        val actorLease = core.authorize(effect.origin, effect.actorOpId) {
+                            val currentSession = sessionById[effect.origin.sessionInstanceId]
+                            if (currentSession != null) refreshContext(currentSession)
+                            val ctx = contextsByOrigin[effect.origin]
+                            val current = state.ctx
+                            currentSession === session && session.isLive() && session.authorizePlay() &&
+                                state.inFlight.containsKey(effect.effectId) &&
+                                current?.origin() == effect.origin &&
+                                current.hostKind == TvHostKind.MAIN &&
+                                ctx != null && ctx.localProfile == expectedProfile &&
+                                current.session.localProfile?.accountKeyIndex == effect.handoff.profile.tvAccountKeyIndex &&
+                                current.session.localProfile?.locked == false
+                        } ?: error("StalePosition")
+                        actorLease.requireValid()
                         check(plan.token.state.get() == ActorNavToken.VALID) { "StaleToken" }
                     },
+                    effectDispatcher = core.effectDispatcher,
                 )
                 kotlinx.coroutines.withContext(mainDispatcher) {
-                    if (!session.isLive() || !session.authorizePlay() || !core.isCurrent(effect.origin, effect.actorOpId) ||
+                    val finalSnapshot = launcher.actorHostPort.captureSnapshot(effect.origin.peerId)
+                    if (finalSnapshot == null || finalSnapshot.kind != TvLaunchHostKind.MAIN ||
+                        finalSnapshot.instance !== plan.snapshot.instance ||
+                        finalSnapshot.authorization == null || finalSnapshot.authorization !== plan.snapshot.authorization ||
+                        finalSnapshot.caller?.peerId != effect.origin.peerId || finalSnapshot.caller?.hasPlayGrant != true ||
+                        expectedProfile == null || finalSnapshot.profile != expectedProfile || finalSnapshot.profile?.locked != false ||
+                        finalSnapshot.profile?.accountKeyIndex != effect.handoff.profile.tvAccountKeyIndex ||
+                        !session.isLive() || !session.authorizePlay() || !core.isCurrent(effect.origin, effect.actorOpId) ||
                         plan.token.state.get() != ActorNavToken.VALID) {
                         TvNavigationOutcome.NOT_RUN
                     } else {
                         val generator = RemoteLinkGenerator(listOf(mapped.episode), mapped.links, mapped.subtitles, mapped.preferredLink)
                         if (!plan.token.tryNavigate()) TvNavigationOutcome.NOT_RUN
-                        else launcher.actorHostPort.navigateOutcome(plan.snapshot, generator, session) { acceptedFact.set(true) }
+                        else launcher.actorHostPort.navigateOutcome(finalSnapshot, generator, session) { acceptedFact.set(true) }
                     }
                 }
             },

@@ -8,6 +8,7 @@ import com.lagradost.cloudstream3.lanlink.wire.WireLink
 import com.lagradost.cloudstream3.lanlink.wire.WireLinkType
 import com.lagradost.cloudstream3.lanlink.wire.WireMediaType
 import com.lagradost.cloudstream3.lanlink.wire.WireWatchState
+import com.lagradost.cloudstream3.tvlink.TvLinkLog
 import com.lagradost.cloudstream3.utils.DataStoreHelper.PosDur
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -22,8 +23,14 @@ class TvResumePositionTest {
         data class Write(val account: Int, val episodeId: Int, val position: Long, val duration: Long)
         val entries = HashMap<Pair<Int, Int>, PosDur>()
         val writes = mutableListOf<Write>()
-        override fun read(accountKeyIndex: Int, episodeId: Int): PosDur? = entries[accountKeyIndex to episodeId]
+        var failRead = false
+        var failWrite = false
+        override fun read(accountKeyIndex: Int, episodeId: Int): PosDur? {
+            if (failRead) throw IllegalStateException("storage read failed")
+            return entries[accountKeyIndex to episodeId]
+        }
         override fun write(accountKeyIndex: Int, episodeId: Int, position: Long, duration: Long) {
+            if (failWrite) throw IllegalStateException("storage write failed")
             entries[accountKeyIndex to episodeId] = PosDur(position, duration)
             writes += Write(accountKeyIndex, episodeId, position, duration)
         }
@@ -94,6 +101,24 @@ class TvResumePositionTest {
         }
         val justUnder = Store()
         assertTrue(writer(justUnder).apply(handoff(539_999L), 4) { })
+    }
+
+    @Test
+    fun storage_read_or_write_failure_is_best_effort_and_leaves_playback_usable() {
+        val old = TvLinkLog.sink
+        val logs = mutableListOf<String>()
+        TvLinkLog.sink = { logs += it }
+        try {
+            val readFail = Store().apply { failRead = true }
+            assertFalse(runBlocking { writer(readFail).apply(handoff(358_000L), 4) { } })
+            assertTrue(readFail.writes.isEmpty())
+
+            val writeFail = Store().apply { failWrite = true }
+            assertFalse(runBlocking { writer(writeFail).apply(handoff(358_000L), 4) { } })
+            assertTrue(writeFail.writes.isEmpty())
+        } finally { TvLinkLog.sink = old }
+        assertEquals(listOf("tvresume step=read reason=failed", "tvresume step=write reason=failed"), logs)
+        assertTrue(logs.none { it.contains("storage") || it.contains("failed") && it.contains("IllegalStateException") })
     }
 
     @Test
