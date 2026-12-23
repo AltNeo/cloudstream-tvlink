@@ -59,9 +59,7 @@ object PhoneRequestHeaders {
             if (!seenNames.add(normalizedName)) return rejected()
             if (normalizedName in credentialHeaderNames) return rejected()
             if (!isHeaderNameToken(name)) return rejected()
-            if (!isAsciiControlFree(value) || value.length > MAX_HEADER_VALUE_ASCII) {
-                return rejected()
-            }
+            if (value.length > MAX_HEADER_VALUE_ASCII) return rejected()
             if (normalizedName == "user-agent") hasUserAgent = true
         }
 
@@ -69,20 +67,19 @@ object PhoneRequestHeaders {
         if (preparedReferer != null && !SharedMediaUrlPolicy.isValidReferer(preparedReferer)) {
             return rejected()
         }
-        if (SharedMediaUrlPolicy.checkHeaderUrls(headers) != null) {
-            return rejected()
-        }
 
         val prepared = LinkedHashMap<String, String>(headers.size + 1)
         prepared.putAll(headers)
         if (!hasUserAgent) {
             if (headers.size >= MAX_HEADERS ||
-                !isAsciiControlFree(defaultUserAgent) ||
                 defaultUserAgent.length > MAX_HEADER_VALUE_ASCII
             ) {
                 return rejected()
             }
             prepared[USER_AGENT_HEADER] = defaultUserAgent
+        }
+        if (SharedMediaUrlPolicy.checkHeaders(prepared) != null) {
+            return rejected()
         }
 
         return PhoneHeaderResult.Prepared(
@@ -100,7 +97,4 @@ object PhoneRequestHeaders {
             ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch in HEADER_NAME_TOKENS
         }
     }
-
-    private fun isAsciiControlFree(value: String): Boolean =
-        value.all { it in ' '..'~' }
 }

@@ -202,6 +202,34 @@ class PhoneRequestHeadersTest {
             ),
             "referer metadata whitespace" to (mapOf("Accept" to "*/*") to "   "),
             "referer metadata control" to (mapOf("Accept" to "*/*") to "https://media.example/a\u0000b"),
+            "referer metadata android app" to (
+                mapOf("Accept" to "*/*") to "android-app://com.example/page"
+            ),
+            "referer metadata file" to (mapOf("Accept" to "*/*") to "file:///local/x.html"),
+            "referer metadata localhost" to (mapOf("Accept" to "*/*") to "http://localhost/page"),
+            "referer metadata literal null" to (mapOf("Accept" to "*/*") to "null"),
+            "referer metadata unicode path" to (
+                mapOf("Accept" to "*/*") to "https://media.example/p/\u00E9"
+            ),
+            "referer header empty" to (
+                mapOf("Referer" to "", "Accept" to "*/*") to null
+            ),
+            "origin header empty" to (
+                mapOf("Origin" to "", "Accept" to "*/*") to null
+            ),
+            "referer header literal null" to (mapOf("Referer" to "null") to null),
+            "origin header noncanonical null" to (mapOf("Origin" to "Null") to null),
+            "referer header android app" to (
+                mapOf("Referer" to "android-app://com.example/page") to null
+            ),
+            "origin header android app" to (
+                mapOf("Origin" to "android-app://com.example/page") to null
+            ),
+            "referer header file" to (mapOf("Referer" to "file:///local/x.html") to null),
+            "referer header localhost" to (mapOf("Referer" to "http://localhost/page") to null),
+            "referer header unicode path" to (
+                mapOf("Referer" to "https://media.example/p/\u00E9") to null
+            ),
         )
 
         val (results, logs) = captureLogs {
@@ -230,6 +258,9 @@ class PhoneRequestHeadersTest {
                 "placeholder-cookie",
                 "placeholder-token",
                 "caf\u00E9",
+                "android-app",
+                "file:///",
+                "localhost",
                 "User-Agent",
                 "X-Test",
             ).forEach { forbidden ->
@@ -254,13 +285,27 @@ class PhoneRequestHeadersTest {
             defaultUserAgent = "PlaceholderAppUA/1.0",
         ) as PhoneHeaderResult.Prepared
         assertNull(emptyReferer.referer)
-        val emptyRefererHeader = PhoneRequestHeaders.prepare(
-            headers = mapOf("Referer" to "", "Accept" to "*/*"),
+
+        val originNull = PhoneRequestHeaders.prepare(
+            headers = mapOf("oRiGiN" to "null", "Accept" to "*/*"),
             referer = null,
             defaultUserAgent = "PlaceholderAppUA/1.0",
         ) as PhoneHeaderResult.Prepared
-        assertEquals("", emptyRefererHeader.headers["Referer"])
-        assertNull(emptyRefererHeader.referer)
+        assertEquals("null", originNull.headers["oRiGiN"])
+        assertEquals("PlaceholderAppUA/1.0", originNull.headers["User-Agent"])
+
+        val originUrlReferer = PhoneRequestHeaders.prepare(
+            headers = mapOf(
+                "Origin" to "https://media.example",
+                "Referer" to "https://media.example/watch",
+                "Accept" to "*/*",
+            ),
+            referer = "https://media.example/watch",
+            defaultUserAgent = "PlaceholderAppUA/1.0",
+        ) as PhoneHeaderResult.Prepared
+        assertEquals("https://media.example", originUrlReferer.headers["Origin"])
+        assertEquals("https://media.example/watch", originUrlReferer.headers["Referer"])
+        assertEquals("https://media.example/watch", originUrlReferer.referer)
 
         val candidates = listOf(
             mapOf("Cookie" to "session=placeholder-drop-secret"),
