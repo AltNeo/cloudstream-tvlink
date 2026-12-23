@@ -871,6 +871,106 @@ class HandoffValidationTest {
         assertNoTextSecret(envelope.toString(), "secret-token-value")
     }
 
+    @Test
+    fun url_policy_applies_to_every_url_location() {
+        val sample = sampleHandoff()
+        val link = sample.links[0] as WireLink.Direct
+        val sub = sample.subs[0]
+        val audio = link.audio[0]
+        val headerNames = listOf("Referer", "referer", "REFERER", "Origin", "origin", "ORIGIN")
+        val locations: List<Pair<String, (String) -> Handoff>> = buildList {
+            add("link.url" to { v -> sample.withLink(link.copy(url = v)) })
+            add("link.referer" to { v -> sample.withLink(link.copy(referer = v)) })
+            add("audio.url" to { v -> sample.withLink(link.copy(audio = listOf(audio.copy(url = v)))) })
+            add("header.url" to { v -> sample.copy(header = sample.header.copy(url = v)) })
+            add("sub.url" to { v -> sample.copy(subs = listOf(sub.copy(url = v))) })
+            for (name in headerNames) {
+                add("link.headers[$name]" to { v ->
+                    sample.withLink(link.copy(headers = link.headers + (name to v)))
+                })
+                add("audio.headers[$name]" to { v ->
+                    sample.withLink(link.copy(audio = listOf(audio.copy(headers = audio.headers + (name to v)))))
+                })
+                add("sub.headers[$name]" to { v ->
+                    sample.copy(subs = listOf(sub.copy(headers = sub.headers + (name to v))))
+                })
+            }
+        }
+        val badForms = listOf(
+            "https://user:pass@media.example/p",
+            "https://user@media.example/p",
+            "https://@media.example/p",
+            "https://:pass@media.example/p",
+            "http://user:pass@media.example:8080/p",
+            "//user@media.example/p",
+            "//@media.example/p",
+            "HtTpS://USER@media.example/p",
+            "hTTp://user:pass@media.example/p",
+            "https:\\\\user@media.example/p",
+            "https://media.example\\@other.example/p",
+            "https://media.example\\p",
+            "https://media.example/p\u0000tail",
+            "https://media.example/p\r\nX-Injected: 1",
+            "https://med ia.example/p",
+            "https://media.example\u00A0/p",
+            "https://user@ media.example/p",
+            "https://media.example%40other.example/p",
+        )
+        for ((_, build) in locations) {
+            for (bad in badForms) {
+                val error = assertThrowsWireFormat { WireCodec.handoffEnvelope(build(bad), 7) }
+                assertNoValue(error, "media.example")
+                assertNoValue(error, "pass")
+            }
+        }
+
+        // Positive: '@' in path/query/fragment and normal metadata values stay unchanged.
+        val goods = listOf(
+            "https://media.example/a@b/path?x=a@b#@frag",
+            "https://media.example:8443/p",
+        )
+        for ((where, build) in locations) {
+            for (good in goods) {
+                try {
+                    assertAccepted(build(good))
+                } catch (e: AssertionError) {
+                    throw AssertionError("expected accept at $where", e)
+                }
+            }
+        }
+        // Metadata referer/Origin may be empty or safe non-http/local; never credentials.
+        for (name in headerNames) {
+            for (meta in listOf("", "null", "android-app://com.example/page", "http://localhost/page", "file:///local/x.html")) {
+                assertAccepted(sample.withLink(link.copy(headers = mapOf(name to meta))))
+            }
+        }
+        assertAccepted(sample.withLink(link.copy(referer = "android-app://com.example/page")))
+        // Normal Referer/Origin/User-Agent unchanged across the round trip.
+        val normal = mapOf(
+            "Referer" to "https://media.example/page",
+            "Origin" to "https://media.example",
+            "User-Agent" to "TVLinkTest/1.0",
+        )
+        val decoded = WireCodec.decode(
+            WireCodec.encode(WireCodec.handoffEnvelope(sample.withLink(link.copy(headers = normal)), 8)),
+        ) as WireMessage.Known
+        assertEquals(normal, ((decoded.payload as Handoff).links[0] as WireLink.Direct).headers)
+    }
+
+    @Test
+    fun loopback_and_mapped_hosts_stay_rejected_in_every_url_location() {
+        val sample = sampleHandoff()
+        val link = sample.links[0] as WireLink.Direct
+        for (host in listOf("localhost", "127.0.0.1", "127.1", "2130706433", "[::1]", "[::ffff:127.0.0.1]", "[::ffff:7f00:1]", "[::127.0.0.1]", "[::]")) {
+            val url = "http://$host/v"
+            assertRejected(sample.withLink(link.copy(url = url)))
+            assertRejected(sample.withLink(link.copy(audio = listOf(link.audio[0].copy(url = url)))))
+            assertRejected(sample.copy(subs = listOf(sample.subs[0].copy(url = url))))
+        }
+    }
+
+    private fun Handoff.withLink(link: WireLink): Handoff = copy(links = listOf(link) + links.drop(1))
+
     private fun assertAccepted(handoff: Handoff) {
         val decoded = WireCodec.decode(
             WireCodec.encode(WireCodec.handoffEnvelope(handoff, 100)),

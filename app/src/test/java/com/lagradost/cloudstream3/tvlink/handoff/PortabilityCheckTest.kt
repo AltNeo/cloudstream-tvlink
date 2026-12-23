@@ -1,5 +1,7 @@
 package com.lagradost.cloudstream3.tvlink.handoff
 
+import com.lagradost.cloudstream3.AudioFile
+import com.lagradost.cloudstream3.newAudioFile
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkPlayList
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
@@ -473,5 +475,63 @@ class PortabilityCheckTest {
         }
         assertTrue(renderedSourceMap.contains("ProviderOne"))
         assertTrue(renderedSourceMap.contains("ProviderTwo"))
+    }
+
+    private fun audio(url: String, headers: Map<String, String>?): AudioFile = runBlocking {
+        newAudioFile(url) { this.headers = headers }
+    }
+
+    @Test
+    fun unsafe_url_metadata_drops_only_the_affected_link() {
+        val bad = listOf(
+            "https://user:pass@media.example/p",
+            "https://user@media.example/p",
+            "//user@media.example/p",
+            "HtTpS://USER@media.example/p",
+            "https:\\\\user@media.example/p",
+            "https://media.example/p\u0000",
+            "https://med ia.example/p",
+        )
+        val healthy = directLink(source = "Mixed", url = "https://media.example/ok.mp4")
+        val links = ArrayList<ExtractorLink>()
+        links += healthy
+        for (value in bad) {
+            links += directLink(source = "Mixed", url = value)
+            links += directLink(source = "Mixed", referer = value)
+            for (name in listOf("Referer", "referer", "Origin", "ORIGIN")) {
+                links += directLink(source = "Mixed", headers = mapOf(name to value))
+            }
+            links += directLink(source = "Mixed").also {
+                it.audioTracks = listOf(audio(value, null))
+            }
+            links += directLink(source = "Mixed").also {
+                it.audioTracks = listOf(
+                    audio("https://media.example/a.m4a", mapOf("Origin" to value)),
+                )
+            }
+            assertFalse(PortabilityCheck.isSendableSubtitle(value, null))
+            assertFalse(PortabilityCheck.isSendableSubtitle("https://media.example/s.vtt", mapOf("referer" to value)))
+        }
+        val result = PortabilityCheck.evaluate(links, lookup())
+        assertEquals(listOf(healthy), result.links)
+        assertEquals(links.size - 1, result.requiresPhoneCount)
+        assertEquals(links.size - 1, result.droppedBySource.getValue("Mixed").requiresPhone)
+    }
+
+    @Test
+    fun normal_referer_origin_and_user_agent_stay_sendable_unchanged() {
+        val headers = mapOf(
+            "Referer" to "https://media.example/page",
+            "Origin" to "https://media.example",
+            "User-Agent" to "TVLinkTest/1.0",
+        )
+        val link = directLink(url = "https://media.example/a@b?x=a@b", headers = headers)
+        link.audioTracks = listOf(audio("https://media.example/a.m4a", headers))
+        val result = PortabilityCheck.evaluate(listOf(link, directLink(referer = "")), lookup())
+        assertEquals(2, result.sendableCount)
+        assertEquals(headers, result.links[0].headers)
+        assertEquals("https://media.example/page", result.links[0].referer)
+        assertTrue(PortabilityCheck.isSendableSubtitle("https://media.example/s.vtt", headers))
+        assertFalse(PortabilityCheck.isSendableSubtitle("https://media.example/s.vtt", mapOf("Cookie" to "x")))
     }
 }
