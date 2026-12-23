@@ -16,6 +16,8 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -206,8 +208,14 @@ internal class TvLinkReceiverSessionPort(
         val host: TvLinkConsentHost,
         val handler: ReceiverHandoffHandler,
         var ticker: ScheduledFuture<*>? = null,
+        /** Single in-flight handoff per session; cancelled with the session (terminal fence). */
+        val handoffJob: java.util.concurrent.atomic.AtomicReference<kotlinx.coroutines.Job?> =
+            java.util.concurrent.atomic.AtomicReference(null),
     )
 
+    private val handoffScope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO,
+    )
     private val lock = Any()
     private val sessions = IdentityHashMap<ReceiverSessionTransport, SessionState>()
     private val mutablePrompt = MutableStateFlow<TvLinkOwnedPrompt?>(null)
@@ -273,6 +281,7 @@ internal class TvLinkReceiverSessionPort(
             removed
         } ?: return
         state.ticker?.cancel(false)
+        state.handoffJob.get()?.cancel()
         mutablePrompt.value = null
         try {
             ioExecutor.execute {
@@ -347,6 +356,7 @@ internal class TvLinkReceiverSessionPort(
         mutablePrompt.value = null
         if (state != null) {
             state.ticker?.cancel(false)
+            state.handoffJob.get()?.cancel()
             try {
                 state.host.onSessionDisconnected()
             } catch (cleanupError: Throwable) {
@@ -376,24 +386,36 @@ internal class TvLinkReceiverSessionPort(
         val state = synchronized(lock) { sessions[session] } ?: return false
         return when (payload) {
             is Handoff -> {
-                try {
-                    ioExecutor.execute {
-                        try {
-                            state.handler.handle(payload, session)
-                        } catch (error: Throwable) {
-                            failOwnedSession(
-                                session = session,
-                                operation = "handoff-runtime",
-                                error = error,
-                                handoffId = payload.id,
-                            )
-                        }
+                // One handoff at a time per session: a second is rejected explicitly (phone must not wait).
+                val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+                val job = handoffScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                    gate.await()
+                    try {
+                        state.handler.handle(payload, session)
+                    } catch (cancel: kotlinx.coroutines.CancellationException) {
+                        throw cancel
+                    } catch (error: Throwable) {
+                        failOwnedSession(session, "handoff-runtime", error, handoffId = payload.id)
                     }
-                } catch (error: Throwable) {
-                    TvLinkFailureLog.log("handoff-executor", error)
-                    failOwnedSession(session, "handoff-executor", error, handoffId = payload.id)
+                }
+                val previous = state.handoffJob.get()
+                if ((previous != null && previous.isActive) || !state.handoffJob.compareAndSet(previous, job)) {
+                    job.cancel()
+                    try {
+                        session.sendStatus(
+                            HandoffStatus(
+                                id = payload.id,
+                                state = com.lagradost.cloudstream3.lanlink.wire.HandoffState.REJECTED,
+                                reason = com.lagradost.cloudstream3.lanlink.wire.HandoffReason.busy,
+                            ),
+                        )
+                    } catch (error: Throwable) {
+                        TvLinkFailureLog.log("handoff-busy-reject", error)
+                    }
                     return false
                 }
+                gate.complete(Unit)
+                job.start()
                 true
             }
             is ProfileBindingOffer -> {
@@ -505,6 +527,8 @@ internal class TvLinkReceiverSessionPort(
             values
         }
         snapshot.forEach { it.ticker?.cancel(false) }
+        snapshot.forEach { it.handoffJob.get()?.cancel() }
+        handoffScope.cancel()
         try {
             scheduler.shutdownNow()
         } catch (error: Throwable) {
