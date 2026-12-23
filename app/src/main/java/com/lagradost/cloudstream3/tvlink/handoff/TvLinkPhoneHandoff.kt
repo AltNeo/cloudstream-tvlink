@@ -144,7 +144,7 @@ internal class TvLinkPhoneHandoff(
         }
         if (!accepted) waiter.cancel()
         try { waiter.await() } catch (cancel: CancellationException) {
-            cancel(request.operationId)
+            this.cancel(request.operationId)
             throw cancel
         } finally {
             pendingSends.remove(waiter)
