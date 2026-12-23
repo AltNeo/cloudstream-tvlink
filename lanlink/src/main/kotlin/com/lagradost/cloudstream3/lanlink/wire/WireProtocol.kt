@@ -21,7 +21,7 @@ data class WireEnvelope(
     val body: JsonElement,
 ) {
     override fun toString(): String =
-        "WireEnvelope(v=$v, seq=$seq, hasRe=${re != null}, t=$t, gen=$gen, " +
+        "WireEnvelope(v=$v, seq=$seq, hasRe=${re != null}, typeLength=${t.length}, gen=$gen, " +
             "bodyFields=${(body as? JsonObject)?.size ?: 0})"
 }
 
@@ -50,10 +50,18 @@ class WireFormatException(message: String, @Suppress("UNUSED_PARAMETER") cause: 
 object WireCodec {
     const val ENVELOPE_VERSION = 1
     const val SUPPORTED_PROTOCOL_MAJOR = 1
-    const val MAX_HANDOFF_BODY_UTF8_BYTES = 60_000
-    const val MAX_ENVELOPE_PLAINTEXT_UTF8_BYTES = 65_519
+    const val MAX_HANDOFF_BODY_UTF8_BYTES = HandoffLimits.MAX_HANDOFF_BODY_UTF8_BYTES
+    const val MAX_ENVELOPE_PLAINTEXT_UTF8_BYTES = HandoffLimits.MAX_ENVELOPE_PLAINTEXT_UTF8_BYTES
 
     private const val VERSION_MISMATCH_REASON = "version"
+
+    private val STRICT_RE_TYPES = setOf(
+        "Handoff",
+        "HandoffStatus",
+        "ProfileBindingOffer",
+        "ProfileBindingQuote",
+        "ProfileBindingDecision",
+    )
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -193,10 +201,15 @@ object WireCodec {
             || (envelope.gen != null && envelope.gen < 0) || envelope.body !is JsonObject) {
             throw WireFormatException("invalid envelope fields")
         }
+        if (envelope.t in STRICT_RE_TYPES) {
+            envelope.re?.let { HandoffValidation.validateOpaqueId("WireEnvelope.re", it) }
+        }
         if (envelope.t == "Handoff") {
             val bodySize = try {
                 utf8Size(json.encodeToString(JsonElement.serializer(), envelope.body))
             } catch (error: SerializationException) {
+                throw WireFormatException("invalid Handoff body")
+            } catch (error: IllegalArgumentException) {
                 throw WireFormatException("invalid Handoff body")
             }
             if (bodySize > MAX_HANDOFF_BODY_UTF8_BYTES) {
@@ -225,5 +238,5 @@ object WireCodec {
             throw WireFormatException("invalid $type body")
         }
 
-    private fun utf8Size(value: String): Int = value.toByteArray(Charsets.UTF_8).size
+    private fun utf8Size(value: String): Int = HandoffValidation.utf8Size(value)
 }
