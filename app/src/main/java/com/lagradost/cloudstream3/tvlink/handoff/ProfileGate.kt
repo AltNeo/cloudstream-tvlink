@@ -5,16 +5,41 @@ import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingRef
 
 internal object ProfileBindingBounds {
     const val MAX_PEER_ID_BYTES = 256
-    const val MAX_REQUEST_ID_BYTES = 256
+    const val MAX_REQUEST_ID_BYTES = 128
     const val MAX_PROFILE_NAME_BYTES = 256
+    const val MAX_REASON_DETAIL_BYTES = 64
     const val MAX_BINDINGS = 64
+    const val MAX_TOMBSTONES = 64
 
     fun utf8Size(value: String): Int = value.toByteArray(Charsets.UTF_8).size
+
+    fun hasUnsafeCharacters(value: String): Boolean {
+        var index = 0
+        while (index < value.length) {
+            val codePoint = value.codePointAt(index)
+            if (Character.isISOControl(codePoint)) return true
+            when (Character.getType(codePoint)) {
+                Character.CONTROL.toInt(),
+                Character.FORMAT.toInt(),
+                Character.SURROGATE.toInt(),
+                Character.LINE_SEPARATOR.toInt(),
+                Character.PARAGRAPH_SEPARATOR.toInt() -> return true
+            }
+            index += Character.charCount(codePoint)
+        }
+        return false
+    }
 
     fun isValidText(value: String, maxBytes: Int): Boolean =
         value.isNotBlank() &&
             utf8Size(value) <= maxBytes &&
-            value.none { it.isISOControl() }
+            !hasUnsafeCharacters(value)
+
+    /** Opaque identifiers are bounded printable ASCII (no whitespace/controls/Unicode). */
+    fun isValidOpaqueId(value: String, maxBytes: Int): Boolean =
+        value.isNotEmpty() &&
+            value.length <= maxBytes &&
+            value.all { it in '\u0021'..'\u007E' }
 
     fun isValidProfile(snapshot: ProfileSnapshot): Boolean =
         snapshot.accountKeyIndex >= 0 &&
@@ -28,6 +53,17 @@ internal object ProfileBindingBounds {
             binding.bindingGen >= 1 &&
             isValidText(binding.phoneProfileName, MAX_PROFILE_NAME_BYTES) &&
             isValidText(binding.tvProfileName, MAX_PROFILE_NAME_BYTES)
+
+    /**
+     * Wire reasonDetail is <=64 UTF-8 bytes with no controls/URL. If the stored
+     * display name cannot safely be used verbatim, omit it so the phone falls back
+     * to the detail-less mismatch copy instead of emitting an invalid status.
+     */
+    fun safeReasonDetail(value: String): String? {
+        if (!isValidText(value, MAX_REASON_DETAIL_BYTES)) return null
+        if (value.contains("://")) return null
+        return value
+    }
 }
 
 /**
@@ -99,7 +135,7 @@ data class ProfileGateResult(
  * and checks the receiver's current active profile against the bound TV snapshot.
  * Locked/missing active profiles fail closed as profile_locked; all other mismatches
  * fail closed as profile_mismatch. Mismatch detail is only ever the stored bound TV
- * profile name for the same authenticated peer.
+ * profile name for the same authenticated peer, and only when it is wire-safe.
  */
 object ProfileGate {
     fun evaluate(
@@ -124,10 +160,11 @@ object ProfileGate {
         if (!trustedPeerMatches) {
             return ProfileGateResult(ProfileGateOutcome.profile_mismatch)
         }
+        val safeDetail = ProfileBindingBounds.safeReasonDetail(storedBinding.tvProfileName)
         if (!ProfileBindingBounds.isValidProfile(activeProfile)) {
             return ProfileGateResult(
                 outcome = ProfileGateOutcome.profile_mismatch,
-                reasonDetail = storedBinding.tvProfileName,
+                reasonDetail = safeDetail,
             )
         }
         val matches =
@@ -141,7 +178,7 @@ object ProfileGate {
         }
         return ProfileGateResult(
             outcome = ProfileGateOutcome.profile_mismatch,
-            reasonDetail = storedBinding.tvProfileName,
+            reasonDetail = safeDetail,
         )
     }
 }

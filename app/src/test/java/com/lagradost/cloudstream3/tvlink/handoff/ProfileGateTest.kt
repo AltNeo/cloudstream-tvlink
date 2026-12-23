@@ -1,12 +1,16 @@
 package com.lagradost.cloudstream3.tvlink.handoff
 
 import com.lagradost.cloudstream3.lanlink.wire.HandoffReason
+import com.lagradost.cloudstream3.lanlink.wire.HandoffState
+import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingRef
+import com.lagradost.cloudstream3.lanlink.wire.WireCodec
 import java.io.File
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -209,6 +213,36 @@ class ProfileGateTest {
         assertEquals(ProfileGateOutcome.profile_mismatch, blankTrustedPeer.outcome)
         assertNull(blankTrustedPeer.reasonDetail)
 
+        val nonAsciiRefPeer = ProfileGate.evaluate(
+            ref(peerId = "peer-\u4f60"),
+            binding,
+            activeProfile(),
+            "peer-\u4f60",
+        )
+        assertEquals(ProfileGateOutcome.profile_mismatch, nonAsciiRefPeer.outcome)
+        assertNull(nonAsciiRefPeer.reasonDetail)
+
+        val tooLongPeer = "p".repeat(257)
+        val tooLongTrustedPeer = ProfileGate.evaluate(
+            ref(peerId = tooLongPeer),
+            storedBinding(peerId = tooLongPeer),
+            activeProfile(),
+            tooLongPeer,
+        )
+        assertEquals(ProfileGateOutcome.profile_mismatch, tooLongTrustedPeer.outcome)
+        assertNull(tooLongTrustedPeer.reasonDetail)
+
+        // Existing trusted peer ids may contain spaces/Unicode; compare authenticated session id.
+        val existingPeerId = "Living Room TV \u4f60"
+        val compatiblePeer = ProfileGate.evaluate(
+            ref(peerId = existingPeerId),
+            storedBinding(peerId = existingPeerId),
+            activeProfile(),
+            existingPeerId,
+        )
+        assertEquals(ProfileGateOutcome.APPROVED, compatiblePeer.outcome)
+        assertNull(compatiblePeer.reasonDetail)
+
         val invalidActiveName = ProfileGate.evaluate(
             ref(),
             binding,
@@ -252,5 +286,49 @@ class ProfileGateTest {
         assertEquals(ProfileGateOutcome.profile_mismatch, storedFromOtherPeer.outcome)
         assertNull(storedFromOtherPeer.reasonDetail)
         assertFalse(storedFromOtherPeer.toString().contains("Private Profile B"))
+    }
+
+    @Test
+    fun profile_gate_omits_unsafe_or_long_mismatch_detail_and_status_is_valid() {
+        val unsafeDetails = listOf(
+            "p".repeat(65),
+            "\u4f60".repeat(22), // 66 UTF-8 bytes
+            "https://media.example/profile",
+            "Profile\u202Ename",
+            "Profile\u2028name",
+        )
+        unsafeDetails.forEachIndexed { index, storedName ->
+            val binding = storedBinding(tvName = storedName)
+            val result = ProfileGate.evaluate(
+                ref = ref(),
+                storedBinding = binding,
+                activeProfile = activeProfile(index = 5, name = "Different Profile"),
+                authenticatedPeerId = "peer-opaque-a",
+            )
+            assertEquals("fixture $index mismatch", ProfileGateOutcome.profile_mismatch, result.outcome)
+            assertNull("fixture $index must omit unsafe detail", result.reasonDetail)
+            val status = HandoffStatus(
+                id = "handoff-$index",
+                state = HandoffState.REJECTED,
+                reason = result.wireReason,
+                reasonDetail = result.reasonDetail,
+            )
+            assertEquals(HandoffReason.profile_mismatch, status.reason)
+            val encoded = WireCodec.encode(WireCodec.handoffStatusEnvelope(status, sequence = 1))
+            assertTrue(encoded.contains("profile_mismatch"))
+        }
+
+        // Safe display names <=64 bytes remain usable as mismatch detail; colons/www stay legit.
+        listOf("x".repeat(64), "Kids: A", "The www Show").forEach { safeName ->
+            val safeResult = ProfileGate.evaluate(
+                ref = ref(),
+                storedBinding = storedBinding(tvName = safeName),
+                activeProfile = activeProfile(index = 5, name = "Different Profile"),
+                authenticatedPeerId = "peer-opaque-a",
+            )
+            assertEquals(ProfileGateOutcome.profile_mismatch, safeResult.outcome)
+            assertEquals(safeName, safeResult.reasonDetail)
+            assertNotNull(safeResult.reasonDetail)
+        }
     }
 }

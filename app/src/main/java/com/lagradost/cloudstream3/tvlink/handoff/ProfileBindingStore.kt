@@ -8,8 +8,15 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
+
+enum class ProfileBindingInvalidationResult {
+    REMOVED,
+    UNCHANGED,
+    FAILED_CLOSED,
+}
 
 /**
  * Durable, fail-closed store for explicitly approved phone/TV profile bindings.
@@ -21,6 +28,9 @@ import java.security.MessageDigest
  * Pairing never calls this store. [recordApprovedBinding] requires both device
  * decisions to approve the same request and positive TV-issued generation, plus
  * unlocked current profile snapshots. No implicit/default approval exists.
+ *
+ * Generation high-water marks are persisted as bounded tombstones independent of
+ * the current binding so invalidation + reload cannot accept a replayed approval.
  */
 class ProfileBindingStore(
     private val directory: File,
@@ -28,6 +38,7 @@ class ProfileBindingStore(
     private val lock = Any()
     private val file = AtomicFile(File(directory, FILE_NAME))
     private var bindings = LinkedHashMap<String, ProfileBinding>()
+    private var tombstones = LinkedHashMap<String, Long>()
     @Volatile
     private var repairRequiredFlag = false
 
@@ -51,7 +62,8 @@ class ProfileBindingStore(
      * Records an explicit binding only when the phone and TV decisions both approve
      * the same request id and TV-issued generation, and both current profile
      * snapshots are unlocked and valid. Declines, cancellations, locked/blank
-     * profiles, mismatched requests and non-positive generations store nothing.
+     * profiles, mismatched requests, non-positive gens, and replay of a gen at or
+     * below the peer's persisted high-water mark all store nothing.
      */
     fun recordApprovedBinding(
         authenticatedPeerId: String,
@@ -63,7 +75,7 @@ class ProfileBindingStore(
         tvDecision: ProfileBindingDecision,
     ): Boolean = synchronized(lock) {
         if (!ProfileBindingBounds.isValidText(authenticatedPeerId, ProfileBindingBounds.MAX_PEER_ID_BYTES) ||
-            !ProfileBindingBounds.isValidText(requestId, ProfileBindingBounds.MAX_REQUEST_ID_BYTES) ||
+            !ProfileBindingBounds.isValidOpaqueId(requestId, ProfileBindingBounds.MAX_REQUEST_ID_BYTES) ||
             bindingGen < 1 ||
             !ProfileBindingBounds.isValidProfile(phoneProfile) ||
             !ProfileBindingBounds.isValidProfile(tvProfile)
@@ -80,8 +92,16 @@ class ProfileBindingStore(
         if (!explicitDualApproval) return false
 
         val existing = bindings[authenticatedPeerId]
-        if (existing != null && bindingGen <= existing.bindingGen) return false
-        if (existing == null && bindings.size >= ProfileBindingBounds.MAX_BINDINGS) return false
+        val priorHighWater = maxOf(
+            existing?.bindingGen ?: 0L,
+            tombstones[authenticatedPeerId] ?: 0L,
+        )
+        if (priorHighWater > 0L && bindingGen <= priorHighWater) return false
+        if (!bindings.containsKey(authenticatedPeerId) &&
+            bindings.size >= ProfileBindingBounds.MAX_BINDINGS
+        ) {
+            return false
+        }
 
         val binding = ProfileBinding(
             peerId = authenticatedPeerId,
@@ -92,22 +112,29 @@ class ProfileBindingStore(
             bindingGen = bindingGen,
         )
         if (!ProfileBindingBounds.isValidBinding(binding)) return false
-        val updated = LinkedHashMap(bindings)
-        updated[authenticatedPeerId] = binding
-        if (!persist(updated)) return false
-        bindings = updated
+        val updatedBindings = LinkedHashMap(bindings)
+        updatedBindings[authenticatedPeerId] = binding
+        val updatedTombstones = LinkedHashMap(tombstones)
+        updatedTombstones.remove(authenticatedPeerId)
+        if (updatedTombstones.size > ProfileBindingBounds.MAX_TOMBSTONES) return false
+        if (!persist(updatedBindings, updatedTombstones)) return false
+        bindings = updatedBindings
+        tombstones = updatedTombstones
         repairRequiredFlag = false
         true
     }
 
-    /** Removes a peer's binding. Returns true only when removal was durably written. */
-    fun invalidateBinding(authenticatedPeerId: String): Boolean = synchronized(lock) {
-        if (!ProfileBindingBounds.isValidText(authenticatedPeerId, ProfileBindingBounds.MAX_PEER_ID_BYTES)) {
-            return false
+    /** Removes a peer's binding while retaining its generation tombstone. */
+    fun invalidateBinding(authenticatedPeerId: String): ProfileBindingInvalidationResult =
+        synchronized(lock) {
+            if (!ProfileBindingBounds.isValidText(authenticatedPeerId, ProfileBindingBounds.MAX_PEER_ID_BYTES)) {
+                return ProfileBindingInvalidationResult.UNCHANGED
+            }
+            if (!bindings.containsKey(authenticatedPeerId)) {
+                return ProfileBindingInvalidationResult.UNCHANGED
+            }
+            removeLocked(authenticatedPeerId)
         }
-        if (!bindings.containsKey(authenticatedPeerId)) return false
-        removeLocked(authenticatedPeerId)
-    }
 
     /**
      * Invalidates the stored binding when the caller's current local profile was
@@ -118,11 +145,12 @@ class ProfileBindingStore(
         authenticatedPeerId: String,
         side: ProfileBindingSide,
         currentProfile: ProfileSnapshot?,
-    ): Boolean = synchronized(lock) {
+    ): ProfileBindingInvalidationResult = synchronized(lock) {
         if (!ProfileBindingBounds.isValidText(authenticatedPeerId, ProfileBindingBounds.MAX_PEER_ID_BYTES)) {
-            return false
+            return ProfileBindingInvalidationResult.UNCHANGED
         }
-        val existing = bindings[authenticatedPeerId] ?: return false
+        val existing = bindings[authenticatedPeerId]
+            ?: return ProfileBindingInvalidationResult.UNCHANGED
         val matches = currentProfile != null &&
             ProfileBindingBounds.isValidProfile(currentProfile) &&
             when (side) {
@@ -133,16 +161,83 @@ class ProfileBindingStore(
                     currentProfile.accountKeyIndex == existing.tvAccountKeyIndex &&
                         currentProfile.profileName == existing.tvProfileName
             }
-        if (matches) return false
+        if (matches) return ProfileBindingInvalidationResult.UNCHANGED
         removeLocked(authenticatedPeerId)
     }
 
-    private fun removeLocked(authenticatedPeerId: String): Boolean {
-        val updated = LinkedHashMap(bindings)
-        updated.remove(authenticatedPeerId)
-        if (!persist(updated)) return false
-        bindings = updated
-        return true
+    private fun removeLocked(authenticatedPeerId: String): ProfileBindingInvalidationResult {
+        val existing = bindings[authenticatedPeerId]
+            ?: return ProfileBindingInvalidationResult.UNCHANGED
+        val highWater = existing.bindingGen
+        if (!tombstones.containsKey(authenticatedPeerId) &&
+            tombstones.size >= ProfileBindingBounds.MAX_TOMBSTONES
+        ) {
+            // Cannot retain another bounded high-water tombstone: fail closed globally
+            // (clear all live bindings, keep only this high-water mark) and never exceed
+            // the tombstone/file bounds.
+            bindings = LinkedHashMap()
+            tombstones = LinkedHashMap<String, Long>().also {
+                it[authenticatedPeerId] = highWater
+            }
+            if (!persist(bindings, tombstones)) {
+                poisonPersistedStateLocked()
+            }
+            repairRequiredFlag = true
+            return ProfileBindingInvalidationResult.FAILED_CLOSED
+        }
+        val updatedBindings = LinkedHashMap(bindings)
+        updatedBindings.remove(authenticatedPeerId)
+        val updatedTombstones = LinkedHashMap(tombstones)
+        val priorTombstone = updatedTombstones[authenticatedPeerId] ?: 0L
+        if (highWater == Long.MAX_VALUE || priorTombstone == Long.MAX_VALUE) {
+            // No positive successor generation can exceed this high-water mark.
+            updatedTombstones[authenticatedPeerId] = Long.MAX_VALUE
+        } else {
+            updatedTombstones[authenticatedPeerId] = maxOf(priorTombstone, highWater)
+        }
+        if (!persist(updatedBindings, updatedTombstones)) {
+            // Never leave the invalidated binding usable if its tombstone could not
+            // be durably written. Keep the fail-closed in-memory removal, poison the
+            // on-disk state so reload cannot resurrect it, and require repair.
+            bindings = updatedBindings
+            tombstones = updatedTombstones
+            poisonPersistedStateLocked()
+            repairRequiredFlag = true
+            return ProfileBindingInvalidationResult.FAILED_CLOSED
+        }
+        bindings = updatedBindings
+        tombstones = updatedTombstones
+        repairRequiredFlag = false
+        return ProfileBindingInvalidationResult.REMOVED
+    }
+
+    /**
+     * Best-effort fail-closed poisoning: truncate the persisted file so a reload
+     * fails digest/format parsing instead of loading a stale binding. Never logs.
+     */
+    private fun poisonPersistedStateLocked() {
+        val base = file.baseFile
+        val backup = File(base.path + ".bak")
+        val poisoned = try {
+            FileOutputStream(base, false).use { stream -> stream.write(0) }
+            true
+        } catch (_: IOException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
+        if (!poisoned) {
+            try {
+                base.delete()
+            } catch (_: SecurityException) {
+                // In-memory removal + requiresRepair still fail closed for this process.
+            }
+        }
+        try {
+            backup.delete()
+        } catch (_: SecurityException) {
+            // Ignore: primary state is already fail-closed.
+        }
     }
 
     private fun load() {
@@ -155,15 +250,18 @@ class ProfileBindingStore(
         if (bytes == null) {
             if (hadFile) repairRequiredFlag = true
             bindings = LinkedHashMap()
+            tombstones = LinkedHashMap()
             return
         }
         val parsed = parse(bytes)
         if (parsed == null) {
             repairRequiredFlag = true
             bindings = LinkedHashMap()
+            tombstones = LinkedHashMap()
             return
         }
-        bindings = parsed
+        bindings = parsed.first
+        tombstones = parsed.second
         repairRequiredFlag = false
     }
 
@@ -195,7 +293,7 @@ class ProfileBindingStore(
         }
     }
 
-    private fun parse(bytes: ByteArray): LinkedHashMap<String, ProfileBinding>? {
+    private fun parse(bytes: ByteArray): Pair<LinkedHashMap<String, ProfileBinding>, LinkedHashMap<String, Long>>? {
         if (bytes.size < HEADER_BYTES + DIGEST_SIZE || bytes.size > MAX_FILE_BYTES) return null
         val bodySize = bytes.size - DIGEST_SIZE
         val body = bytes.copyOfRange(0, bodySize)
@@ -206,16 +304,18 @@ class ProfileBindingStore(
             val input = DataInputStream(ByteArrayInputStream(body))
             if (input.readInt() != MAGIC) return null
             if (input.readInt() != FORMAT_VERSION) return null
-            val count = input.readInt()
-            if (count < 0 || count > ProfileBindingBounds.MAX_BINDINGS) return null
-            val result = LinkedHashMap<String, ProfileBinding>()
-            repeat(count) {
-                val peerId = readString(input, ProfileBindingBounds.MAX_PEER_ID_BYTES) ?: return null
+            val bindingCount = input.readInt()
+            val tombstoneCount = input.readInt()
+            if (bindingCount < 0 || bindingCount > ProfileBindingBounds.MAX_BINDINGS) return null
+            if (tombstoneCount < 0 || tombstoneCount > ProfileBindingBounds.MAX_TOMBSTONES) return null
+            val resultBindings = LinkedHashMap<String, ProfileBinding>()
+            repeat(bindingCount) {
+                val peerId = readString(input, ProfileBindingBounds.MAX_PEER_ID_BYTES, opaque = false) ?: return null
                 val phoneAccountKeyIndex = input.readInt()
                 val tvAccountKeyIndex = input.readInt()
                 val bindingGen = input.readLong()
-                val phoneProfileName = readString(input, ProfileBindingBounds.MAX_PROFILE_NAME_BYTES) ?: return null
-                val tvProfileName = readString(input, ProfileBindingBounds.MAX_PROFILE_NAME_BYTES) ?: return null
+                val phoneProfileName = readString(input, ProfileBindingBounds.MAX_PROFILE_NAME_BYTES, opaque = false) ?: return null
+                val tvProfileName = readString(input, ProfileBindingBounds.MAX_PROFILE_NAME_BYTES, opaque = false) ?: return null
                 val binding = ProfileBinding(
                     peerId = peerId,
                     phoneAccountKeyIndex = phoneAccountKeyIndex,
@@ -225,10 +325,18 @@ class ProfileBindingStore(
                     bindingGen = bindingGen,
                 )
                 if (!ProfileBindingBounds.isValidBinding(binding)) return null
-                if (result.put(peerId, binding) != null) return null
+                if (resultBindings.put(peerId, binding) != null) return null
+            }
+            val resultTombstones = LinkedHashMap<String, Long>()
+            repeat(tombstoneCount) {
+                val peerId = readString(input, ProfileBindingBounds.MAX_PEER_ID_BYTES, opaque = false) ?: return null
+                val highWater = input.readLong()
+                if (highWater < 1) return null
+                if (resultBindings.containsKey(peerId)) return null
+                if (resultTombstones.put(peerId, highWater) != null) return null
             }
             if (input.read() != -1) return null
-            result
+            Pair(resultBindings, resultTombstones)
         } catch (_: IOException) {
             null
         } catch (_: IllegalArgumentException) {
@@ -236,21 +344,31 @@ class ProfileBindingStore(
         }
     }
 
-    private fun readString(input: DataInputStream, maxBytes: Int): String? {
+    private fun readString(input: DataInputStream, maxBytes: Int, opaque: Boolean): String? {
         val size = input.readInt()
         if (size !in 1..maxBytes) return null
         val bytes = ByteArray(size)
         input.readFully(bytes)
         val value = bytes.toString(Charsets.UTF_8)
         if (!value.toByteArray(Charsets.UTF_8).contentEquals(bytes)) return null
-        if (!ProfileBindingBounds.isValidText(value, maxBytes)) return null
-        return value
+        val valid = if (opaque) {
+            ProfileBindingBounds.isValidOpaqueId(value, maxBytes)
+        } else {
+            ProfileBindingBounds.isValidText(value, maxBytes)
+        }
+        return if (valid) value else null
     }
 
-    private fun persist(entries: Map<String, ProfileBinding>): Boolean {
-        if (entries.size > ProfileBindingBounds.MAX_BINDINGS) return false
-        val encoded = encode(entries) ?: return false
+    private fun persist(
+        bindingsToWrite: Map<String, ProfileBinding>,
+        tombstonesToWrite: Map<String, Long>,
+    ): Boolean {
+        if (bindingsToWrite.size > ProfileBindingBounds.MAX_BINDINGS) return false
+        if (tombstonesToWrite.size > ProfileBindingBounds.MAX_TOMBSTONES) return false
+        val encoded = encode(bindingsToWrite, tombstonesToWrite) ?: return false
         return try {
+            // AtomicFile owns the pending stream: finishWrite commits/takes over on
+            // success; failWrite discards/closes it on failure. Do not close it directly.
             val stream = file.startWrite()
             try {
                 stream.write(encoded)
@@ -265,20 +383,32 @@ class ProfileBindingStore(
         }
     }
 
-    private fun encode(entries: Map<String, ProfileBinding>): ByteArray? {
+    private fun encode(
+        bindingsToWrite: Map<String, ProfileBinding>,
+        tombstonesToWrite: Map<String, Long>,
+    ): ByteArray? {
         val body = ByteArrayOutputStream()
         DataOutputStream(body).use { stream ->
             stream.writeInt(MAGIC)
             stream.writeInt(FORMAT_VERSION)
-            stream.writeInt(entries.size)
-            entries.values.sortedBy { it.peerId }.forEach { binding ->
+            stream.writeInt(bindingsToWrite.size)
+            stream.writeInt(tombstonesToWrite.size)
+            bindingsToWrite.values.sortedBy { it.peerId }.forEach { binding ->
                 if (!ProfileBindingBounds.isValidBinding(binding)) return null
+                if (tombstonesToWrite.containsKey(binding.peerId)) return null
                 writeString(stream, binding.peerId)
                 stream.writeInt(binding.phoneAccountKeyIndex)
                 stream.writeInt(binding.tvAccountKeyIndex)
                 stream.writeLong(binding.bindingGen)
                 writeString(stream, binding.phoneProfileName)
                 writeString(stream, binding.tvProfileName)
+            }
+            tombstonesToWrite.entries.sortedBy { it.key }.forEach { (peerId, highWater) ->
+                if (!ProfileBindingBounds.isValidText(peerId, ProfileBindingBounds.MAX_PEER_ID_BYTES)) return null
+                if (highWater < 1) return null
+                if (bindingsToWrite.containsKey(peerId)) return null
+                writeString(stream, peerId)
+                stream.writeLong(highWater)
             }
         }
         val bodyBytes = body.toByteArray()
@@ -299,11 +429,11 @@ class ProfileBindingStore(
 
     companion object {
         const val FILE_NAME = "handoff-bindings.bin"
-        const val MAX_FILE_BYTES = 64 * 1024
+        const val MAX_FILE_BYTES = 96 * 1024
 
         private const val MAGIC = 0x544C4244
-        private const val FORMAT_VERSION = 1
-        private const val HEADER_BYTES = 12
+        private const val FORMAT_VERSION = 2
+        private const val HEADER_BYTES = 16
         private const val DIGEST_SIZE = 32
     }
 }
