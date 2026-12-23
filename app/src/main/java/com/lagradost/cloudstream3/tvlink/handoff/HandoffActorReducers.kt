@@ -669,6 +669,11 @@ private class PhoneRun(initial: PhoneActorState) {
                 return this
             }
             is PhoneSessionClosed -> {
+                val connecting = st.phase as? PhoneConnecting
+                if (connecting != null && event.origin != connecting.op.origin) {
+                    // Connecting owns no old live session. Keep its operation and absolute deadline.
+                    return drop("phone-connecting-old-close", event.at)
+                }
                 val ctx = st.ctx
                 if (ctx == null || event.origin != ctx.origin()) return drop("phone-foreign-close", event.at)
                 val opForClose = activeOp()

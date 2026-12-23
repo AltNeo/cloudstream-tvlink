@@ -267,17 +267,33 @@ internal class TvLinkPhoneHandoff(
     }
 
     fun onSessionDisconnected() {
+        // Capture ownership before enqueueing; the mailbox may start another operation first.
+        val snapshot = state
+        val ctx = snapshot.ctx ?: return
+        val origin = ctx.origin()
+        val owner = when (val phase = snapshot.phase) {
+            is PhoneCheckBinding -> phase.op
+            is PhoneConsenting -> phase.op
+            is PhoneSending -> phase.op
+            is PhoneConnecting -> phase.op
+            is PhonePlaying -> phase.op
+            is PhoneCantPlay -> phase.op
+            is PhoneCancelled -> phase.op
+            PhoneIdle -> null
+        }?.takeIf { it.origin == origin }
+        // Zero means this session had no owning operation at capture time.
+        val event = PhoneSessionClosed(origin, owner?.actorOpId ?: 0L, clockMillis())
         submit {
-            // A delayed disconnect callback must never end a newer live connection.
             val live = currentSession()
-            if (live != null) { refreshSessionContext(live); return@submit }
-            val ctx = state.ctx
-            if (ctx != null) {
-                core.closeSession(ctx.origin())
-                val event = PhoneSessionClosed(ctx.origin(), currentActiveId(), clockMillis())
-                reduceAndApply(event)
+            if (live != null) {
+                val liveOrigin = registerSession(live)
+                if (liveOrigin != event.origin) core.closeSession(event.origin)
+                refreshSessionContext(live)
+                return@submit
             }
-            latestOrigin = null
+            core.closeSession(event.origin)
+            reduceAndApply(event)
+            if (latestOrigin == event.origin) latestOrigin = null
         }
     }
 
