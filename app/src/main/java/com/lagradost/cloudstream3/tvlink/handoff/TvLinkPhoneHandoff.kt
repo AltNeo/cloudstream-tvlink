@@ -154,8 +154,11 @@ internal class TvLinkPhoneHandoff(
 
     private suspend fun preflight(request: SendToTvRequest): MappedHandoff {
         val parentId = request.episode.parentId
-        val cached = headerCache.read(parentId.toString()) ?: throw PreflightFailure(HandoffFailure.NOT_READY)
-        if (cached.id != parentId) throw PreflightFailure(HandoffFailure.NOT_READY)
+        val cached = try { headerCache.read(parentId.toString()) }
+        catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) { null }
+            ?: throw PreflightFailure(HandoffFailure.NO_LINKS)
+        if (cached.id != parentId) throw PreflightFailure(HandoffFailure.NO_LINKS)
         val mapped = WireMapper.map(cached, request.episode, request.links, capabilities, request.subtitles)
         if (mapped.links.isEmpty()) {
             val reason = when {
