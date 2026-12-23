@@ -1,66 +1,86 @@
 package com.lagradost.cloudstream3.lanlink.wire
 
-import java.net.URI
-import java.net.URISyntaxException
 import java.util.Locale
 
-/** Why a URL, referer or header value failed [SharedMediaUrlPolicy]. Carries no input values. */
+/** Why a URL or header value failed [SharedMediaUrlPolicy]. Carries no input values. */
 enum class UrlViolation {
     BLANK,
     TOO_LONG,
     DISALLOWED_CHARACTERS,
     INVALID_URL,
-    UNSUPPORTED_SCHEME,
     INVALID_PORT,
     LOCAL_HOST,
-    USERINFO,
 }
 
 /**
- * The single URL syntax/authority policy for every URL-bearing wire value (link, audio, subtitle,
- * poster and header URLs), `referer` fields and `Referer`/`Origin` header entries. Used by the TV
- * ([HandoffValidation]) and by the phone portability check so both apply identical rules.
+ * The single URL policy for every URL-bearing wire value: link/audio/subtitle/poster/header URLs,
+ * `referer` fields and `Referer`/`Origin` header entries. One full-match allowlist, no trimming or
+ * normalisation before matching, no special-case denylist: anything the pattern does not describe
+ * (userinfo, backslashes, controls, Unicode spaces, malformed ports/brackets, non-http(s)) is
+ * rejected by construction. Used by the TV ([HandoffValidation]) and the phone portability check.
  * Pure: no I/O, no DNS, never echoes input values.
  */
 object SharedMediaUrlPolicy {
     const val MAX_URL_UTF8_BYTES = 8192
+    private const val MAX_HOST_CHARS = 253
 
+    private const val HOST =
+        """[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?\.?|\[[0-9A-Fa-f:.]+\]"""
+
+    // Tail excludes controls, DEL/C1/NBSP, Unicode spaces/format characters and backslash.
+    private const val TAIL_CHAR =
+        """[^\u0000-\u0020\u007f-\u00a0\u1680\u2000-\u200f\u2028-\u202f\u205f-\u2064\u3000\ufeff\\]"""
+
+    private val URL_PATTERN = Regex(
+        """[Hh][Tt][Tt][Pp][Ss]?://($HOST)(?::([0-9]{1,5}))?(?:[/?#]$TAIL_CHAR*)?""",
+    )
+    private val NUMERIC_LAST_LABEL = Regex("""[0-9]+|0x[0-9a-f]*""")
+    private val DOTTED_QUAD_PART = Regex("""0|[1-9][0-9]{0,2}""")
     private val authorityHeaderNames = setOf("referer", "origin")
 
     private class Reject(val violation: UrlViolation) : RuntimeException(null, null, false, false)
 
-    /** Fetchable media URL: http(s) only, no userinfo, valid authority, not loopback/local. */
-    fun checkMediaUrl(value: String): UrlViolation? = try {
-        validateMediaUrl(value)
-        null
-    } catch (e: Reject) {
-        e.violation
-    }
+    /** Fetchable or metadata URL. Same rules everywhere. */
+    fun checkUrl(value: String): UrlViolation? = guard { validateUrl(value) }
 
-    fun isValidMediaUrl(value: String): Boolean = checkMediaUrl(value) == null
+    fun checkMediaUrl(value: String): UrlViolation? = checkUrl(value)
+
+    fun isValidMediaUrl(value: String): Boolean = checkUrl(value) == null
 
     /**
-     * Referer/Origin value. Metadata only: empty, non-http (`android-app://`, `file:`) and loopback
-     * values are fine, but credentials, ambiguous authority syntax and controls are not.
+     * Optional `referer` field. Empty means "absent" and is skipped here; any other value is
+     * materialised as a header, so it must be ASCII and a valid URL.
      */
-    fun checkReferer(value: String): UrlViolation? = try {
-        validateReferer(value)
-        null
-    } catch (e: Reject) {
-        e.violation
+    fun checkReferer(value: String): UrlViolation? {
+        if (value.isEmpty()) return null
+        return guard {
+            requireAsciiHeaderValue(value)
+            validateUrl(value)
+        }
     }
 
     fun isValidReferer(value: String): Boolean = checkReferer(value) == null
 
-    /** Applies [checkReferer] to every `Referer`/`Origin` entry (case-insensitive name). */
-    fun checkHeaderUrls(headers: Map<String, String>): UrlViolation? {
+    /**
+     * Every header value must be printable ASCII; `Referer`/`Origin` entries (case-insensitive
+     * name) must also be valid URLs. The literal `null` is the only non-URL value, and only for
+     * `Origin`.
+     */
+    fun checkHeaders(headers: Map<String, String>): UrlViolation? {
         for ((name, value) in headers) {
-            if (name.trim().lowercase(Locale.ROOT) in authorityHeaderNames) {
-                checkReferer(value)?.let { return it }
+            val violation = guard {
+                requireAsciiHeaderValue(value)
+                when (name.trim().lowercase(Locale.ROOT)) {
+                    "origin" -> if (value != "null") validateUrl(value)
+                    "referer" -> validateUrl(value)
+                }
             }
+            if (violation != null) return violation
         }
         return null
     }
+
+    fun isAsciiHeaderValue(value: String): Boolean = value.all { it in ' '..'~' }
 
     fun containsForbiddenText(value: String): Boolean {
         var index = 0
@@ -70,6 +90,13 @@ object SharedMediaUrlPolicy {
             index += Character.charCount(codePoint)
         }
         return false
+    }
+
+    private inline fun guard(block: () -> Unit): UrlViolation? = try {
+        block()
+        null
+    } catch (e: Reject) {
+        e.violation
     }
 
     private fun isForbiddenTextCodePoint(codePoint: Int): Boolean {
@@ -82,235 +109,46 @@ object SharedMediaUrlPolicy {
             type == Character.SURROGATE.toInt()
     }
 
-    private fun containsForbiddenUrlChar(value: String): Boolean {
-        var index = 0
-        while (index < value.length) {
-            val codePoint = value.codePointAt(index)
-            if (isForbiddenTextCodePoint(codePoint) ||
-                Character.isWhitespace(codePoint) ||
-                Character.isSpaceChar(codePoint)
-            ) {
-                return true
-            }
-            index += Character.charCount(codePoint)
-        }
-        return false
+    private fun requireAsciiHeaderValue(value: String) {
+        if (!isAsciiHeaderValue(value)) throw Reject(UrlViolation.DISALLOWED_CHARACTERS)
     }
 
-    private fun utf8Size(value: String): Int = value.toByteArray(Charsets.UTF_8).size
-
-    private fun validateMediaUrl(value: String) {
-        if (value.isBlank()) throw Reject(UrlViolation.BLANK)
-        if (utf8Size(value) > MAX_URL_UTF8_BYTES) throw Reject(UrlViolation.TOO_LONG)
-        if (containsForbiddenUrlChar(value) || value.indexOf('\\') >= 0) {
-            throw Reject(UrlViolation.DISALLOWED_CHARACTERS)
-        }
-        val uri = try {
-            URI(value)
-        } catch (_: URISyntaxException) {
-            throw Reject(UrlViolation.INVALID_URL)
-        }
-        val scheme = uri.scheme?.lowercase(Locale.ROOT)
-        if (scheme != "http" && scheme != "https") throw Reject(UrlViolation.UNSUPPORTED_SCHEME)
-        val authority = uri.rawAuthority
-        if (authority.isNullOrEmpty()) throw Reject(UrlViolation.INVALID_URL)
-        if (uri.rawUserInfo != null || authority.indexOf('@') >= 0) {
-            throw Reject(UrlViolation.USERINFO)
-        }
-        val (host, port) = splitAuthority(authority)
-        if (port != null) {
-            val portNumber = port.toIntOrNull()
-            if (portNumber == null || portNumber !in 1..65535) throw Reject(UrlViolation.INVALID_PORT)
-        }
-        validateHost(host)
-    }
-
-    private fun validateReferer(value: String) {
-        if (value.isEmpty()) return
-        if (value.isBlank()) throw Reject(UrlViolation.BLANK)
-        if (utf8Size(value) > MAX_URL_UTF8_BYTES) throw Reject(UrlViolation.TOO_LONG)
-        if (containsForbiddenText(value) || value.indexOf('\\') >= 0 ||
-            Character.isWhitespace(value.first()) || Character.isWhitespace(value.last())
+    private fun validateUrl(value: String) {
+        if (value.isEmpty()) throw Reject(UrlViolation.BLANK)
+        // Bound length before matching; no trimming or normalisation of any kind.
+        if (value.length > MAX_URL_UTF8_BYTES ||
+            value.toByteArray(Charsets.UTF_8).size > MAX_URL_UTF8_BYTES
         ) {
-            throw Reject(UrlViolation.DISALLOWED_CHARACTERS)
+            throw Reject(UrlViolation.TOO_LONG)
         }
-        var rest = value
-        var scheme: String? = null
-        val colon = value.indexOf(':')
-        if (colon > 0 && isSchemeToken(value, colon)) {
-            scheme = value.substring(0, colon).lowercase(Locale.ROOT)
-            rest = value.substring(colon + 1)
-        }
-        val special = scheme == "http" || scheme == "https"
-        if (rest.startsWith("//")) {
-            val end = rest.indexOfAny(charArrayOf('/', '?', '#'), 2).let { if (it < 0) rest.length else it }
-            val authority = rest.substring(2, end)
-            if (authority.indexOf('@') >= 0) throw Reject(UrlViolation.USERINFO)
-            if (authority.any { Character.isWhitespace(it) || Character.isSpaceChar(it) } ||
-                authority.indexOf('%') >= 0
-            ) {
-                throw Reject(UrlViolation.DISALLOWED_CHARACTERS)
-            }
-            if (special && authority.isEmpty()) throw Reject(UrlViolation.INVALID_URL)
-        } else if (special) {
-            // http(s) needs an explicit "//" authority; "https:user@host" style is ambiguous.
-            throw Reject(UrlViolation.INVALID_URL)
-        } else {
-            // No authority: whatever precedes the first '/', '?' or '#' must not look like userinfo.
-            val end = rest.indexOfAny(charArrayOf('/', '?', '#')).let { if (it < 0) rest.length else it }
-            if (rest.substring(0, end).indexOf('@') >= 0) throw Reject(UrlViolation.USERINFO)
-        }
+        val match = URL_PATTERN.matchEntire(value) ?: throw Reject(UrlViolation.INVALID_URL)
+        val port = match.groupValues[2]
+        if (port.isNotEmpty() && port.toInt() !in 1..65535) throw Reject(UrlViolation.INVALID_PORT)
+        validateHost(match.groupValues[1])
     }
 
-    private fun isSchemeToken(value: String, colon: Int): Boolean {
-        if (value[0] !in 'A'..'Z' && value[0] !in 'a'..'z') return false
-        for (index in 1 until colon) {
-            val ch = value[index]
-            val ok = ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch == '+' || ch == '-' || ch == '.'
-            if (!ok) return false
-        }
-        return true
-    }
-
-    private fun splitAuthority(rawAuthority: String): Pair<String, String?> {
-        if (rawAuthority.startsWith("[")) {
-            val close = rawAuthority.indexOf(']')
-            if (close <= 1) throw Reject(UrlViolation.INVALID_URL)
-            val host = rawAuthority.substring(1, close)
-            val rest = rawAuthority.substring(close + 1)
-            if (rest.isEmpty()) return host to null
-            if (!rest.startsWith(":") || rest.length == 1) {
-                throw Reject(UrlViolation.INVALID_URL)
-            }
-            val port = rest.substring(1)
-            if (!port.all { it in '0'..'9' }) {
-                throw Reject(UrlViolation.INVALID_PORT)
-            }
-            return host to port
-        }
-        val colon = rawAuthority.indexOf(':')
-        if (colon < 0) return rawAuthority to null
-        if (rawAuthority.indexOf(':', colon + 1) >= 0) {
-            throw Reject(UrlViolation.INVALID_URL)
-        }
-        val host = rawAuthority.substring(0, colon)
-        val port = rawAuthority.substring(colon + 1)
-        if (host.isEmpty() || port.isEmpty() || !port.all { it in '0'..'9' }) {
-            throw Reject(UrlViolation.INVALID_URL)
-        }
-        return host to port
-    }
-
-    private fun validateHost(rawHost: String) {
-        if (rawHost.isEmpty() || rawHost.contains('%') || rawHost.contains('[') || rawHost.contains(']')) {
-            throw Reject(UrlViolation.INVALID_URL)
-        }
-        val lower = rawHost.lowercase(Locale.ROOT)
-        if (lower.contains(':')) {
-            validateIpv6(lower)
+    /** Applies the loopback/mapped checks to the captured host only. */
+    private fun validateHost(captured: String) {
+        if (captured.startsWith("[")) {
+            validateIpv6(captured.substring(1, captured.length - 1).lowercase(Locale.ROOT))
             return
         }
-        val host = lower.trimEnd('.')
-        if (host.isEmpty()) throw Reject(UrlViolation.INVALID_URL)
-        if (host == "localhost" || host.endsWith(".localhost")) {
-            throw Reject(UrlViolation.LOCAL_HOST)
-        }
+        val host = captured.trimEnd('.').lowercase(Locale.ROOT)
+        if (host.isEmpty() || host.length > MAX_HOST_CHARS) throw Reject(UrlViolation.INVALID_URL)
+        if (host == "localhost" || host.endsWith(".localhost")) throw Reject(UrlViolation.LOCAL_HOST)
         val parts = host.split('.')
-        if (parts.isNotEmpty() && parts.all { isNumericPart(it) }) {
-            if (parts.size !in 1..4) {
-                throw Reject(UrlViolation.INVALID_URL)
+        if (NUMERIC_LAST_LABEL.matches(parts.last())) {
+            // Numeric hosts must be canonical dotted quads: no octal/hex/shorthand/integer forms.
+            if (parts.size != 4) throw Reject(UrlViolation.INVALID_URL)
+            var first = -1
+            for ((index, part) in parts.withIndex()) {
+                if (!DOTTED_QUAD_PART.matches(part)) throw Reject(UrlViolation.INVALID_URL)
+                val octet = part.toInt()
+                if (octet > 255) throw Reject(UrlViolation.INVALID_URL)
+                if (index == 0) first = octet
             }
-            val ipv4 = parseNumericIpv4(parts)
-            if (isBlockedIpv4FirstOctet(((ipv4 ushr 24) and 0xFFL).toInt())) {
-                throw Reject(UrlViolation.LOCAL_HOST)
-            }
-            return
+            if (isBlockedIpv4FirstOctet(first)) throw Reject(UrlViolation.LOCAL_HOST)
         }
-        if (!isValidAsciiHostname(host)) {
-            throw Reject(UrlViolation.INVALID_URL)
-        }
-    }
-
-    private fun isNumericPart(part: String): Boolean {
-        if (part.isEmpty()) return false
-        if (part.startsWith("0x")) {
-            return part.length > 2 && part.substring(2).all {
-                it in '0'..'9' || it in 'a'..'f'
-            }
-        }
-        return part.all { it in '0'..'9' }
-    }
-
-    private fun parseNumericIpv4(parts: List<String>): Long {
-        val values = LongArray(parts.size)
-        for (index in parts.indices) {
-            val part = parts[index]
-            val radix: Int
-            val digits: String
-            when {
-                part.startsWith("0x") -> {
-                    radix = 16
-                    digits = part.substring(2)
-                    if (digits.isEmpty()) {
-                        throw Reject(UrlViolation.INVALID_URL)
-                    }
-                }
-                part.length > 1 && part.startsWith("0") -> {
-                    radix = 8
-                    digits = part
-                }
-                else -> {
-                    radix = 10
-                    digits = part
-                }
-            }
-            val parsed = try {
-                java.lang.Long.parseLong(digits, radix)
-            } catch (_: NumberFormatException) {
-                throw Reject(UrlViolation.INVALID_URL)
-            }
-            if (parsed < 0L) throw Reject(UrlViolation.INVALID_URL)
-            values[index] = parsed
-        }
-        return when (values.size) {
-            1 -> {
-                if (values[0] > 0xFFFFFFFFL) throw Reject(UrlViolation.INVALID_URL)
-                values[0]
-            }
-            2 -> {
-                if (values[0] > 0xFFL || values[1] > 0xFFFFFFL) {
-                    throw Reject(UrlViolation.INVALID_URL)
-                }
-                (values[0] shl 24) or values[1]
-            }
-            3 -> {
-                if (values[0] > 0xFFL || values[1] > 0xFFL || values[2] > 0xFFFFL) {
-                    throw Reject(UrlViolation.INVALID_URL)
-                }
-                (values[0] shl 24) or (values[1] shl 16) or values[2]
-            }
-            4 -> {
-                if (values.any { it > 0xFFL }) {
-                    throw Reject(UrlViolation.INVALID_URL)
-                }
-                (values[0] shl 24) or (values[1] shl 16) or (values[2] shl 8) or values[3]
-            }
-            else -> throw Reject(UrlViolation.INVALID_URL)
-        }
-    }
-
-    private fun isValidAsciiHostname(host: String): Boolean {
-        if (host.length > 253) return false
-        val labels = host.split('.')
-        if (labels.any { it.isEmpty() || it.length > 63 }) return false
-        for (label in labels) {
-            if (label.first() == '-' || label.last() == '-') return false
-            for (ch in label) {
-                val allowed = ch in 'a'..'z' || ch in '0'..'9' || ch == '-'
-                if (!allowed) return false
-            }
-        }
-        return true
     }
 
     private fun validateIpv6(raw: String) {

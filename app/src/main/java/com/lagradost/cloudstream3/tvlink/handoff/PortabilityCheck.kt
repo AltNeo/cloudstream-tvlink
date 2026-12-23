@@ -161,12 +161,12 @@ object PortabilityCheck {
 
     private fun hasUnsafeUrlMetadata(link: ExtractorLink): Boolean {
         if (!SharedMediaUrlPolicy.isValidReferer(link.referer)) return true
-        if (SharedMediaUrlPolicy.checkHeaderUrls(link.headers) != null) return true
+        if (SharedMediaUrlPolicy.checkHeaders(link.headers) != null) return true
         return link.audioTracks.any { audio ->
             val headers = audio.headers.orEmpty()
             !isSendableUrl(audio.url) ||
                 hasCredentialHeader(headers) ||
-                SharedMediaUrlPolicy.checkHeaderUrls(headers) != null
+                SharedMediaUrlPolicy.checkHeaders(headers) != null
         }
     }
 
@@ -178,6 +178,6 @@ object PortabilityCheck {
         val map = headers.orEmpty()
         return isSendableUrl(url) &&
             !hasCredentialHeader(map) &&
-            SharedMediaUrlPolicy.checkHeaderUrls(map) == null
+            SharedMediaUrlPolicy.checkHeaders(map) == null
     }
 }
