@@ -7,6 +7,7 @@ import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
 import com.lagradost.cloudstream3.lanlink.wire.HandoffValidation
 import com.lagradost.cloudstream3.lanlink.wire.WireFormatException
 import com.lagradost.cloudstream3.tvlink.TvLaunchSession
+import com.lagradost.cloudstream3.tvlink.TvLinkFailureLog
 
 /** Per-live-connection receiver authorization/session handle used by the handoff handler. */
 interface ReceiverHandoffSession : TvLaunchSession {
@@ -36,7 +37,8 @@ class ReceiverHandoffHandler(
         if (!session.isLive() || !session.authorizePlay()) return false
         try {
             HandoffValidation.validateHandoff(handoff)
-        } catch (_: WireFormatException) {
+        } catch (error: WireFormatException) {
+            TvLinkFailureLog.log("handoff-validate", error)
             sendRejectedIfLive(session, handoff.id, HandoffReason.unsupported, null)
             return false
         }
@@ -53,7 +55,8 @@ class ReceiverHandoffHandler(
         }
         val mapped = try {
             playbackMapper(handoff)
-        } catch (_: Exception) {
+        } catch (error: Throwable) {
+            TvLinkFailureLog.log("handoff-playback-map", error)
             sendRejectedIfLive(session, handoff.id, HandoffReason.unsupported, null)
             return false
         }

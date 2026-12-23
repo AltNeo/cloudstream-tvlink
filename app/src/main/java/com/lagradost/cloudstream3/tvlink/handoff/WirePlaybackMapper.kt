@@ -28,8 +28,8 @@ data class MappedWirePlayback(
     val preferredLink: Int?,
 ) {
     override fun toString(): String =
-        "MappedWirePlayback(handoffIdPresent=${handoffId.isNotBlank()}, profile=$profile, " +
-            "header=${header}, episode=${episode}, linkCount=${links.size}, " +
+        "MappedWirePlayback(handoffIdPresent=${handoffId.isNotBlank()}, " +
+            "episodeId=${episode.id}, linkCount=${links.size}, " +
             "subCount=${subtitles.size}, preferredLink=$preferredLink)"
 }
 

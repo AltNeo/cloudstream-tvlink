@@ -70,8 +70,8 @@ internal class TvLinkPhoneRuntime(
     override val phoneState: StateFlow<TvLinkPhoneState> = mutablePhoneState
     private val mutableTargets = MutableStateFlow<List<TvLinkPhoneTarget>>(emptyList())
     override val targets: StateFlow<List<TvLinkPhoneTarget>> = mutableTargets
-    private val mutableIncoming = MutableSharedFlow<TvLinkPhoneInbound>(extraBufferCapacity = 64)
-    override val incoming: SharedFlow<TvLinkPhoneInbound> = mutableIncoming
+    private val mutableIncoming = MutableSharedFlow<TvLinkPhoneSessionInbound>(extraBufferCapacity = 64)
+    override val incoming: SharedFlow<TvLinkPhoneSessionInbound> = mutableIncoming
 
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val workMutex = Mutex()
@@ -236,42 +236,161 @@ internal class TvLinkPhoneRuntime(
         scope.cancel()
     }
 
-    override suspend fun sendHandoff(handoff: Handoff): Boolean =
-        withContext(ioDispatcher) { sendHandoffBlocking(handoff) }
+    override suspend fun sendHandoff(
+        handoff: Handoff,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean = withContext(ioDispatcher) {
+        sendHandoffBlocking(handoff, expectedSessionToken, expectedSessionGeneration)
+    }
 
-    override suspend fun sendOffer(offer: ProfileBindingOffer): Boolean =
-        withContext(ioDispatcher) { sendOfferBlocking(offer) }
+    override suspend fun sendOffer(
+        offer: ProfileBindingOffer,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean = withContext(ioDispatcher) {
+        sendOfferBlocking(offer, expectedSessionToken, expectedSessionGeneration)
+    }
 
-    override suspend fun sendQuote(quote: ProfileBindingQuote): Boolean =
-        withContext(ioDispatcher) { sendQuoteBlocking(quote) }
+    override suspend fun sendQuote(
+        quote: ProfileBindingQuote,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean = withContext(ioDispatcher) {
+        sendQuoteBlocking(quote, expectedSessionToken, expectedSessionGeneration)
+    }
 
-    override suspend fun sendDecision(decision: ProfileBindingDecision): Boolean =
-        withContext(ioDispatcher) { sendDecisionBlocking(decision) }
+    override suspend fun sendDecision(
+        decision: ProfileBindingDecision,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean = withContext(ioDispatcher) {
+        sendDecisionBlocking(decision, expectedSessionToken, expectedSessionGeneration)
+    }
 
-    override suspend fun sendStatus(status: HandoffStatus): Boolean =
-        withContext(ioDispatcher) { sendStatusBlocking(status) }
+    override suspend fun sendStatus(
+        status: HandoffStatus,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean = withContext(ioDispatcher) {
+        sendStatusBlocking(status, expectedSessionToken, expectedSessionGeneration)
+    }
 
-    internal fun sendHandoffBlocking(handoff: Handoff): Boolean =
-        sendEnvelopeBlocking { sequence -> WireCodec.handoffEnvelope(handoff, sequence) }
+    internal fun sendHandoffBlocking(
+        handoff: Handoff,
+        expectedPeerId: String,
+        expectedLocalDeviceId: String,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean = sendEnvelopeBlocking(expectedPeerId, expectedLocalDeviceId, expectedSessionToken, expectedSessionGeneration) { sequence ->
+        WireCodec.handoffEnvelope(handoff, sequence)
+    }
 
-    internal fun sendOfferBlocking(offer: ProfileBindingOffer): Boolean =
-        sendEnvelopeBlocking { sequence -> WireCodec.profileBindingOfferEnvelope(offer, sequence) }
+    // Gateway convenience overloads use the current target snapshot, still atomically verified.
+    internal fun sendHandoffBlocking(handoff: Handoff, token: String, generation: Long): Boolean {
+        val target = targets.value.firstOrNull() ?: return false
+        val localId = localDeviceId() ?: return false
+        return sendHandoffBlocking(handoff, target.peerId, localId, token, generation)
+    }
 
-    internal fun sendQuoteBlocking(quote: ProfileBindingQuote): Boolean =
-        sendEnvelopeBlocking { sequence -> WireCodec.profileBindingQuoteEnvelope(quote, sequence) }
+    internal fun sendOfferBlocking(
+        offer: ProfileBindingOffer,
+        expectedPeerId: String,
+        expectedLocalDeviceId: String,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean = sendEnvelopeBlocking(expectedPeerId, expectedLocalDeviceId, expectedSessionToken, expectedSessionGeneration) { sequence ->
+        WireCodec.profileBindingOfferEnvelope(offer, sequence)
+    }
 
-    internal fun sendDecisionBlocking(decision: ProfileBindingDecision): Boolean =
-        sendEnvelopeBlocking { sequence -> WireCodec.profileBindingDecisionEnvelope(decision, sequence) }
+    internal fun sendOfferBlocking(offer: ProfileBindingOffer, token: String, generation: Long): Boolean {
+        val target = targets.value.firstOrNull() ?: return false
+        val localId = localDeviceId() ?: return false
+        return sendOfferBlocking(offer, target.peerId, localId, token, generation)
+    }
 
-    internal fun sendStatusBlocking(status: HandoffStatus): Boolean =
-        sendEnvelopeBlocking { sequence -> WireCodec.handoffStatusEnvelope(status, sequence) }
+    internal fun sendQuoteBlocking(
+        quote: ProfileBindingQuote,
+        expectedPeerId: String,
+        expectedLocalDeviceId: String,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean = sendEnvelopeBlocking(expectedPeerId, expectedLocalDeviceId, expectedSessionToken, expectedSessionGeneration) { sequence ->
+        WireCodec.profileBindingQuoteEnvelope(quote, sequence)
+    }
+
+    internal fun sendQuoteBlocking(quote: ProfileBindingQuote, token: String, generation: Long): Boolean {
+        val target = targets.value.firstOrNull() ?: return false
+        val localId = localDeviceId() ?: return false
+        return sendQuoteBlocking(quote, target.peerId, localId, token, generation)
+    }
+
+    internal fun sendDecisionBlocking(
+        decision: ProfileBindingDecision,
+        expectedPeerId: String,
+        expectedLocalDeviceId: String,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean = sendEnvelopeBlocking(expectedPeerId, expectedLocalDeviceId, expectedSessionToken, expectedSessionGeneration) { sequence ->
+        WireCodec.profileBindingDecisionEnvelope(decision, sequence)
+    }
+
+    internal fun sendDecisionBlocking(decision: ProfileBindingDecision, token: String, generation: Long): Boolean {
+        val target = targets.value.firstOrNull() ?: return false
+        val localId = localDeviceId() ?: return false
+        return sendDecisionBlocking(decision, target.peerId, localId, token, generation)
+    }
+
+    internal fun sendStatusBlocking(
+        status: HandoffStatus,
+        expectedPeerId: String,
+        expectedLocalDeviceId: String,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean = sendEnvelopeBlocking(expectedPeerId, expectedLocalDeviceId, expectedSessionToken, expectedSessionGeneration) { sequence ->
+        WireCodec.handoffStatusEnvelope(status, sequence)
+    }
+
+    internal fun sendStatusBlocking(status: HandoffStatus, token: String, generation: Long): Boolean {
+        val target = targets.value.firstOrNull() ?: return false
+        val localId = localDeviceId() ?: return false
+        return sendStatusBlocking(status, target.peerId, localId, token, generation)
+    }
 
     override fun disconnect() {
         setForeground(false)
     }
 
-    private fun sendEnvelopeBlocking(build: (Long) -> WireEnvelope): Boolean {
-        val session = synchronized(lock) { liveSession } ?: return false
+    private fun localDeviceId(): String? = try {
+        val keyId = state.localKeyId()
+        try {
+            keyId.joinToString("") { byte -> "%02x".format(byte) }
+        } finally {
+            keyId.fill(0)
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun sendEnvelopeBlocking(
+        expectedPeerId: String,
+        expectedLocalDeviceId: String,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+        build: (Long) -> WireEnvelope,
+    ): Boolean {
+        val session = synchronized(lock) {
+            val current = liveSession ?: return false
+            val localId = localDeviceId()
+            if (current.peerId != expectedPeerId ||
+                localId != expectedLocalDeviceId ||
+                current.sessionToken != expectedSessionToken ||
+                current.sessionGeneration != expectedSessionGeneration
+            ) {
+                return false
+            }
+            current
+        }
         return session.sendEnvelope(build(session.nextSequence()))
     }
 
@@ -941,14 +1060,16 @@ internal class TvLinkPhoneRuntime(
                         } else {
                             try {
                                 transport.readMessage(frame)
-                            } catch (_: Exception) {
+                            } catch (error: Throwable) {
+                                TvLinkFailureLog.log("phone-session-read", error)
                                 null
                             }
                         }
                     } ?: break
                     val message = try {
                         WireCodec.decode(String(plaintext, Charsets.UTF_8))
-                    } catch (_: Exception) {
+                    } catch (error: Throwable) {
+                        TvLinkFailureLog.log("phone-session-decode", error)
                         break
                     }
                     when (message) {
@@ -976,8 +1097,24 @@ internal class TvLinkPhoneRuntime(
                 is ProfileBindingDecision -> TvLinkPhoneInbound.Decision(payload)
                 is ProfileBindingOffer -> TvLinkPhoneInbound.Offer(payload)
                 else -> null
+            } ?: return
+            val target = TvLinkPhoneTarget(
+                peerId = peerId,
+                displayName = state.peer(peerId)?.name,
+                sessionToken = sessionToken,
+                sessionGeneration = sessionGeneration,
+            )
+            if (mutableIncoming.subscriptionCount.value == 0) {
+                TvLinkFailureLog.log("phone-inbound-no-subscriber", IllegalStateException())
+                close()
+                onSessionEnded(this)
+                return
             }
-            if (inbound != null) mutableIncoming.tryEmit(inbound)
+            if (!mutableIncoming.tryEmit(TvLinkPhoneSessionInbound(target, inbound))) {
+                TvLinkFailureLog.log("phone-inbound-overflow", IllegalStateException())
+                close()
+                onSessionEnded(this)
+            }
         }
 
         private fun closeResources() {

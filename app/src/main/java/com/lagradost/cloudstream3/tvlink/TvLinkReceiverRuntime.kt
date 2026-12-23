@@ -299,6 +299,7 @@ internal class TvLinkReceiverRuntime(
                         dispatched && allowed
                     }
                 },
+                closeOnFailure = { closeLiveSession(entry) },
             )
             entry.adapter = adapter
             try {

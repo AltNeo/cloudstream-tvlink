@@ -10,6 +10,7 @@ import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingQuote
 import com.lagradost.cloudstream3.lanlink.wire.WireCodec
 import com.lagradost.cloudstream3.lanlink.wire.WireEnvelope
 import com.lagradost.cloudstream3.tvlink.handoff.HandoffSessionPort
+import com.lagradost.cloudstream3.tvlink.handoff.HandoffTransportBinding
 import com.lagradost.cloudstream3.tvlink.handoff.HandoffTransportPort
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingSessionContext
 import com.lagradost.cloudstream3.tvlink.handoff.ProviderCapabilities
@@ -20,6 +21,13 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
+/** Safe runtime-failure log: fixed operation name + exception class only, never messages/values. */
+internal object TvLinkFailureLog {
+    fun log(operation: String, error: Throwable) {
+        val cls = error::class.java.simpleName.takeIf { it.isNotBlank() } ?: "Throwable"
+        TvLinkLog.log("op=$operation class=$cls")
+    }
+}
 /**
  * Exact live receiver-session adapter. Every send/status/launch handle is bound to this
  * connection object, its unique session token/generation, and the runtime's live check.
@@ -32,6 +40,7 @@ internal class ReceiverSessionTransport(
     private val sendEnvelope: (WireEnvelope) -> Boolean,
     private val liveCheck: () -> Boolean,
     private val authorizePlayCheck: () -> Boolean,
+    private val closeOnFailure: () -> Unit = {},
 ) : ReceiverHandoffSession, ProfileBindingTransport {
     private val lock = Any()
     private val sequence = AtomicLong(0L)
@@ -72,6 +81,12 @@ internal class ReceiverSessionTransport(
         }
     }
 
+    /** Exact-owned-session terminal failure cleanup: fence handle and close backing session. */
+    internal fun failClosed() {
+        synchronized(lock) { closed = true }
+        closeOnFailure()
+    }
+
     override fun toString(): String =
         "ReceiverSessionTransport(peerPresent=${authenticatedPeerId.isNotBlank()}, " +
             "sessionGeneration=$sessionGeneration, live=${isLive()})"
@@ -102,17 +117,31 @@ sealed interface TvLinkPhoneInbound {
     data class Offer(val offer: ProfileBindingOffer) : TvLinkPhoneInbound
 }
 
+/** Inbound event bound to the exact originating live session snapshot (never currentSession). */
+data class TvLinkPhoneSessionInbound(
+    val target: TvLinkPhoneTarget,
+    val message: TvLinkPhoneInbound,
+) {
+    override fun toString(): String =
+        "TvLinkPhoneSessionInbound(target=$target, message=${message.javaClass.simpleName})"
+}
+
 /** Typed live-session gateway for the phone coordinator/backend worker. */
 interface TvLinkPhoneLiveGateway {
     val targets: StateFlow<List<TvLinkPhoneTarget>>
-    val incoming: SharedFlow<TvLinkPhoneInbound>
-    suspend fun sendHandoff(handoff: Handoff): Boolean
-    suspend fun sendOffer(offer: ProfileBindingOffer): Boolean
-    suspend fun sendQuote(quote: ProfileBindingQuote): Boolean
-    suspend fun sendDecision(decision: ProfileBindingDecision): Boolean
-    suspend fun sendStatus(status: HandoffStatus): Boolean
+    val incoming: SharedFlow<TvLinkPhoneSessionInbound>
+    suspend fun sendHandoff(handoff: Handoff, expectedSessionToken: String, expectedSessionGeneration: Long): Boolean
+    suspend fun sendOffer(offer: ProfileBindingOffer, expectedSessionToken: String, expectedSessionGeneration: Long): Boolean
+    suspend fun sendQuote(quote: ProfileBindingQuote, expectedSessionToken: String, expectedSessionGeneration: Long): Boolean
+    suspend fun sendDecision(decision: ProfileBindingDecision, expectedSessionToken: String, expectedSessionGeneration: Long): Boolean
+    suspend fun sendStatus(status: HandoffStatus, expectedSessionToken: String, expectedSessionGeneration: Long): Boolean
     fun disconnect()
 }
+
+internal fun isHandoffOrConsentPayload(payload: Any): Boolean =
+    payload is Handoff || payload is HandoffStatus ||
+        payload is ProfileBindingOffer || payload is ProfileBindingQuote ||
+        payload is ProfileBindingDecision
 
 /**
  * Phone live adapter joining the runtime's real live-session socket transport into the
@@ -129,27 +158,48 @@ internal class PhoneLiveHandoffAdapter(
         return contextProvider(target)
     }
 
-    override fun sendHandoff(handoff: Handoff): Boolean =
-        runtime.sendHandoffBlocking(handoff)
+    private fun validBinding(binding: HandoffTransportBinding): ProfileBindingSessionContext? {
+        val session = binding.session
+        if (binding.operationToken <= 0L || binding.operationId.isBlank()) return null
+        if (session.authenticatedPeerId.isBlank() || session.localDeviceId.isBlank()) return null
+        if (session.sessionToken.isBlank() || session.sessionGeneration < 1L) return null
+        return session
+    }
 
-    override fun sendOffer(offer: ProfileBindingOffer): Boolean =
-        runtime.sendOfferBlocking(offer)
+    override fun sendOffer(offer: ProfileBindingOffer, binding: HandoffTransportBinding): Boolean {
+        val s = validBinding(binding) ?: return false
+        return runtime.sendOfferBlocking(offer, s.authenticatedPeerId, s.localDeviceId, s.sessionToken, s.sessionGeneration)
+    }
 
-    override fun sendQuote(quote: ProfileBindingQuote): Boolean =
-        runtime.sendQuoteBlocking(quote)
+    override fun sendQuote(quote: ProfileBindingQuote, binding: HandoffTransportBinding): Boolean {
+        val s = validBinding(binding) ?: return false
+        return runtime.sendQuoteBlocking(quote, s.authenticatedPeerId, s.localDeviceId, s.sessionToken, s.sessionGeneration)
+    }
 
-    override fun sendDecision(decision: ProfileBindingDecision): Boolean =
-        runtime.sendDecisionBlocking(decision)
+    override fun sendDecision(decision: ProfileBindingDecision, binding: HandoffTransportBinding): Boolean {
+        val s = validBinding(binding) ?: return false
+        return runtime.sendDecisionBlocking(decision, s.authenticatedPeerId, s.localDeviceId, s.sessionToken, s.sessionGeneration)
+    }
 
-    override fun sendStatus(status: HandoffStatus): Boolean =
-        runtime.sendStatusBlocking(status)
+    override fun sendStatus(status: HandoffStatus, binding: HandoffTransportBinding): Boolean {
+        val s = validBinding(binding) ?: return false
+        return runtime.sendStatusBlocking(status, s.authenticatedPeerId, s.localDeviceId, s.sessionToken, s.sessionGeneration)
+    }
+
+    override fun sendHandoff(handoff: Handoff, binding: HandoffTransportBinding): Boolean {
+        val s = validBinding(binding) ?: return false
+        return runtime.sendHandoffBlocking(handoff, s.authenticatedPeerId, s.localDeviceId, s.sessionToken, s.sessionGeneration)
+    }
 }
 
 /** Real provider capability lookup for the phone mapper; lookup failures fail closed to phone. */
 internal fun productionProviderCapabilityLookup(): ProviderCapabilityLookup =
     ProviderCapabilityLookup { source ->
         try {
-            val api = APIHolder.getApiFromNameNull(source) ?: return@ProviderCapabilityLookup ProviderCapabilities()
+            val api = APIHolder.getApiFromNameNull(source) ?: return@ProviderCapabilityLookup ProviderCapabilities(
+                overridesVideoInterceptor = true,
+                overridesExtractorVerifier = true,
+            )
             val methods = api.javaClass.methods
             val overridesInterceptor = methods.any { method ->
                 method.name == "getVideoInterceptor" &&

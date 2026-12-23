@@ -224,7 +224,11 @@ internal class TvLinkReceiverSessionPort(
             clockMillis = clockMillis,
             onStateChanged = { state ->
                 mutablePrompt.value = hostRef?.prompt?.value
-                onConsentState(session, state)
+                try {
+                    onConsentState(session, state)
+                } catch (error: Throwable) {
+                    TvLinkFailureLog.log("consent-state-callback", error)
+                }
             },
         )
         hostRef = host
@@ -234,21 +238,32 @@ internal class TvLinkReceiverSessionPort(
             sessions[session] = state
             activeState = state
         }
-        state.ticker = scheduler.scheduleAtFixedRate(
-            {
-                ioExecutor.execute {
+        state.ticker = try {
+            scheduler.scheduleAtFixedRate(
+                {
                     try {
-                        host.tick(clockMillis())
-                        host.onHostStateChanged()
-                    } catch (_: Exception) {
-                        // Session may have closed between ticks.
+                        ioExecutor.execute {
+                            try {
+                                host.tick(clockMillis())
+                                host.onHostStateChanged()
+                            } catch (error: Throwable) {
+                                failOwnedSession(session, "consent-timeout-tick", error)
+                            }
+                        }
+                    } catch (error: Throwable) {
+                        TvLinkFailureLog.log("consent-timer-executor", error)
+                        failOwnedSession(session, "consent-timer-executor", error)
                     }
-                }
-            },
-            TICK_MILLIS,
-            TICK_MILLIS,
-            TimeUnit.MILLISECONDS,
-        )
+                },
+                TICK_MILLIS,
+                TICK_MILLIS,
+                TimeUnit.MILLISECONDS,
+            )
+        } catch (error: Throwable) {
+            TvLinkFailureLog.log("consent-timer-schedule", error)
+            failOwnedSession(session, "consent-timer-schedule", error)
+            null
+        }
     }
 
     override fun onSessionClosed(session: ReceiverSessionTransport) {
@@ -259,63 +274,168 @@ internal class TvLinkReceiverSessionPort(
         } ?: return
         state.ticker?.cancel(false)
         mutablePrompt.value = null
-        ioExecutor.execute {
-            try {
-                state.host.onSessionDisconnected()
-            } catch (_: Exception) {
-                // Session is already closed.
+        try {
+            ioExecutor.execute {
+                try {
+                    state.host.onSessionDisconnected()
+                } catch (error: Throwable) {
+                    TvLinkFailureLog.log("consent-session-close", error)
+                }
             }
+        } catch (error: Throwable) {
+            TvLinkFailureLog.log("consent-close-executor", error)
         }
     }
 
-    private fun queue(action: (SessionState) -> Unit): Boolean {
+    private fun queue(operation: String, action: (SessionState) -> Unit): Boolean {
         val state = activeState ?: return false
         return try {
             ioExecutor.execute {
                 try {
                     action(state)
-                } catch (_: Exception) {
-                    // Closed/stale session callbacks are ignored.
+                } catch (error: Throwable) {
+                    failOwnedSession(state.session, operation, error)
                 }
             }
             true
-        } catch (_: Exception) {
+        } catch (error: Throwable) {
+            TvLinkFailureLog.log("$operation-executor", error)
+            failOwnedSession(state.session, "$operation-executor", error)
             false
         }
     }
 
     /** Queue UI callback onto the IO owner; never runs directly on UI thread. */
     fun queuePromptRendered(requestId: String, resumed: Boolean): Boolean =
-        queue { state -> state.host.onPromptRendered(requestId, resumed).let { } }
+        queue("consent-prompt-rendered") { state -> state.host.onPromptRendered(requestId, resumed).let { } }
 
     fun queueApprove(requestId: String): Boolean =
-        queue { state -> state.host.onApprove(requestId).let { } }
+        queue("consent-approve") { state -> state.host.onApprove(requestId).let { } }
 
     fun queueCancel(requestId: String): Boolean =
-        queue { state -> state.host.onCancel(requestId).let { } }
+        queue("consent-cancel") { state -> state.host.onCancel(requestId).let { } }
 
     fun queueHostStateChanged(): Boolean =
-        queue { state -> state.host.onHostStateChanged().let { } }
+        queue("consent-host-state") { state -> state.host.onHostStateChanged().let { } }
+
+    /** Host adapter failure hook for exact active session (safe static operation name only). */
+    fun queueFailure(operation: String, error: Throwable): Boolean {
+        val state = activeState ?: return false
+        return try {
+            ioExecutor.execute { failOwnedSession(state.session, operation, error) }
+            true
+        } catch (executorError: Throwable) {
+            TvLinkFailureLog.log("$operation-executor", executorError)
+            failOwnedSession(state.session, "$operation-executor", executorError)
+            false
+        }
+    }
+
+    private fun failOwnedSession(
+        session: ReceiverSessionTransport,
+        operation: String,
+        error: Throwable,
+        requestId: String? = null,
+        handoffId: String? = null,
+    ) {
+        TvLinkFailureLog.log(operation, error)
+        val state = synchronized(lock) {
+            val removed = sessions.remove(session)
+            if (activeState === removed) activeState = null
+            removed
+        }
+        mutablePrompt.value = null
+        if (state != null) {
+            state.ticker?.cancel(false)
+            try {
+                state.host.onSessionDisconnected()
+            } catch (cleanupError: Throwable) {
+                TvLinkFailureLog.log("$operation-clear", cleanupError)
+            }
+            try {
+                if (requestId != null) {
+                    session.sendDecision(ProfileBindingDecision(requestId, approved = false))
+                }
+                if (handoffId != null) {
+                    session.sendStatus(
+                        HandoffStatus(
+                            id = handoffId,
+                            state = com.lagradost.cloudstream3.lanlink.wire.HandoffState.REJECTED,
+                            reason = com.lagradost.cloudstream3.lanlink.wire.HandoffReason.not_ready,
+                        ),
+                    )
+                }
+            } catch (notifyError: Throwable) {
+                TvLinkFailureLog.log("$operation-notify", notifyError)
+            }
+        }
+        session.failClosed()
+    }
 
     override fun onPayload(session: ReceiverSessionTransport, payload: Any): Boolean {
         val state = synchronized(lock) { sessions[session] } ?: return false
         return when (payload) {
             is Handoff -> {
-                ioExecutor.execute {
-                    try {
-                        state.handler.handle(payload, session)
-                    } catch (_: Exception) {
-                        // Handler fails closed; no launch/status on unexpected failure.
+                try {
+                    ioExecutor.execute {
+                        try {
+                            state.handler.handle(payload, session)
+                        } catch (error: Throwable) {
+                            failOwnedSession(
+                                session = session,
+                                operation = "handoff-runtime",
+                                error = error,
+                                handoffId = payload.id,
+                            )
+                        }
                     }
+                } catch (error: Throwable) {
+                    TvLinkFailureLog.log("handoff-executor", error)
+                    failOwnedSession(session, "handoff-executor", error, handoffId = payload.id)
+                    return false
                 }
                 true
             }
             is ProfileBindingOffer -> {
-                ioExecutor.execute { state.host.onOffer(payload) }
+                try {
+                    ioExecutor.execute {
+                        try {
+                            state.host.onOffer(payload)
+                        } catch (error: Throwable) {
+                            failOwnedSession(
+                                session,
+                                "consent-offer",
+                                error,
+                                requestId = payload.requestId,
+                            )
+                        }
+                    }
+                } catch (error: Throwable) {
+                    TvLinkFailureLog.log("consent-offer-executor", error)
+                    failOwnedSession(session, "consent-offer-executor", error, requestId = payload.requestId)
+                    return false
+                }
                 true
             }
             is ProfileBindingDecision -> {
-                ioExecutor.execute { state.host.onPhoneDecision(payload) }
+                try {
+                    ioExecutor.execute {
+                        try {
+                            state.host.onPhoneDecision(payload)
+                        } catch (error: Throwable) {
+                            failOwnedSession(
+                                session,
+                                "consent-decision",
+                                error,
+                                requestId = payload.requestId,
+                            )
+                        }
+                    }
+                } catch (error: Throwable) {
+                    TvLinkFailureLog.log("consent-decision-executor", error)
+                    failOwnedSession(session, "consent-decision-executor", error, requestId = payload.requestId)
+                    return false
+                }
                 true
             }
             is HandoffStatus -> true
@@ -326,14 +446,21 @@ internal class TvLinkReceiverSessionPort(
     /** Test hook: drive pending consent deadlines deterministically on the IO owner. */
     fun checkTimeouts(nowMillis: Long) {
         val snapshot = synchronized(lock) { sessions.values.toList() }
-        ioExecutor.execute {
-            snapshot.forEach { state ->
-                try {
-                    state.host.tick(nowMillis)
-                    state.host.onHostStateChanged()
-                } catch (_: Exception) {
-                    // Ignore closed sessions.
+        try {
+            ioExecutor.execute {
+                snapshot.forEach { state ->
+                    try {
+                        state.host.tick(nowMillis)
+                        state.host.onHostStateChanged()
+                    } catch (error: Throwable) {
+                        failOwnedSession(state.session, "consent-timeout", error)
+                    }
                 }
+            }
+        } catch (error: Throwable) {
+            TvLinkFailureLog.log("consent-timeout-executor", error)
+            snapshot.forEach { state ->
+                failOwnedSession(state.session, "consent-timeout-executor", error)
             }
         }
     }
@@ -345,8 +472,16 @@ internal class TvLinkReceiverSessionPort(
             values
         }
         snapshot.forEach { it.ticker?.cancel(false) }
-        scheduler.shutdownNow()
-        ioExecutor.shutdownNow()
+        try {
+            scheduler.shutdownNow()
+        } catch (error: Throwable) {
+            TvLinkFailureLog.log("consent-scheduler-close", error)
+        }
+        try {
+            ioExecutor.shutdownNow()
+        } catch (error: Throwable) {
+            TvLinkFailureLog.log("consent-io-close", error)
+        }
     }
 
     private companion object {

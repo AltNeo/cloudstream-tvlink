@@ -5,8 +5,20 @@ import com.lagradost.cloudstream3.lanlink.discovery.ManualEndpoint
 import com.lagradost.cloudstream3.lanlink.noise.NoiseHandshake
 import com.lagradost.cloudstream3.lanlink.noise.NoiseRole
 import com.lagradost.cloudstream3.lanlink.pairing.PairingWindow
+import com.lagradost.cloudstream3.lanlink.wire.Handoff
+import com.lagradost.cloudstream3.lanlink.wire.HandoffState
+import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
+import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
+import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingOffer
+import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingQuote
+import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingRef
+import com.lagradost.cloudstream3.lanlink.wire.WireEpisode
+import com.lagradost.cloudstream3.lanlink.wire.WireHeader
+import com.lagradost.cloudstream3.lanlink.wire.WireMediaType
+import com.lagradost.cloudstream3.lanlink.wire.WireWatchState
 import com.lagradost.cloudstream3.tvlink.handoff.HeaderCachePort
 import com.lagradost.cloudstream3.tvlink.handoff.HeaderCacheWriter
+import com.lagradost.cloudstream3.tvlink.handoff.HandoffTransportBinding
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingSessionContext
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingStore
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileSnapshot
@@ -238,9 +250,22 @@ class PhoneHandoffLoopbackTest {
             backend.updateTargets(listOf(TvTarget(tvDeviceId, "Living Room TV", ready = true, playGranted = true)))
             backend.onSessionChanged(adapter.currentSession())
             scope.launch {
-                phoneRuntime.incoming.collect { payload ->
+                phoneRuntime.incoming.collect { event ->
+                    val origin = ProfileBindingSessionContext(
+                        authenticatedPeerId = event.target.peerId,
+                        localDeviceId = phoneDeviceId,
+                        sessionToken = event.target.sessionToken,
+                        sessionGeneration = event.target.sessionGeneration,
+                        pinned = true,
+                        authenticated = true,
+                        playGranted = true,
+                        eligibleLocalHost = true,
+                        localAuthorized = true,
+                        localProfile = ProfileSnapshot(2, "Phone Profile"),
+                        localDeviceName = "Pixel 9",
+                    )
                     try {
-                        backend.deliverMessage(payload, adapter.currentSession())
+                        backend.deliverMessage(event.message, origin)
                     } catch (_: Throwable) {
                     }
                 }
@@ -341,6 +366,45 @@ class PhoneHandoffLoopbackTest {
             backend.updateTargets(listOf(TvTarget(tvDeviceId, "Living Room TV", ready = true, playGranted = true)))
             backend.onSessionChanged(adapter.currentSession())
             assertTrue(backend.isSendable(tvDeviceId))
+
+            // All five outgoing kinds reject the replaced session's captured binding.
+            val oldBinding = HandoffTransportBinding(
+                operationToken = 1L,
+                operationId = "op-old",
+                session = ProfileBindingSessionContext(
+                    authenticatedPeerId = tvDeviceId,
+                    localDeviceId = phoneDeviceId,
+                    sessionToken = target.sessionToken,
+                    sessionGeneration = target.sessionGeneration,
+                    pinned = true,
+                    authenticated = true,
+                    playGranted = true,
+                    eligibleLocalHost = true,
+                    localAuthorized = true,
+                    localProfile = ProfileSnapshot(2, "Phone Profile"),
+                    localDeviceName = "Pixel 9",
+                ),
+            )
+            val oldProbeHandoff = Handoff(
+                id = "old-probe",
+                leaseGen = 0L,
+                profile = ProfileBindingRef(phoneDeviceId, 2, 4, "0123456789abcdef0123456789abcdef"),
+                header = WireHeader("P", "https://media.example/watch", WireMediaType.Movie, "Show", null, 1),
+                episode = WireEpisode(
+                    headerName = "Show", name = null, poster = null, episode = 1,
+                    seasonIndex = null, season = null, data = "data", apiName = "P", id = 1,
+                    index = 0, position = 0L, duration = 0L, isFiller = null,
+                    tvType = WireMediaType.Movie, parentId = 1,
+                    videoWatchState = WireWatchState.None,
+                ),
+                links = emptyList(),
+                subs = emptyList(),
+            )
+            assertFalse(adapter.sendOffer(ProfileBindingOffer("r1", 2, "Phone Profile", "Pixel 9"), oldBinding))
+            assertFalse(adapter.sendQuote(ProfileBindingQuote("r1", 4, "Living Room Profile", "Living Room TV", "Pixel 9", "0123456789abcdef0123456789abcdef"), oldBinding))
+            assertFalse(adapter.sendDecision(ProfileBindingDecision("r1", approved = false), oldBinding))
+            assertFalse(adapter.sendStatus(HandoffStatus("h1", HandoffState.STARTED), oldBinding))
+            assertFalse(adapter.sendHandoff(oldProbeHandoff, oldBinding))
         } finally {
             scope.cancel()
             phoneRuntime.close()

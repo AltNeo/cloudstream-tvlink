@@ -319,31 +319,31 @@ class HandoffCoordinatorTest {
         val quote = ProfileBindingQuote(
             offer.requestId, 4, "Living Room Profile", "Living Room TV", "Pixel 9", bindingId,
         )
-        assertTrue(backend.onProfileBindingQuote(quote, sessionPort.session))
+        assertTrue(backend.onProfileBindingQuote(quote, requireNotNull(sessionPort.session)))
         assertTrue(backend.consentState.value is ProfileBindingConsentUiState.Prompt)
         val tvApproved = ProfileBindingDecision(offer.requestId, approved = true, bindingId = bindingId)
-        assertTrue(backend.onProfileBindingDecision(tvApproved, sessionPort.session))
+        assertTrue(backend.onProfileBindingDecision(tvApproved, requireNotNull(sessionPort.session)))
         assertTrue(transport.handoffs.isEmpty())
-        assertTrue(backend.onPhoneAllow(offer.requestId, sessionPort.session))
+        assertTrue(backend.onPhoneAllow(offer.requestId, requireNotNull(sessionPort.session)))
         runBlocking { job.join() }
         val handoff = transport.handoffs.single()
         assertEquals("handoff-consent-1", handoff.id)
         assertEquals(bindingId, handoff.profile.bindingId)
         assertEquals(phoneId, handoff.profile.peerId)
         assertNotNull(store.bindingFor(tvId))
-        assertFalse(backend.onProfileBindingDecision(tvApproved, sessionPort.session))
-        assertFalse(backend.onPhoneAllow(offer.requestId, sessionPort.session))
+        assertFalse(backend.onProfileBindingDecision(tvApproved, requireNotNull(sessionPort.session)))
+        assertFalse(backend.onPhoneAllow(offer.requestId, requireNotNull(sessionPort.session)))
         assertEquals(1, transport.handoffs.size)
 
-        assertTrue(backend.onHandoffStatus(HandoffStatus(handoff.id, HandoffState.RECEIVED), sessionPort.session))
+        assertTrue(backend.onHandoffStatus(HandoffStatus(handoff.id, HandoffState.RECEIVED), requireNotNull(sessionPort.session)))
         assertTrue(backend.status.value.status is TvHandoffStatus.Sending)
-        assertTrue(backend.onHandoffStatus(HandoffStatus(handoff.id, HandoffState.STARTED), sessionPort.session))
+        assertTrue(backend.onHandoffStatus(HandoffStatus(handoff.id, HandoffState.STARTED), requireNotNull(sessionPort.session)))
         assertEquals(
             TvHandoffUpdate("op-consent", TvHandoffStatus.Playing("Living Room TV")),
             backend.status.value,
         )
-        assertFalse(backend.onHandoffStatus(HandoffStatus("unknown-id", HandoffState.STARTED), sessionPort.session))
-        assertFalse(backend.onHandoffStatus(HandoffStatus(handoff.id, HandoffState.STARTED), sessionPort.session))
+        assertFalse(backend.onHandoffStatus(HandoffStatus("unknown-id", HandoffState.STARTED), requireNotNull(sessionPort.session)))
+        assertFalse(backend.onHandoffStatus(HandoffStatus(handoff.id, HandoffState.STARTED), requireNotNull(sessionPort.session)))
     }
 
     @Test
@@ -440,8 +440,8 @@ class HandoffCoordinatorTest {
         assertTrue(transport2.handoffs.isEmpty())
         assertFalse(transport2.decisions.last().approved)
         assertFalse(cancelBackend.status.value.status is TvHandoffStatus.CantPlay)
-        assertFalse(cancelBackend.onPhoneAllow("request-cancel", sessionPort2.session))
-        assertFalse(cancelBackend.onHandoffStatus(HandoffStatus("handoff-cancel", HandoffState.STARTED), sessionPort2.session))
+        assertFalse(cancelBackend.onPhoneAllow("request-cancel", requireNotNull(sessionPort2.session)))
+        assertFalse(cancelBackend.onHandoffStatus(HandoffStatus("handoff-cancel", HandoffState.STARTED), requireNotNull(sessionPort2.session)))
         assertTrue(transport2.handoffs.isEmpty())
     }
 
@@ -551,7 +551,7 @@ class HandoffCoordinatorTest {
             runBlocking { backend.send(tvId, request(op)) }
             val handoff = transport.handoffs.last()
             val status = HandoffStatus(handoff.id, HandoffState.REJECTED, reason, detail)
-            assertTrue(backend.onHandoffStatus(status, sessionPort.session))
+            assertTrue(backend.onHandoffStatus(status, requireNotNull(sessionPort.session)))
             val cant = backend.status.value.status as TvHandoffStatus.CantPlay
             assertEquals(op, backend.status.value.operationId)
             assertEquals(expected.first, cant.failure)
@@ -658,7 +658,7 @@ class HandoffCoordinatorTest {
         assertEquals(1, transport.handoffs.size)
         assertEquals("op-new-fast", backend.status.value.operationId)
         assertTrue(backend.status.value.status is TvHandoffStatus.Sending)
-        assertTrue(backend.onHandoffStatus(HandoffStatus(transport.handoffs.single().id, HandoffState.STARTED), sessionPort.session))
+        assertTrue(backend.onHandoffStatus(HandoffStatus(transport.handoffs.single().id, HandoffState.STARTED), requireNotNull(sessionPort.session)))
         assertEquals("op-new-fast", backend.status.value.operationId)
         assertTrue(backend.status.value.status is TvHandoffStatus.Playing)
     }
