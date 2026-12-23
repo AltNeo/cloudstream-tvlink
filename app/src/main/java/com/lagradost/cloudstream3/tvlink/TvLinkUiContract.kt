@@ -30,6 +30,8 @@ data class TvLinkUiState(
     val runtimeFailed: Boolean = false,
     /** True once a TV offer expired or was invalidated; cleared by the next issue. */
     val qrExpired: Boolean = false,
+    /** TV only: user explicitly revealed the pairing link text for manual transfer. */
+    val showInviteText: Boolean = false,
 )
 
 sealed interface TvLinkUiEvent {
@@ -51,6 +53,8 @@ sealed interface TvLinkUiEvent {
     class QrExpired(val generation: Int) : TvLinkUiEvent
     /** Screen left the foreground: the TV offer is invalidated. */
     data object Hidden : TvLinkUiEvent
+    /** TV only: toggle the optional selectable pairing link text. */
+    data object ToggleInviteText : TvLinkUiEvent
     data object RuntimeFailed : TvLinkUiEvent
 }
 

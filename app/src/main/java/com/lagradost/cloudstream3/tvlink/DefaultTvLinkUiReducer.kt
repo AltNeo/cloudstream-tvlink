@@ -20,6 +20,7 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
             is TvLinkUiEvent.PhoneStateChanged -> phoneStateChanged(state, event)
             is TvLinkUiEvent.QrExpired -> qrExpired(state, event)
             TvLinkUiEvent.Hidden -> hidden(state)
+            TvLinkUiEvent.ToggleInviteText -> toggleInviteText(state)
             TvLinkUiEvent.RuntimeFailed -> runtimeFailed(state)
         }
 
@@ -33,6 +34,7 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
             qrGeneration = generation,
             error = null,
             qrExpired = false,
+            showInviteText = false,
         )
         return TvLinkUiUpdate(next, TvLinkUiEffect.RequestQr(generation))
     }
@@ -47,6 +49,7 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
             pending = TvLinkUiPending.NONE,
             qr = event.payload,
             error = null,
+            showInviteText = false,
         )
         return TvLinkUiUpdate(next)
     }
@@ -64,6 +67,7 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
             pending = TvLinkUiPending.NONE,
             qr = null,
             error = "Could not create pairing QR code",
+            showInviteText = false,
         )
         return TvLinkUiUpdate(next)
     }
@@ -218,15 +222,28 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
             )
         }
         val peers = state.peers.filterNot { it.id == event.peerId }
-        val selected = selectPeer(state.pairedPeerId.takeIf { it != event.peerId }, peers, null)
+        val livePeer = state.livePeerId?.takeIf { id ->
+            id != event.peerId && peers.any { it.id == id }
+        }
+        val liveStatus = if (livePeer == null) TvLinkPhoneStatus.UNAVAILABLE else state.liveStatus
+        val selected = selectPeer(
+            state.pairedPeerId.takeIf { it != event.peerId },
+            peers,
+            livePeer,
+        )
+        val status = when {
+            livePeer != null && liveStatus == TvLinkPhoneStatus.READY -> TvLinkUiStatus.READY
+            livePeer != null && liveStatus == TvLinkPhoneStatus.CONNECTING -> TvLinkUiStatus.CONNECTING
+            else -> TvLinkUiStatus.IDLE
+        }
         return TvLinkUiUpdate(
             state.copy(
-                status = TvLinkUiStatus.IDLE,
+                status = status,
                 pending = TvLinkUiPending.NONE,
                 peers = peers,
                 pairedPeerId = selected,
-                liveStatus = if (state.livePeerId == event.peerId) TvLinkPhoneStatus.UNAVAILABLE else state.liveStatus,
-                livePeerId = state.livePeerId.takeIf { it != event.peerId },
+                liveStatus = liveStatus,
+                livePeerId = livePeer,
                 error = null,
             ),
         )
@@ -250,7 +267,7 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
         state: TvLinkUiState,
         event: TvLinkUiEvent.PhoneStateChanged,
     ): TvLinkUiUpdate {
-        if (state.role != TvLinkUiRole.PHONE) return TvLinkUiUpdate(state)
+        if (state.role != TvLinkUiRole.PHONE || state.runtimeFailed) return TvLinkUiUpdate(state)
         var next = state.copy(liveStatus = event.status, livePeerId = event.peerId)
         if (state.pending == TvLinkUiPending.NONE) {
             next = when (event.status) {
@@ -277,7 +294,13 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
         }
         if (state.qr == null) return TvLinkUiUpdate(state)
         return TvLinkUiUpdate(
-            state.copy(status = TvLinkUiStatus.IDLE, qr = null, qrExpired = true, error = null),
+            state.copy(
+                status = TvLinkUiStatus.IDLE,
+                qr = null,
+                qrExpired = true,
+                error = null,
+                showInviteText = false,
+            ),
             TvLinkUiEffect.InvalidateOffer,
         )
     }
@@ -292,17 +315,29 @@ object DefaultTvLinkUiReducer : TvLinkUiReducer {
                 qrGeneration = state.qrGeneration + 1,
                 qrExpired = false,
                 error = null,
+                showInviteText = false,
             ),
             TvLinkUiEffect.InvalidateOffer,
         )
     }
 
-    private fun runtimeFailed(state: TvLinkUiState): TvLinkUiUpdate = TvLinkUiUpdate(
-        state.copy(
+    private fun toggleInviteText(state: TvLinkUiState): TvLinkUiUpdate {
+        if (state.role != TvLinkUiRole.TV || state.runtimeFailed || state.qr == null) {
+            return TvLinkUiUpdate(state)
+        }
+        return TvLinkUiUpdate(state.copy(showInviteText = !state.showInviteText))
+    }
+
+    private fun runtimeFailed(state: TvLinkUiState): TvLinkUiUpdate {
+        val next = state.copy(
             status = TvLinkUiStatus.ERROR,
             pending = TvLinkUiPending.NONE,
             runtimeFailed = true,
+            qr = if (state.role == TvLinkUiRole.TV) null else state.qr,
+            showInviteText = false,
             error = "TV Link could not start on this device",
-        ),
-    )
+        )
+        val invalidate = state.role == TvLinkUiRole.TV && (state.qr != null || state.qrGeneration > 0)
+        return TvLinkUiUpdate(next, if (invalidate) TvLinkUiEffect.InvalidateOffer else null)
+    }
 }

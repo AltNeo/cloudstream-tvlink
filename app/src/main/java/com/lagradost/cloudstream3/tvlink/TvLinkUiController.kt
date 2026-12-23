@@ -44,6 +44,8 @@ internal class TvLinkUiController(
     private val mutableState = MutableStateFlow(TvLinkUiState(role))
     val state: StateFlow<TvLinkUiState> = mutableState
 
+    private var peerCollectorJob: Job? = null
+    private var phoneStateJob: Job? = null
     private var qrJob: Job? = null
     private var expiryJob: Job? = null
     private var pairJob: Job? = null
@@ -53,7 +55,7 @@ internal class TvLinkUiController(
     /** Starts observing persisted peers and live phone state. Call once on the main thread. */
     fun start() {
         if (mutableState.value.role != TvLinkUiRole.PHONE) return
-        scope.launch {
+        peerCollectorJob = scope.launch {
             try {
                 refreshPeers()
                 backend.collectPeerChanges { scope.launch { safely { refreshPeers() } } }
@@ -63,7 +65,7 @@ internal class TvLinkUiController(
                 dispatch(TvLinkUiEvent.RuntimeFailed)
             }
         }
-        scope.launch {
+        phoneStateJob = scope.launch {
             try {
                 backend.collectPhoneState { status, peer ->
                     dispatch(TvLinkUiEvent.PhoneStateChanged(status, peer))
@@ -84,6 +86,8 @@ internal class TvLinkUiController(
 
     /** Cancels all work and invalidates the offer. */
     fun close() {
+        peerCollectorJob?.cancel()
+        phoneStateJob?.cancel()
         qrJob?.cancel()
         expiryJob?.cancel()
         pairJob?.cancel()
@@ -123,7 +127,14 @@ internal class TvLinkUiController(
                         dispatchTvLinkEffect(effect, backend, ioDispatcher)
                     }
                     dispatch(event)
-                    if (event is TvLinkUiEvent.QrIssued) armExpiry(effect.generation)
+                    val current = mutableState.value
+                    if (event is TvLinkUiEvent.QrIssued &&
+                        current.role == TvLinkUiRole.TV &&
+                        current.qrGeneration == effect.generation &&
+                        current.qr != null
+                    ) {
+                        armExpiry(effect.generation)
+                    }
                 }
             }
 
