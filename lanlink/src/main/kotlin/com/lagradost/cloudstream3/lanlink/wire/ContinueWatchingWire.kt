@@ -21,6 +21,8 @@ data class ContinueWatchingRequest(
     val durationMs: Long = 0L,
     /** Optional adjacent-episode direction: +1 next, -1 previous; null = existing exact CW resolve. */
     val direction: Int? = null,
+    /** Optional exact neighbor episode id already shown by the TV; opaque/arbitrary int. */
+    val neighborEpisodeId: Int? = null,
 ) {
     override fun toString(): String =
         "ContinueWatchingRequest(requestIdPresent=${requestId.isNotBlank()}, " +
@@ -28,7 +30,8 @@ data class ContinueWatchingRequest(
             "hasName=${name.isNotBlank()}, type=$type, hasParentId=${parentId != 0}, " +
             "hasEpisodeId=${episodeId != 0}, hasEpisode=${episode != 0}, " +
             "hasSeason=${season != null}, " +
-            "hasPosition=${positionMs != 0L || durationMs != 0L}, hasDirection=${direction != null})"
+            "hasPosition=${positionMs != 0L || durationMs != 0L}, hasDirection=${direction != null}, " +
+            "hasNeighborId=${neighborEpisodeId != null})"
 
     /** Clamps receiver-side numeric input to usable bounds; opaque signed IDs stay untouched. */
     fun normalized(): ContinueWatchingRequest {

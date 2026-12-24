@@ -26,6 +26,8 @@ class PlayerEpisodeWireTest {
         hasNext: Boolean = true,
         nextTitle: String? = "S1:E3",
         countdown: Int? = 4,
+        findingTitle: String? = "Finding S1:E3...",
+        expectingNext: Boolean = false,
     ) = PlayerSnapshot(
         playerGen = gen,
         seq = seq,
@@ -41,8 +43,9 @@ class PlayerEpisodeWireTest {
         hasNext = hasNext,
         nextTitle = nextTitle,
         countdownSeconds = countdown,
-        findingTitle = "Finding S1:E3...",
+        findingTitle = findingTitle,
         episodeNotice = null,
+        expectingNext = expectingNext,
     )
 
     @Test
@@ -109,6 +112,22 @@ class PlayerEpisodeWireTest {
         assertEquals("S1:E3", remote.view.nextTitle)
         assertEquals(4, remote.view.countdownSeconds)
         assertTrue(remote.view.expectingNext)
+
+        val prefetchOnly = PhonePlayerRemote(newId = { "id-p" })
+        prefetchOnly.onSessionConnected(session, 0L)
+        prefetchOnly.onSnapshot(
+            session,
+            snapshot(countdown = null).copy(expectingNext = true),
+            0L,
+        )
+        assertTrue("TV prefetch/countdown/finding signal survives without countdown", prefetchOnly.view.expectingNext)
+        prefetchOnly.onSnapshot(
+            session,
+            snapshot(seq = 2L, countdown = null, nextTitle = null, findingTitle = null)
+                .copy(expectingNext = false, hasNext = false, hasPrev = false),
+            0L,
+        )
+        assertFalse(prefetchOnly.view.expectingNext)
 
         val outgoing = remote.issueEpisodeCommand(PlayerEpisodeAction.next, 100L)
         assertNotNull(outgoing)

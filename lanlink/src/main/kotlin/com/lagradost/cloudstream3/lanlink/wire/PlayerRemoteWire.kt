@@ -69,6 +69,8 @@ data class PlayerSnapshot(
     val countdownSeconds: Int? = null,
     val findingTitle: String? = null,
     val episodeNotice: String? = null,
+    /** True while the TV is prefetching, counting down or finding the next episode. */
+    val expectingNext: Boolean = false,
 ) {
     override fun toString(): String =
         "PlayerSnapshot(playerGenPresent=${playerGen.isNotBlank()}, seq=$seq, active=$active, " +
@@ -78,7 +80,8 @@ data class PlayerSnapshot(
             "options=${sourceOptions.size}/${subtitleOptions.size}/${audioOptions.size}/${qualityOptions.size}, " +
             "hasVolume=${volume != null}, hasPrev=$hasPrev, hasNext=$hasNext, " +
             "hasNextTitle=${nextTitle != null}, hasCountdown=${countdownSeconds != null}, " +
-            "hasFinding=${findingTitle != null}, hasNotice=${episodeNotice != null})"
+            "hasFinding=${findingTitle != null}, hasNotice=${episodeNotice != null}, " +
+            "expectingNext=$expectingNext)"
 
     /** Clamps media values and cleans optional display labels before use/validation. */
     fun normalized(): PlayerSnapshot {

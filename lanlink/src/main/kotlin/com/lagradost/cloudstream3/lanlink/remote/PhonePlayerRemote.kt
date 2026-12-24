@@ -69,6 +69,8 @@ data class PlayerRemoteView(
     val findingTitle: String? = null,
     val episodeNotice: String? = null,
     val pendingEpisodeAction: PlayerEpisodeAction? = null,
+    /** TV reports it is prefetching/counting down/finding the next episode. */
+    val expectingNextFromTv: Boolean = false,
 ) {
     val pending: Boolean get() =
         pendingAction != null || pendingOptionGroup != null || pendingVolumeLevel != null ||
@@ -76,7 +78,8 @@ data class PlayerRemoteView(
 
     /** True while the TV is expecting/asking for a next episode (keeps lock-screen holds active). */
     val expectingNext: Boolean get() =
-        countdownSeconds != null || findingTitle != null || pendingEpisodeAction != null
+        expectingNextFromTv || countdownSeconds != null || findingTitle != null ||
+            pendingEpisodeAction != null
 
     fun optionsFor(group: PlayerOptionGroup): List<PlayerOption> = when (group) {
         PlayerOptionGroup.source -> sourceOptions
@@ -369,6 +372,7 @@ class PhonePlayerRemote(
             countdownSeconds = snapshot.countdownSeconds,
             findingTitle = snapshot.findingTitle,
             episodeNotice = snapshot.episodeNotice,
+            expectingNextFromTv = snapshot.expectingNext,
         )
         if (next == view) return false
         view = next

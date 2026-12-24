@@ -13,6 +13,9 @@ import com.lagradost.cloudstream3.lanlink.wire.PlayerEpisodeAction
 import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionGroup
 import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
 import com.lagradost.cloudstream3.tvlink.TvLinkPhoneTarget
+import com.lagradost.cloudstream3.tvlink.lockscreen.LockscreenKeep
+import com.lagradost.cloudstream3.tvlink.lockscreen.LockscreenPolicy
+import com.lagradost.cloudstream3.tvlink.lockscreen.TvLinkEpisodeNav
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -51,7 +54,7 @@ internal class TvLinkPlayerController(
     private val sendVolumeCommand: suspend (OutgoingPlayerVolumeCommand) -> Boolean = { false },
     private val sendEpisodeCommand: suspend (OutgoingPlayerEpisodeCommand) -> Boolean = { false },
     private val log: (String) -> Unit = {},
-) : PhonePlayerObserver {
+) : PhonePlayerObserver, TvLinkEpisodeNav {
     private val lock = Any()
     private val model = PhonePlayerRemote(newId)
     val state: StateFlow<PlayerRemoteView> = stateSink
@@ -59,16 +62,16 @@ internal class TvLinkPlayerController(
     /** Stable API for lock-screen/notification Previous/Next rendering (1C). */
     val episodeNavVersion: StateFlow<Int> = episodeNavVersionFlow
     /** 1C TvLinkEpisodeNav-compatible version flow. */
-    val version: StateFlow<Int> get() = episodeNavVersionFlow
+    override val version: StateFlow<Int> get() = episodeNavVersionFlow
     private var lastHasPrev = false
     private var lastHasNext = false
     private var ticker: Job? = null
     private var started = false
 
-    fun hasPrevious(): Boolean = state.value.hasPrev
-    fun hasNext(): Boolean = state.value.hasNext
-    fun previous() = sendEpisode(PlayerEpisodeAction.previous)
-    fun next() = sendEpisode(PlayerEpisodeAction.next)
+    override fun hasPrevious(): Boolean = state.value.hasPrev
+    override fun hasNext(): Boolean = state.value.hasNext
+    override fun previous() = sendEpisode(PlayerEpisodeAction.previous)
+    override fun next() = sendEpisode(PlayerEpisodeAction.next)
 
     fun start() {
         synchronized(lock) {
@@ -254,6 +257,13 @@ internal class TvLinkPlayerController(
             lastHasPrev = next.hasPrev
             lastHasNext = next.hasNext
             episodeNavVersionFlow.value += 1
+        }
+        // While the TV is prefetching/counting down/finding the next episode, keep the lock-screen
+        // service's link hold alive for the bounded next-episode window so it can still answer.
+        if (next.expectingNext) {
+            LockscreenKeep.expectNext(LockscreenPolicy.MAX_GAP_MS, nowMs())
+        } else if (next.visible && next.active) {
+            LockscreenKeep.clear()
         }
     }
 

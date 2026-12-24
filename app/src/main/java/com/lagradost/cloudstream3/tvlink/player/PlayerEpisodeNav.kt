@@ -7,6 +7,7 @@ import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingResultCode
 import com.lagradost.cloudstream3.lanlink.wire.Handoff
 import com.lagradost.cloudstream3.lanlink.wire.PlayerEpisodeAction
 import com.lagradost.cloudstream3.lanlink.wire.WireEpisode
+import com.lagradost.cloudstream3.tvlink.TvLinkEpisodeOrder
 import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -38,11 +39,13 @@ internal data class EpisodeNavUi(
     val countdownSeconds: Int? = null,
     val findingTitle: String? = null,
     val episodeNotice: String? = null,
+    /** True while a next episode is already being resolved/staged, counting down or being found. */
+    val expectingNext: Boolean = false,
 ) {
     override fun toString(): String =
         "EpisodeNavUi(hasPrev=$hasPrev, hasNext=$hasNext, hasNextTitle=${nextTitle != null}, " +
             "hasCountdown=${countdownSeconds != null}, hasFinding=${findingTitle != null}, " +
-            "hasNotice=${episodeNotice != null})"
+            "hasNotice=${episodeNotice != null}, expectingNext=$expectingNext)"
 }
 
 internal fun episodeNavTitle(season: Int?, episode: Int, name: String? = null): String? {
@@ -153,13 +156,17 @@ internal class PlayerEpisodeTracker(
             val left = deadline - nowMs()
             if (left <= 0L) 0 else ((left + 999L) / 1000L).toInt().coerceIn(0, 10)
         }
+        val countdown = if (endTriggered && !canceled) remaining else null
+        val prefetching = !canceled && notice == null &&
+            (staged != null || (pendingRequestId != null && pendingKind == RequestKind.PREFETCH))
         val next = EpisodeNavUi(
             hasPrev = hasPrev,
             hasNext = hasNext,
             nextTitle = nextTitle,
-            countdownSeconds = if (endTriggered && !canceled) remaining else null,
+            countdownSeconds = countdown,
             findingTitle = findingTitle,
             episodeNotice = notice,
+            expectingNext = prefetching || countdown != null || findingTitle != null,
         )
         if (_ui.value != next) _ui.value = next
     }
@@ -353,6 +360,7 @@ internal class PlayerEpisodeTracker(
     private fun startRequestLocked(direction: Int, kind: RequestKind, manual: Boolean): Boolean {
         val handoff = currentHandoff ?: return false
         val id = newRequestId()
+        val neighbor = if (direction > 0) siblingNext(handoff) else siblingPrev(handoff)
         val request = ContinueWatchingRequest(
             requestId = id,
             apiName = handoff.header.apiName,
@@ -366,6 +374,7 @@ internal class PlayerEpisodeTracker(
             positionMs = lastPositionMs,
             durationMs = lastDurationMs,
             direction = direction,
+            neighborEpisodeId = neighbor?.id,
         )
         val sent = try { sendRequest(request) } catch (_: Throwable) { false }
         if (!sent) {
@@ -522,6 +531,13 @@ internal class PlayerEpisodeTracker(
             }
             // Phone-sent playback. A newer source/title key resets old staged state.
             val infoKey = info.currentKey
+            if (pendingLaunchedPhoneKey != null && infoKey != null &&
+                infoKey != pendingLaunchedPhoneKey
+            ) {
+                // The previous player can still sample while the newly launched handoff attaches.
+                publishLocked()
+                return
+            }
             if (currentHandoff != null && infoKey != null && infoKey != currentKey) {
                 // New player for a different episode (likely staged launch or reload); reset.
                 resetPhoneStateLocked()
@@ -719,8 +735,15 @@ internal class PlayerEpisodeTracker(
         publishLocked()
     }
 
-    fun onPlayerClosed() {
+    fun onPlayerClosed(force: Boolean = false) {
         synchronized(lock) {
+            if (!force && (landing || launchingHandoff != null || pendingLaunchedPhoneKey != null)) {
+                // Player fragment swap during an accepted/staged launch: the old player's close
+                // must not wipe the handoff metadata already set for the new episode.
+                closeRequestLocked(sendCancelMessage = true)
+                publishLocked()
+                return
+            }
             closeRequestLocked(sendCancelMessage = true)
             phoneSent = false
             senderPeerId = null
@@ -747,6 +770,8 @@ internal class PlayerEpisodeTracker(
             lastPositionMs = 0L
             lastDurationMs = 0L
             landing = false
+            launchingHandoff = null
+            pendingLaunchedPhoneKey = null
             publishLocked()
         }
     }
@@ -767,7 +792,7 @@ internal fun tvLinkEpisodeSiblings(
         .filter { dub == null || it.key.dubStatus == dub }
         .flatMap { it.value }
         .distinctBy { it.id }
-        .sortedWith(compareBy({ it.seasonIndex ?: 0 }, { it.episode }, { it.index }))
+        .sortedWith { a, b -> TvLinkEpisodeOrder.compare(a, b) }
     val at = ordered.indexOfFirst { it.id == click.id }
     if (at < 0) return emptyList()
     val baseIndex = click.index

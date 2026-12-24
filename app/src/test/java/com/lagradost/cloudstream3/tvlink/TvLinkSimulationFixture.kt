@@ -355,6 +355,8 @@ internal class SimVolumeSource(
     }
 }
 
+internal enum class TvPlayerSwapOrder { DETACH_THEN_ATTACH, ATTACH_THEN_DETACH }
+
 internal class SimTvPlayerBridge(
     private val clock: SimulationClock,
     private val tvName: String = "Living Room TV",
@@ -480,7 +482,33 @@ internal class SimTvPlayerBridge(
         }
     }
 
+    fun currentAttachedSource(): com.lagradost.cloudstream3.tvlink.PlayerRemotePort? =
+        synchronized(lock) { attachedSource }
+
+    /** Mirrors production detachPlayer(fragment): stale/old source after new attach is a no-op. */
+    fun detachPlayerSource(source: com.lagradost.cloudstream3.tvlink.PlayerRemotePort) {
+        synchronized(lock) {
+            if (attachedSource !== source) return
+            attachedSource = null
+            currentGenerator?.let { TvEpisodeNavGate.unregister(it) }
+            currentGenerator = null
+            episodeTracker.onPlayerClosed()
+            stopSampling()
+            volumeSource = null
+            val stale = controllerSource
+            controllerSource = null
+            currentPlayer?.stop()
+            currentPlayer = null
+            if (stale != null) {
+                if (broadcaster.hasTargets()) {
+                    controller.detach(stale)?.let(broadcaster::publish)
+                } else controller.clearSource()
+            }
+        }
+    }
+
     fun attachPlayer(episode: ResultEpisode, links: List<VideoLink>): SimTvPlayer = synchronized(lock) {
+        val previousPlayer = currentPlayer
         val player = SimTvPlayer(clock, defaultDurationMs)
         val generator = buildGeneratorPlayer(episode, links, player, phoneSent = true)
         val port = generator.remotePort
@@ -491,6 +519,7 @@ internal class SimTvPlayerBridge(
         attachedSource = port
         controllerSource = null
         volumeSource = source
+        if (previousPlayer !== player) previousPlayer?.stop()
         currentPlayer = player
         currentEpisode = episode
         currentLinks = links
@@ -603,6 +632,9 @@ internal class SimTvPlayerBridge(
             attachedSource = null
             controllerSource = null
             volumeSource = null
+            currentGenerator?.let { TvEpisodeNavGate.unregister(it) }
+            currentGenerator = null
+            episodeTracker.onPlayerClosed(force = true)
             currentPlayer?.stop()
             val snapshot = (if (stale != null) controller.detach(stale) else null) ?: controller.idleSnapshot()
             broadcaster.publish(snapshot)
@@ -793,8 +825,8 @@ internal class SimTvLaunchHost(
         onAccepted: () -> Unit,
     ): Boolean = session.withLive {
         navigations.incrementAndGet()
-        onLaunch(generator)
         onAccepted()
+        onLaunch(generator)
         true
     } ?: false
 }
@@ -812,6 +844,8 @@ internal class TvLinkSimulationFixture(
     private val keepAliveEnabled: Boolean = true,
 ) : AutoCloseable {
     var autoplayNextEnabled: Boolean = true
+    /** TV fragment/player swap order exercised by the fixture; tests run both orders. */
+    var tvSwapOrder: TvPlayerSwapOrder = TvPlayerSwapOrder.DETACH_THEN_ATTACH
     val clock = SimulationClock()
     private val phoneDir = File(root, "phone-state").apply { mkdirs() }
     private val tvDir = File(root, "tv-state").apply { mkdirs() }
@@ -1136,6 +1170,7 @@ internal class TvLinkSimulationFixture(
         )
         phoneWiring = wiring
         controller.start()
+        com.lagradost.cloudstream3.tvlink.lockscreen.TvLinkEpisodeNavRegistry.nav = controller
         runtime.setForeground(true)
     }
 
@@ -1147,7 +1182,18 @@ internal class TvLinkSimulationFixture(
         }
         @Suppress("UNCHECKED_CAST")
         val links = linksField.get(generator) as List<VideoLink>
-        requireNotNull(tvBridge).attachPlayer(episode, links)
+        val bridge = requireNotNull(tvBridge)
+        val oldSource = bridge.currentAttachedSource()
+        when (tvSwapOrder) {
+            TvPlayerSwapOrder.DETACH_THEN_ATTACH -> {
+                if (oldSource != null) bridge.detachPlayerSource(oldSource)
+                bridge.attachPlayer(episode, links)
+            }
+            TvPlayerSwapOrder.ATTACH_THEN_DETACH -> {
+                bridge.attachPlayer(episode, links)
+                if (oldSource != null) bridge.detachPlayerSource(oldSource)
+            }
+        }
     }
 
     suspend fun sendToTv(
@@ -1264,6 +1310,16 @@ internal class TvLinkSimulationFixture(
         waitUntil(5_000L) { phoneWiring.backend.isSendable(tvDeviceId) }
     }
 
+    /** Stops the phone process/runtime entirely while the TV keeps its current/staged player. */
+    suspend fun stopPhoneProcess() {
+        val oldScope = phoneScope
+        val oldRuntime = phoneRuntime
+        oldScope.cancel()
+        oldRuntime.close()
+        val deadline = System.nanoTime() + 3_000_000_000L
+        while (oldRuntime.targets.value.isNotEmpty() && System.nanoTime() < deadline) delay(10)
+    }
+
     suspend fun restartTvProcess() {
         val oldToken = phoneRuntime.targets.value.firstOrNull()?.sessionToken
         val oldRuntime = tvRuntime
@@ -1320,6 +1376,15 @@ internal class TvLinkSimulationFixture(
     private fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
 
     override fun close() {
+        try {
+            if (::phoneController.isInitialized &&
+                com.lagradost.cloudstream3.tvlink.lockscreen.TvLinkEpisodeNavRegistry.nav === phoneController
+            ) {
+                com.lagradost.cloudstream3.tvlink.lockscreen.TvLinkEpisodeNavRegistry.nav =
+                    com.lagradost.cloudstream3.tvlink.lockscreen.NoEpisodeNav
+            }
+            com.lagradost.cloudstream3.tvlink.lockscreen.LockscreenKeep.clear()
+        } catch (_: Throwable) {}
         try { phoneScope.cancel() } catch (_: Throwable) {}
         try { if (::phoneRuntime.isInitialized) phoneRuntime.close() } catch (_: Throwable) {}
         try { tvRuntime?.stop() } catch (_: Throwable) {}

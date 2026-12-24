@@ -14,6 +14,7 @@ import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingResultCode
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.tvlink.TvLinkFailureLog
 import com.lagradost.cloudstream3.tvlink.TvLinkLog
+import com.lagradost.cloudstream3.tvlink.TvLinkEpisodeOrder
 import com.lagradost.cloudstream3.tvlink.TvLinkPhoneTarget
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileSnapshot
 import com.lagradost.cloudstream3.tvlink.handoff.SendToTvRequest
@@ -101,9 +102,7 @@ private fun continueWatchingCandidates(
     when (response) {
         is TvSeriesLoadResponse -> {
             val existing = HashSet<Int>()
-            for ((index, ep) in response.episodes.sortedBy {
-                (it.season?.times(10_000) ?: 0) + (it.episode ?: 0)
-            }.withIndex()) {
+            for ((index, ep) in response.episodes.withIndex()) {
                 val episodeIndex = ep.episode ?: (index + 1)
                 val id = mainId + (ep.season?.times(100_000) ?: 0) + episodeIndex + 1
                 if (!existing.add(id)) continue
@@ -248,21 +247,30 @@ internal fun selectAdjacentContinueWatchingEpisode(
     val currentIndex = candidates.indexOfFirst { matchesContinueWatchingRequest(it.episode, request) }
     if (currentIndex < 0) return null
     val group = candidates[currentIndex].group
-    val sameGroup = candidates.filter { it.group == group }
+    val sameGroup = candidates
+        .filter { it.group == group }
+        .sortedWith { a, b -> TvLinkEpisodeOrder.compare(a.episode, b.episode) }
     val position = sameGroup.indexOfFirst { matchesContinueWatchingRequest(it.episode, request) }
     if (position < 0) return null
-    val target = sameGroup.getOrNull(position + direction)?.episode ?: return null
-    val base = target.index
+    val exactNeighbor = request.neighborEpisodeId
+    val targetPosition = if (exactNeighbor != null) {
+        sameGroup.indexOfFirst { it.episode.id == exactNeighbor }
+    } else {
+        position + direction
+    }
+    if (targetPosition < 0 || targetPosition >= sameGroup.size) return null
+    val target = sameGroup[targetPosition].episode
+    if (target.id == request.episodeId) return null
     val siblings = buildList {
-        sameGroup.getOrNull(position + direction - 1)?.episode?.let {
-            add(it.copy(index = base - 1, position = 0L, duration = 0L))
+        sameGroup.getOrNull(targetPosition - 1)?.episode?.let {
+            add(it.copy(index = 0, position = 0L, duration = 0L))
         }
-        sameGroup.getOrNull(position + direction + 1)?.episode?.let {
-            add(it.copy(index = base + 1, position = 0L, duration = 0L))
+        sameGroup.getOrNull(targetPosition + 1)?.episode?.let {
+            add(it.copy(index = 2, position = 0L, duration = 0L))
         }
     }
     return AdjacentContinueWatchingSelection(
-        episode = target.copy(position = 0L, duration = 0L),
+        episode = target.copy(index = 1, position = 0L, duration = 0L),
         siblings = siblings,
     )
 }

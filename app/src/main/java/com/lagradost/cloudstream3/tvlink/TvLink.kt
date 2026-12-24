@@ -452,6 +452,7 @@ internal object TvLink {
         )
         playerController.start()
         phonePlayerController = playerController
+        com.lagradost.cloudstream3.tvlink.lockscreen.TvLinkEpisodeNavRegistry.nav = playerController
         mountLockscreen(appContext, phone)
         if (bindingStore == null) {
             handoffBackendDeferred.completeExceptionally(

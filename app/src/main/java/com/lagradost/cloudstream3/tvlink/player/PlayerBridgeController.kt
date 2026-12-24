@@ -62,6 +62,7 @@ internal class PlayerBridgeController(
             countdownSeconds = ui.countdownSeconds,
             findingTitle = ui.findingTitle,
             episodeNotice = ui.episodeNotice,
+            expectingNext = ui.expectingNext,
         )
     }
 

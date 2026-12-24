@@ -109,18 +109,20 @@ object WireMapper {
             apiName = cleanText(header.apiName), name = cleanText(header.name),
             url = cleanText(header.url, HandoffLimits.MAX_URL_UTF8_BYTES),
         ), state)
-        val wireEpisode = mapEpisode(episode.copy(
+        val baseEpisode = mapEpisode(episode.copy(
             headerName = cleanText(episode.headerName), apiName = cleanText(episode.apiName),
             name = episode.name?.let { cleanText(it) },
             data = cleanText(episode.data, HandoffLimits.MAX_URL_UTF8_BYTES),
         ), state)
         val mappedSiblings = siblings.take(HandoffLimits.MAX_SIBLINGS).mapNotNull { sibling ->
-            mapEpisode(sibling.copy(
+            val mapped = mapEpisode(sibling.copy(
                 headerName = cleanText(sibling.headerName),
                 apiName = cleanText(sibling.apiName),
                 name = sibling.name?.let { cleanText(it) },
                 data = cleanText(sibling.data, HandoffLimits.MAX_URL_UTF8_BYTES),
             ), state)
+            val relation = com.lagradost.cloudstream3.tvlink.TvLinkEpisodeOrder.compare(sibling, episode)
+            mapped.copy(index = if (relation < 0) 0 else 2)
         }
 
         val mappedLinks = ArrayList<WireLink.Direct>()
@@ -158,9 +160,12 @@ object WireMapper {
         val mappedPreferred = preferredLink?.let { originalToMapped[it] }
             ?: if (mappedLinks.isNotEmpty()) 0 else null
 
+        // The wire index only orders the current episode relative to its immediate siblings;
+        // normalize to {prev=0, current=1, next=2} so provider index 0 cannot clamp a prev to 0.
+        val normalizedEpisode = if (mappedSiblings.isEmpty()) baseEpisode else baseEpisode.copy(index = 1)
         return MappedHandoff(
             header = wireHeader,
-            episode = wireEpisode,
+            episode = normalizedEpisode,
             siblings = Collections.unmodifiableList(mappedSiblings),
             links = Collections.unmodifiableList(mappedLinks),
             subs = Collections.unmodifiableList(mappedSubs),

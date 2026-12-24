@@ -701,4 +701,120 @@ class PlayerEpisodeNavTest {
         assertEquals(1, h.requests.size)
     }
 
+    @Test
+    fun expecting_next_covers_prefetch_countdown_finding_and_cancel_clears_it() {
+        val h = Harness()
+        h.launchMain()
+        val info = EpisodeNeighborInfo(isPhoneSent = true, currentKey = handoffRef(handoff().episode))
+        h.tracker.onPlayerInfo(info, positionMs = 210_001L, durationMs = 300_000L, playing = true)
+        assertTrue("prefetch pending", h.ui.expectingNext)
+        val req = h.requests.single()
+        assertTrue(h.tracker.onHandoffReceipt("peer-1", stagedHandoff(correlationId = req.requestId)))
+        assertTrue("prefetched staged until end", h.ui.expectingNext)
+        assertTrue(h.tracker.onUpstreamEnded())
+        assertTrue("countdown", h.ui.expectingNext)
+        h.tracker.onCommand(PlayerEpisodeAction.cancel)
+        assertFalse("cancel clears expecting", h.ui.expectingNext)
+
+        val m = Harness()
+        m.launchMain()
+        m.tracker.onPlayerInfo(
+            EpisodeNeighborInfo(isPhoneSent = true, currentKey = handoffRef(handoff().episode)),
+            positionMs = 10_000L,
+            durationMs = 300_000L,
+            playing = true,
+        )
+        m.tracker.onCommand(PlayerEpisodeAction.next)
+        assertTrue("finding", m.ui.expectingNext)
+    }
+
+    @Test
+    fun player_close_during_launch_keeps_new_handoff_but_user_close_clears() {
+        val h = Harness()
+        h.launchMain()
+        val info = EpisodeNeighborInfo(isPhoneSent = true, currentKey = handoffRef(handoff().episode))
+        h.tracker.onPlayerInfo(info, positionMs = 210_001L, durationMs = 300_000L, playing = true)
+        val req = h.requests.single()
+        val staged = stagedHandoff(correlationId = req.requestId)
+        assertTrue(h.tracker.onHandoffReceipt("peer-1", staged))
+        h.tracker.onCommand(PlayerEpisodeAction.playNow)
+        assertEquals(1, h.launched.size)
+        // Old player's view is destroyed after the new handoff metadata was set.
+        h.tracker.onPlayerClosed()
+        assertTrue("launched handoff survives swap close", h.ui.hasNext)
+        assertEquals("S2:E4", h.ui.nextTitle)
+        // Stale sampling from the old player also must not overwrite the launched handoff.
+        h.tracker.onPlayerInfo(
+            EpisodeNeighborInfo(isPhoneSent = true, currentKey = handoffRef(handoff().episode)),
+            positionMs = 0L,
+            durationMs = 300_000L,
+            playing = true,
+        )
+        assertTrue(h.ui.hasNext)
+        assertEquals("S2:E4", h.ui.nextTitle)
+        // New player attaches.
+        h.tracker.onPlayerInfo(
+            EpisodeNeighborInfo(isPhoneSent = true, currentKey = handoffRef(staged.episode)),
+            positionMs = 0L,
+            durationMs = 300_000L,
+            playing = true,
+        )
+        assertEquals("S2:E4", h.ui.nextTitle)
+        // A later user close (no launch pending) clears everything.
+        h.tracker.onPlayerClosed()
+        assertFalse(h.ui.hasNext)
+        assertFalse(h.ui.hasPrev)
+        assertNull(h.ui.nextTitle)
+    }
+
+    @Test
+    fun shared_episode_order_handles_descending_specials_nulls_and_duplicates() {
+        val order = com.lagradost.cloudstream3.tvlink.TvLinkEpisodeOrder
+        fun ep(id: Int, season: Int?, episode: Int, index: Int) =
+            com.lagradost.cloudstream3.ui.result.ResultEpisode(
+                headerName = "Placeholder Show",
+                name = "Episode $episode",
+                poster = null,
+                episode = episode,
+                seasonIndex = season,
+                season = season,
+                data = "data-$id",
+                apiName = "PlaceholderProvider",
+                id = id,
+                index = index,
+                position = 0L,
+                duration = 0L,
+                score = null,
+                description = null,
+                isFiller = null,
+                tvType = com.lagradost.cloudstream3.TvType.TvSeries,
+                parentId = -1,
+                videoWatchState = com.lagradost.cloudstream3.ui.result.VideoWatchState.None,
+            )
+        val s1e1 = ep(1, 1, 1, index = 4)
+        val s1e2 = ep(2, 1, 2, index = 3)
+        val special1 = ep(3, 0, 1, index = 0)
+        val special2 = ep(4, 0, 2, index = 1)
+        val dupLate = ep(5, 1, 1, index = 9)
+        val dupEarly = ep(6, 1, 1, index = 2)
+        val nullE1 = ep(7, null, 1, index = 8)
+        val nullE2 = ep(8, null, 2, index = 7)
+        val itemIndexer = com.lagradost.cloudstream3.ui.result.ResultViewModel2.EpisodeIndexer(
+            com.lagradost.cloudstream3.DubStatus.None, 1,
+        )
+        val regularMap = mapOf(itemIndexer to listOf(special2, s1e2, special1, s1e1))
+        assertTrue("S1E1 has no special previous", tvLinkEpisodeSiblings(regularMap, itemIndexer, s1e1).map { it.id } == listOf(2))
+        assertEquals("S1E2 neighbors are S1E1 and first special", listOf(1, 3), tvLinkEpisodeSiblings(regularMap, itemIndexer, s1e2).map { it.id })
+        assertEquals("last special's previous is the first special", listOf(3), tvLinkEpisodeSiblings(regularMap, itemIndexer, special2).map { it.id })
+
+        val duplicateMap = mapOf(itemIndexer to listOf(s1e2, dupLate, dupEarly))
+        // Duplicate S1E1 tie-breaks by provider index; click dupEarly -> immediate next is dupLate.
+        assertEquals(listOf(5), tvLinkEpisodeSiblings(duplicateMap, itemIndexer, dupEarly).map { it.id })
+        val nullMap = mapOf(itemIndexer to listOf(nullE2, nullE1))
+        assertEquals(listOf(8), tvLinkEpisodeSiblings(nullMap, itemIndexer, nullE1).map { it.id })
+        assertTrue(order.compare(special1, s1e1) > 0)
+        assertTrue(order.compare(nullE1, nullE2) < 0)
+        assertTrue(order.compare(dupEarly, dupLate) < 0)
+    }
+
 }
