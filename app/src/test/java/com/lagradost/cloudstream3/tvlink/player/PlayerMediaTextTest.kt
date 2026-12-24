@@ -2,6 +2,7 @@ package com.lagradost.cloudstream3.tvlink.player
 
 import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteView
 import com.lagradost.cloudstream3.lanlink.wire.PlayerAction
+import com.lagradost.cloudstream3.lanlink.wire.PlayerOption
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -62,6 +63,20 @@ class PlayerMediaTextTest {
         assertEquals("-10 s", PlayerMediaText.SEEK_BACK_10)
         assertEquals("+10 s", PlayerMediaText.SEEK_FORWARD_10)
         assertEquals("TV didn't respond", PlayerMediaText.NOT_RESPONDING)
+    }
+
+    @Test
+    fun option_labels_and_disabled_state_are_pure() {
+        val base = PlayerRemoteView(visible = true, active = true)
+        val enabled = PlayerOption(1L, "English", null)
+        val disabled = PlayerOption(2L, "Hidden", "Hidden by profile")
+        assertTrue(PlayerMediaText.canSelectOption(base, enabled))
+        assertFalse(PlayerMediaText.canSelectOption(base, disabled))
+        assertFalse(PlayerMediaText.canSelectOption(base.copy(reconnecting = true), enabled))
+        assertFalse(PlayerMediaText.canSelectOption(base.copy(pendingAction = PlayerAction.play), enabled))
+        assertEquals("✓ English", PlayerMediaText.optionLabel(enabled, selected = true))
+        assertEquals("Hidden", PlayerMediaText.optionLabel(disabled, selected = false))
+        assertEquals("Off", PlayerOption(3L, "Off").label)
     }
 
 }

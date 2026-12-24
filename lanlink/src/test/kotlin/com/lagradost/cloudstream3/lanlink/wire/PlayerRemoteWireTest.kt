@@ -1,5 +1,8 @@
 package com.lagradost.cloudstream3.lanlink.wire
 
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -96,6 +99,53 @@ class PlayerRemoteWireTest {
         }
     }
 
+
+    @Test
+    fun option_lists_and_commands_validate_bound_selection_and_redact_labels() {
+        val optionSnapshot = snapshot.copy(
+            sourceOptions = listOf(
+                PlayerOption(11L, "Mirror A"),
+                PlayerOption(12L, "Hidden Mirror", "Hidden by profile"),
+            ),
+            selectedSourceId = 11L,
+            subtitleOptions = listOf(PlayerOption(21L, "Off"), PlayerOption(22L, "English")),
+            selectedSubtitleId = 21L,
+            audioOptions = listOf(PlayerOption(31L, "English")),
+            selectedAudioId = 31L,
+            qualityOptions = listOf(PlayerOption(41L, "1080p")),
+            selectedQualityId = 41L,
+        )
+        val decoded = WireCodec.decode(WireCodec.encode(WireCodec.playerSnapshotEnvelope(optionSnapshot, 1L)))
+        assertEquals(optionSnapshot, (decoded as WireMessage.Known).payload)
+        assertFalse(optionSnapshot.toString().contains("Mirror A"))
+        assertFalse(optionSnapshot.sourceOptions.first().toString().contains("Mirror A"))
+
+        val optionCommand = PlayerOptionCommand("opt-1", "gen-1", PlayerOptionGroup.source, 11L)
+        val decodedCommand = WireCodec.decode(WireCodec.encode(WireCodec.playerOptionCommandEnvelope(optionCommand, 2L)))
+        assertEquals(optionCommand, (decodedCommand as WireMessage.Known).payload)
+        assertFalse(optionCommand.toString().contains("opt-1"))
+
+        for (bad in listOf(
+            optionSnapshot.copy(sourceOptions = listOf(PlayerOption(11L, "A"), PlayerOption(11L, "B"))),
+            optionSnapshot.copy(sourceOptions = listOf(PlayerOption(0L, "A"))),
+            optionSnapshot.copy(selectedSourceId = 99L),
+            optionSnapshot.copy(sourceOptions = listOf(PlayerOption(11L, "https://media.example/source"))),
+            optionSnapshot.copy(sourceOptions = listOf(PlayerOption(11L, "A", "https://media.example/hidden"))),
+            optionSnapshot.copy(sourceOptions = List(PlayerRemoteLimits.MAX_SOURCE_OPTIONS + 1) {
+                PlayerOption((it + 1).toLong(), "S$it")
+            }),
+        )) {
+            assertThrowsWireFormat { WireCodec.playerSnapshotEnvelope(bad, 1L) }
+        }
+        for (bad in listOf(
+            optionCommand.copy(id = ""),
+            optionCommand.copy(playerGen = "bad gen"),
+            optionCommand.copy(optionId = 0L),
+        )) {
+            assertThrowsWireFormat { WireCodec.playerOptionCommandEnvelope(bad, 1L) }
+        }
+    }
+
     @Test
     fun commands_accept_missing_or_out_of_range_args_and_refuse_only_bad_opaque_ids() {
         for (accepted in listOf(
@@ -147,4 +197,116 @@ class PlayerRemoteWireTest {
             return error
         }
     }
+    @Test
+    fun display_label_sanitizer_handles_null_blank_controls_unicode_long_and_urls() {
+        assertEquals(null, PlayerRemoteText.cleanLabel(null))
+        assertEquals(null, PlayerRemoteText.cleanLabel("   \n\t  "))
+        assertEquals("a b", PlayerRemoteText.cleanLabel("a\u0000b"))
+        assertEquals(null, PlayerRemoteText.cleanLabel("https://media.example/source"))
+        assertEquals(null, PlayerRemoteText.cleanLabel("www.example.com/show"))
+        val long = PlayerRemoteText.cleanLabel("x".repeat(400), 128)
+        assertTrue(long != null && long.toByteArray(Charsets.UTF_8).size <= 128)
+        val unicode = PlayerRemoteText.cleanLabel("日本語 タイトル", 128)
+        assertEquals("日本語 タイトル", unicode)
+    }
+
+
+    private fun longLabel(prefix: String, index: Int): String =
+        (prefix + index + " " + "x".repeat(128)).take(128)
+
+    private fun validArtwork(): String = "/9j/" + "A".repeat(7_996)
+
+    private fun bodyUtf8Size(envelope: WireEnvelope): Int =
+        Json.encodeToString(JsonElement.serializer(), envelope.body).toByteArray(Charsets.UTF_8).size
+
+    @Test
+    fun snapshot_fit_drops_artwork_before_options_and_stays_within_old_12k_cap() {
+        val sources = List(16) { i -> PlayerOption(100L + i, longLabel("Source", i)) }
+        val subtitles = List(24) { i ->
+            PlayerOption(200L + i, if (i == 0) "Off" else longLabel("Subtitle", i))
+        }
+        val original = snapshot.copy(
+            artworkBase64 = validArtwork(),
+            sourceOptions = sources,
+            selectedSourceId = 105L,
+            subtitleOptions = subtitles,
+            selectedSubtitleId = 210L,
+        )
+        assertEquals(12_000, PlayerRemoteLimits.MAX_SNAPSHOT_BODY_UTF8_BYTES)
+        val encoded = WireCodec.encode(WireCodec.playerSnapshotEnvelope(original, 1L))
+        val decoded = WireCodec.decode(encoded) as WireMessage.Known
+        val payload = decoded.payload as PlayerSnapshot
+        junit.framework.TestCase.assertTrue(bodyUtf8Size(decoded.envelope) <= 12_000)
+        assertEquals(null, payload.artworkBase64)
+        // Options were not touched because dropping optional artwork was sufficient.
+        assertEquals(sources, payload.sourceOptions)
+        assertEquals(subtitles, payload.subtitleOptions)
+        assertEquals(105L, payload.selectedSourceId)
+        assertEquals(210L, payload.selectedSubtitleId)
+    }
+
+    @Test
+    fun snapshot_fit_max_options_long_labels_art_preserves_selected_and_off_auto() {
+        val sources = List(16) { i ->
+            PlayerOption(
+                100L + i,
+                longLabel("Source", i),
+                if (i == 0 || i == 7) null else "x".repeat(64),
+            )
+        }
+        val subtitles = List(24) { i ->
+            PlayerOption(
+                200L + i,
+                if (i == 0) "Off" else longLabel("Subtitle", i),
+                if (i == 0 || i == 15) null else "y".repeat(64),
+            )
+        }
+        val audio = List(8) { i ->
+            PlayerOption(
+                300L + i,
+                longLabel("Audio", i),
+                if (i == 0 || i == 4) null else "z".repeat(64),
+            )
+        }
+        val quality = List(8) { i ->
+            PlayerOption(
+                400L + i,
+                if (i == 0) "Auto" else longLabel("Quality", i),
+                if (i == 0 || i == 5) null else "w".repeat(64),
+            )
+        }
+        val original = snapshot.copy(
+            artworkBase64 = validArtwork(),
+            sourceOptions = sources,
+            selectedSourceId = 107L,
+            subtitleOptions = subtitles,
+            selectedSubtitleId = 215L,
+            audioOptions = audio,
+            selectedAudioId = 304L,
+            qualityOptions = quality,
+            selectedQualityId = 405L,
+        )
+        val encoded = WireCodec.encode(WireCodec.playerSnapshotEnvelope(original, 1L))
+        val decoded = WireCodec.decode(encoded) as WireMessage.Known
+        val payload = decoded.payload as PlayerSnapshot
+        junit.framework.TestCase.assertTrue(bodyUtf8Size(decoded.envelope) <= 12_000)
+        assertEquals(null, payload.artworkBase64)
+        assertEquals(107L, payload.selectedSourceId)
+        assertEquals(215L, payload.selectedSubtitleId)
+        assertEquals(304L, payload.selectedAudioId)
+        assertEquals(405L, payload.selectedQualityId)
+        assertTrue(payload.sourceOptions.any { it.id == 107L })
+        assertTrue(payload.subtitleOptions.any { it.id == 200L && it.label == "Off" })
+        assertTrue(payload.subtitleOptions.any { it.id == 215L })
+        assertTrue(payload.audioOptions.any { it.id == 304L })
+        assertTrue(payload.qualityOptions.any { it.id == 400L && it.label == "Auto" })
+        assertTrue(payload.qualityOptions.any { it.id == 405L })
+        assertTrue(
+            payload.sourceOptions.size < 16 ||
+                payload.subtitleOptions.size < 24 ||
+                payload.audioOptions.size < 8 ||
+                payload.qualityOptions.size < 8,
+        )
+    }
+
 }

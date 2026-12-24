@@ -222,6 +222,12 @@ class GeneratorPlayer : FullScreenPlayer() {
         return Triple(title, episode, ep?.id ?: 0)
     }
     internal fun remotePoster() = com.lagradost.cloudstream3.tvlink.player.PlayerArtwork.metadata(currentMeta, viewModel.state.generatorState?.response)
+    internal fun remoteLinkState(): Pair<List<Pair<VideoLink, Boolean>>, VideoLink?> =
+        viewModel.state.sortLinks(currentQualityProfile).map { it.link to it.shouldUseLink } to currentSelectedLink
+    internal fun remoteLoadLink(link: VideoLink) = loadLink(link, true)
+    internal fun remoteSubtitleState(): Pair<Set<SubtitleData>, SubtitleData?> =
+        viewModel.state.subtitles to (currentSelectedSubtitles ?: player.getCurrentPreferredSubtitle())
+    internal fun remoteSelectSubtitle(subtitle: SubtitleData?): Boolean = setSubtitles(subtitle, false)
     // endregion
 
     private fun setSubtitles(subtitle: SubtitleData?, userInitiated: Boolean): Boolean {

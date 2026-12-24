@@ -1,11 +1,13 @@
 package com.lagradost.cloudstream3.tvlink.player
 
 import com.lagradost.cloudstream3.lanlink.remote.OutgoingPlayerCommand
+import com.lagradost.cloudstream3.lanlink.remote.OutgoingPlayerOptionCommand
 import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteConfirmation
 import com.lagradost.cloudstream3.lanlink.remote.PhonePlayerRemote
 import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteSession
 import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteView
 import com.lagradost.cloudstream3.lanlink.wire.PlayerAction
+import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionGroup
 import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
 import com.lagradost.cloudstream3.tvlink.TvLinkPhoneTarget
 import java.util.UUID
@@ -42,6 +44,7 @@ internal class TvLinkPlayerController(
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val newId: () -> String = { UUID.randomUUID().toString() },
     private val sendCommand: suspend (OutgoingPlayerCommand) -> Boolean,
+    private val sendOptionCommand: suspend (OutgoingPlayerOptionCommand) -> Boolean = { false },
     private val log: (String) -> Unit = {},
 ) : PhonePlayerObserver {
     private val lock = Any()
@@ -121,6 +124,24 @@ internal class TvLinkPlayerController(
                     "click_to_sent_ms=${boundedMs(doneAtMs - clickAtMs)} " +
                     "result=${if (ok) "ok" else "failed"}",
             )
+        }
+    }
+
+    fun selectOption(group: PlayerOptionGroup, optionId: Long) {
+        val outgoing = synchronized(lock) {
+            val next = model.issueOptionCommand(group, optionId, nowMs()) ?: return
+            publishLocked()
+            next
+        }
+        scope.launch {
+            val ok = try {
+                sendOptionCommand(outgoing)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
+                false
+            }
+            if (!ok) log("player-option group=${outgoing.command.group.name} send=failed")
         }
     }
 

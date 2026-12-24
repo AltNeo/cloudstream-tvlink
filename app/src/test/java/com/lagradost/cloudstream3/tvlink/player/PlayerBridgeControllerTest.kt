@@ -2,6 +2,9 @@ package com.lagradost.cloudstream3.tvlink.player
 
 import com.lagradost.cloudstream3.lanlink.wire.PlayerAction
 import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerOption
+import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionGroup
 import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -22,6 +25,9 @@ class PlayerBridgeControllerTest {
         var executeResult = true
         var onExecute: ((PlayerCommand) -> Unit)? = null
         val executed = ArrayList<PlayerCommand>()
+        val executedOptions = ArrayList<PlayerOptionCommand>()
+        var optionResult = true
+        var optionLabel = "Source A"
         var executes = 0
 
         override fun displayKey(): String = key
@@ -38,12 +44,19 @@ class PlayerBridgeControllerTest {
                 episodeLabel = episode,
                 tvName = tvName,
                 capabilities = listOf("playPause", "seek"),
+                sourceOptions = listOf(PlayerOption(11L, optionLabel)),
+                selectedSourceId = 11L,
             )
 
         override fun executePlayerCommand(command: PlayerCommand): Boolean {
             executed += command
             onExecute?.invoke(command)
             return executeResult
+        }
+
+        override fun executePlayerOptionCommand(command: PlayerOptionCommand): Boolean {
+            executedOptions += command
+            return optionResult
         }
     }
 
@@ -142,6 +155,34 @@ class PlayerBridgeControllerTest {
         assertTrue(text.contains("action=pause result=ok"))
     }
 
+
+
+    @Test
+    fun option_command_auth_generation_duplicate_and_snapshot_state_change() {
+        val source = FakeSource()
+        val controller = PlayerBridgeController(newId = ids("gen-1", "gen-2"), log = {})
+        controller.attach(source, "Living Room TV")
+        val option = PlayerOptionCommand("opt-1", "gen-1", PlayerOptionGroup.source, 11L)
+        assertFalse(controller.executeOptionCommand(option) { false })
+        assertTrue(source.executedOptions.isEmpty())
+        assertTrue(controller.executeOptionCommand(option) { true })
+        assertEquals(listOf(option), source.executedOptions)
+        assertFalse(controller.executeOptionCommand(option) { true })
+        assertEquals(1, source.executedOptions.size)
+        assertFalse(controller.executeOptionCommand(option.copy(id = "opt-old", playerGen = "gen-0")) { true })
+        assertFalse(controller.executeOptionCommand(option.copy(id = "opt-bad", optionId = 0L)) { true })
+
+        // New generation invalidates old option command immediately before gate.
+        source.key = "ep-2|Show|E2"
+        assertFalse(controller.executeOptionCommand(option.copy(id = "opt-stale", playerGen = "gen-1")) { true })
+        assertTrue(controller.executeOptionCommand(option.copy(id = "opt-new", playerGen = "gen-2")) { true })
+
+        // Option label/selected change counts as state for the next heartbeat sample.
+        source.optionLabel = "Source B"
+        val changed = controller.sample()
+        assertNotNull(changed)
+        assertEquals("Source B", changed!!.sourceOptions.single().label)
+    }
 
     @Test
     fun execute_command_refreshes_generation_before_gate_after_reload_key_change() {

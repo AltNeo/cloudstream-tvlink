@@ -3,6 +3,7 @@ package com.lagradost.cloudstream3.tvlink.player
 import com.lagradost.cloudstream3.lanlink.remote.TvPlayerCommandDecision
 import com.lagradost.cloudstream3.lanlink.remote.TvPlayerCommandGate
 import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteLimits
 import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteText
 import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteValidation
@@ -22,6 +23,7 @@ internal interface PlayerRemoteSource {
     fun displayKey(): String
     fun buildSnapshot(playerGen: String, seq: Long, tvName: String): PlayerSnapshot
     fun executePlayerCommand(command: PlayerCommand): Boolean
+    fun executePlayerOptionCommand(command: PlayerOptionCommand): Boolean = false
     fun posterMetadata(): PlayerArtwork.Metadata? = null
 }
 
@@ -177,6 +179,43 @@ internal class PlayerBridgeController(
         return ok
     }
 
+    /** Executes an already-decoded B option command after the caller's live grant check. */
+    fun executeOptionCommand(command: PlayerOptionCommand, authorized: () -> Boolean): Boolean {
+        if (!authorized()) {
+            log("player-option drop reason=unauthorized")
+            return false
+        }
+        refreshGeneration()
+        try {
+            PlayerRemoteValidation.validateOptionCommand(command)
+        } catch (_: IllegalArgumentException) {
+            log("player-option drop reason=invalid")
+            return false
+        }
+        val decision = commandGate.decide(generation, command.id, command.playerGen)
+        if (decision != TvPlayerCommandDecision.ACCEPTED) {
+            val reason = when (decision) {
+                TvPlayerCommandDecision.STALE_GENERATION -> "stale_generation"
+                TvPlayerCommandDecision.DUPLICATE_ID -> "duplicate_id"
+                TvPlayerCommandDecision.ACCEPTED -> "accepted"
+            }
+            log("player-option drop reason=$reason")
+            return false
+        }
+        val src = source
+        if (src == null || generation == null) {
+            log("player-option drop reason=no_player")
+            return false
+        }
+        val ok = try {
+            src.executePlayerOptionCommand(command)
+        } catch (_: Throwable) {
+            false
+        }
+        log("player-option group=${command.group.name} result=${if (ok) "ok" else "failed"}")
+        return ok
+    }
+
     private fun rotateGeneration(src: PlayerRemoteSource, key: String): PlayerSnapshot {
         val nextGen = newId()
         generation = nextGen
@@ -198,5 +237,13 @@ internal class PlayerBridgeController(
             a.episodeLabel == b.episodeLabel &&
             a.tvName == b.tvName &&
             a.capabilities == b.capabilities &&
-            a.artworkBase64 == b.artworkBase64
+            a.artworkBase64 == b.artworkBase64 &&
+            a.sourceOptions == b.sourceOptions &&
+            a.selectedSourceId == b.selectedSourceId &&
+            a.subtitleOptions == b.subtitleOptions &&
+            a.selectedSubtitleId == b.selectedSubtitleId &&
+            a.audioOptions == b.audioOptions &&
+            a.selectedAudioId == b.selectedAudioId &&
+            a.qualityOptions == b.qualityOptions &&
+            a.selectedQualityId == b.selectedQualityId
 }

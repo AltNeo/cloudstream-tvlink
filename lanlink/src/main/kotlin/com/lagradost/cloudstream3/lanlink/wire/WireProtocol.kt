@@ -72,6 +72,7 @@ enum class WireField {
     id,
     action,
     arg,
+    optionId,
     envelope,
     body,
 }
@@ -138,6 +139,10 @@ object WireCodec {
             decodeBody(PlayerCommand.serializer(), body, "PlayerCommand")
                 .also(PlayerRemoteValidation::validateCommand)
         },
+        "PlayerOptionCommand" to { body ->
+            decodeBody(PlayerOptionCommand.serializer(), body, "PlayerOptionCommand")
+                .also(PlayerRemoteValidation::validateOptionCommand)
+        },
         "ContinueWatchingRequest" to { body ->
             decodeBody(ContinueWatchingRequest.serializer(), body, "ContinueWatchingRequest")
                 .also(ContinueWatchingValidation::validateRequest)
@@ -194,12 +199,96 @@ object WireCodec {
 
     fun playerSnapshotEnvelope(value: PlayerSnapshot, sequence: Long): WireEnvelope {
         PlayerRemoteValidation.validateSnapshot(value)
-        return envelope("PlayerSnapshot", sequence, PlayerSnapshot.serializer(), value)
+        val fitted = fitPlayerSnapshot(value)
+        return envelope("PlayerSnapshot", sequence, PlayerSnapshot.serializer(), fitted)
+    }
+
+    /**
+     * Keeps snapshots within the deployed old-build 12k body cap. Optional artwork is trimmed
+     * first, then option tails; the selected options and leading Off/Auto rows are preserved.
+     */
+    private fun fitPlayerSnapshot(value: PlayerSnapshot): PlayerSnapshot {
+        val limit = PlayerRemoteLimits.MAX_SNAPSHOT_BODY_UTF8_BYTES
+        if (snapshotBodySize(value) <= limit) return value
+        var current = if (value.artworkBase64 != null) value.copy(artworkBase64 = null) else value
+        if (snapshotBodySize(current) <= limit) return current
+
+        val groups = arrayOf(
+            PlayerOptionGroup.source to ArrayList(current.sourceOptions),
+            PlayerOptionGroup.subtitles to ArrayList(current.subtitleOptions),
+            PlayerOptionGroup.audio to ArrayList(current.audioOptions),
+            PlayerOptionGroup.quality to ArrayList(current.qualityOptions),
+        )
+        val selected = arrayOf<Long?>(
+            current.selectedSourceId,
+            current.selectedSubtitleId,
+            current.selectedAudioId,
+            current.selectedQualityId,
+        )
+        while (snapshotBodySize(current) > limit) {
+            var target = -1
+            var targetSize = 0
+            for (index in groups.indices) {
+                val options = groups[index].second
+                if (options.size > targetSize && hasRemovableTail(groups[index].first, options, selected[index])) {
+                    target = index
+                    targetSize = options.size
+                }
+            }
+            if (target < 0) break
+            removeLastRemovable(groups[target].first, groups[target].second, selected[target])
+            current = current.copy(
+                sourceOptions = groups[0].second.toList(),
+                subtitleOptions = groups[1].second.toList(),
+                audioOptions = groups[2].second.toList(),
+                qualityOptions = groups[3].second.toList(),
+            )
+        }
+        return current
+    }
+
+    private fun snapshotBodySize(snapshot: PlayerSnapshot): Int {
+        val body = json.encodeToJsonElement(PlayerSnapshot.serializer(), snapshot)
+        return utf8Size(json.encodeToString(JsonElement.serializer(), body))
+    }
+
+    private fun isMandatoryOption(
+        group: PlayerOptionGroup,
+        index: Int,
+        option: PlayerOption,
+        selectedId: Long?,
+    ): Boolean =
+        index == 0 || option.id == selectedId ||
+            (group == PlayerOptionGroup.subtitles && option.label == "Off") ||
+            (group == PlayerOptionGroup.quality && option.label == "Auto")
+
+    private fun hasRemovableTail(
+        group: PlayerOptionGroup,
+        options: List<PlayerOption>,
+        selectedId: Long?,
+    ): Boolean = (options.lastIndex downTo 1).any { !isMandatoryOption(group, it, options[it], selectedId) }
+
+    private fun removeLastRemovable(
+        group: PlayerOptionGroup,
+        options: MutableList<PlayerOption>,
+        selectedId: Long?,
+    ) {
+        for (index in options.lastIndex downTo 1) {
+            if (!isMandatoryOption(group, index, options[index], selectedId)) {
+                options.removeAt(index)
+                return
+            }
+        }
     }
 
     fun playerCommandEnvelope(value: PlayerCommand, sequence: Long): WireEnvelope {
         PlayerRemoteValidation.validateCommand(value)
         return envelope("PlayerCommand", sequence, PlayerCommand.serializer(), value)
+    }
+
+    fun playerOptionCommandEnvelope(value: PlayerOptionCommand, sequence: Long): WireEnvelope {
+        PlayerRemoteValidation.validateOptionCommand(value)
+        return envelope("PlayerOptionCommand", sequence, PlayerOptionCommand.serializer(), value)
     }
 
     fun continueWatchingRequestEnvelope(value: ContinueWatchingRequest, sequence: Long): WireEnvelope {
@@ -290,7 +379,7 @@ object WireCodec {
         val bodyLimit = when (envelope.t) {
             "Handoff" -> HandoffLimits.MAX_HANDOFF_BODY_UTF8_BYTES
             "PlayerSnapshot" -> PlayerRemoteLimits.MAX_SNAPSHOT_BODY_UTF8_BYTES
-            "PlayerCommand" -> PlayerRemoteLimits.MAX_COMMAND_BODY_UTF8_BYTES
+            "PlayerCommand", "PlayerOptionCommand" -> PlayerRemoteLimits.MAX_COMMAND_BODY_UTF8_BYTES
             "ContinueWatchingRequest" -> ContinueWatchingLimits.MAX_REQUEST_BODY_UTF8_BYTES
             "ContinueWatchingCancel", "ContinueWatchingResult" -> ContinueWatchingLimits.MAX_CONTROL_BODY_UTF8_BYTES
             else -> null
