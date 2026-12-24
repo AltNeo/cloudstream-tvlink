@@ -101,6 +101,14 @@ object WireCodec {
             decodeBody(ProfileBindingDecision.serializer(), body, "ProfileBindingDecision")
                 .also(HandoffWireRules::validateDecision)
         },
+        "PlayerSnapshot" to { body ->
+            decodeBody(PlayerSnapshot.serializer(), body, "PlayerSnapshot")
+                .also(PlayerRemoteValidation::validateSnapshot)
+        },
+        "PlayerCommand" to { body ->
+            decodeBody(PlayerCommand.serializer(), body, "PlayerCommand")
+                .also(PlayerRemoteValidation::validateCommand)
+        },
     )
 
     fun helloEnvelope(value: Hello, sequence: Long): WireEnvelope {
@@ -141,6 +149,16 @@ object WireCodec {
     fun profileBindingDecisionEnvelope(value: ProfileBindingDecision, sequence: Long): WireEnvelope {
         HandoffWireRules.validateDecision(value)
         return envelope("ProfileBindingDecision", sequence, ProfileBindingDecision.serializer(), value)
+    }
+
+    fun playerSnapshotEnvelope(value: PlayerSnapshot, sequence: Long): WireEnvelope {
+        PlayerRemoteValidation.validateSnapshot(value)
+        return envelope("PlayerSnapshot", sequence, PlayerSnapshot.serializer(), value)
+    }
+
+    fun playerCommandEnvelope(value: PlayerCommand, sequence: Long): WireEnvelope {
+        PlayerRemoteValidation.validateCommand(value)
+        return envelope("PlayerCommand", sequence, PlayerCommand.serializer(), value)
     }
 
     fun encode(envelope: WireEnvelope): String {
@@ -213,16 +231,23 @@ object WireCodec {
         if (envelope.t in STRICT_RE_TYPES) {
             envelope.re?.let { HandoffValidation.validateOpaqueId("WireEnvelope.re", it) }
         }
-        if (envelope.t == "Handoff") {
+        val bodyLimit = when (envelope.t) {
+            "Handoff" -> HandoffLimits.MAX_HANDOFF_BODY_UTF8_BYTES
+            "PlayerSnapshot" -> PlayerRemoteLimits.MAX_SNAPSHOT_BODY_UTF8_BYTES
+            "PlayerCommand" -> PlayerRemoteLimits.MAX_COMMAND_BODY_UTF8_BYTES
+            else -> null
+        }
+        if (bodyLimit != null) {
             val bodySize = try {
                 utf8Size(json.encodeToString(JsonElement.serializer(), envelope.body))
             } catch (error: SerializationException) {
-                throw WireFormatException("invalid Handoff body")
+                throw WireFormatException("invalid ${envelope.t} body")
             } catch (error: IllegalArgumentException) {
-                throw WireFormatException("invalid Handoff body")
+                throw WireFormatException("invalid ${envelope.t} body")
             }
-            if (bodySize > MAX_HANDOFF_BODY_UTF8_BYTES) {
-                throw WireFormatException("Handoff body exceeds 60000 bytes")
+            if (bodySize > bodyLimit) {
+                val limitText = if (envelope.t == "Handoff") "60000" else bodyLimit.toString()
+                throw WireFormatException("${envelope.t} body exceeds $limitText bytes")
             }
         }
     }

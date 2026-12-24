@@ -211,7 +211,17 @@ class GeneratorPlayer : FullScreenPlayer() {
             }
 
     // region TvLink
-    internal val remotePort: PlayerRemotePort = PlayerRemotePort()
+    internal val remotePort: PlayerRemotePort = PlayerRemotePort(this)
+
+    internal fun remoteDisplay(): Triple<String, String?, Int> {
+        val ep = currentMeta as? ResultEpisode
+        val title = viewModel.state.generatorState?.response?.name ?: ep?.headerName.orEmpty()
+        val episode = ep?.takeIf { !it.tvType.isMovieType() }?.let {
+            listOfNotNull(it.season?.let { s -> "S$s" }, "E${it.episode}").joinToString(" ")
+        }
+        return Triple(title, episode, ep?.id ?: 0)
+    }
+    internal fun remotePoster() = com.lagradost.cloudstream3.tvlink.player.PlayerArtwork.metadata(currentMeta, viewModel.state.generatorState?.response)
     // endregion
 
     private fun setSubtitles(subtitle: SubtitleData?, userInitiated: Boolean): Boolean {

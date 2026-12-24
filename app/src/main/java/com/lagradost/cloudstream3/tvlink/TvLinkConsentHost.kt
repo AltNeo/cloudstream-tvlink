@@ -4,6 +4,8 @@ import com.lagradost.cloudstream3.lanlink.wire.Handoff
 import com.lagradost.cloudstream3.lanlink.wire.HandoffReason
 import com.lagradost.cloudstream3.lanlink.wire.HandoffState
 import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
+import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingOffer
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingQuote
@@ -152,6 +154,9 @@ internal class TvLinkReceiverSessionPort(
     },
     private val hostKindProvider: (ReceiverSessionTransport) -> TvHostKind? = { null },
     private val resumePositionWriter: TvResumePositionWriter = TvResumePositionWriter(),
+    private val onPlayerSessionOpened: (ReceiverSessionTransport) -> Unit = {},
+    private val onPlayerSessionClosed: (ReceiverSessionTransport) -> Unit = {},
+    private val onPlayerCommand: (ReceiverSessionTransport, PlayerCommand) -> Unit = { _, _ -> },
 ) : ReceiverSessionPort, AutoCloseable {
     private val core = HandoffActorCore("tv")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -268,10 +273,20 @@ internal class TvLinkReceiverSessionPort(
     }
 
     override fun onSessionOpened(session: ReceiverSessionTransport) {
+        try {
+            onPlayerSessionOpened(session)
+        } catch (error: Throwable) {
+            TvLinkFailureLog.log("player-session-open", error)
+        }
         submit { refreshContext(session); publishProjection() }
     }
 
     override fun onSessionClosed(session: ReceiverSessionTransport) {
+        try {
+            onPlayerSessionClosed(session)
+        } catch (error: Throwable) {
+            TvLinkFailureLog.log("player-session-close", error)
+        }
         submit {
             val origin = sessionOrigin(session) ?: return@submit
             core.closeSession(origin)
@@ -286,6 +301,19 @@ internal class TvLinkReceiverSessionPort(
     }
 
     override fun onPayload(session: ReceiverSessionTransport, payload: Any): Boolean {
+        if (payload is PlayerCommand) {
+            if (!session.isLive() || !session.authorizeControl()) {
+                TvLinkLog.log("player-command drop reason=unauthorized")
+                return true
+            }
+            try {
+                onPlayerCommand(session, payload)
+            } catch (error: Throwable) {
+                TvLinkFailureLog.log("player-command", error)
+            }
+            return true
+        }
+        if (payload is PlayerSnapshot) return true
         submit {
             val origin = register(session)
             val owner = currentActiveOrigin()

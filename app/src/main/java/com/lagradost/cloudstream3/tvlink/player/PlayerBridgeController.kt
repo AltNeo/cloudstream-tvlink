@@ -1,0 +1,202 @@
+package com.lagradost.cloudstream3.tvlink.player
+
+import com.lagradost.cloudstream3.lanlink.remote.TvPlayerCommandDecision
+import com.lagradost.cloudstream3.lanlink.remote.TvPlayerCommandGate
+import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteLimits
+import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteText
+import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteValidation
+import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
+import java.util.UUID
+
+/** Stable per-player identity key; playerIdentity distinguishes same-episode reloads/source swaps. */
+internal fun playerGenerationKey(
+    itemId: Int,
+    title: String,
+    episode: String?,
+    playerIdentity: Int,
+): String = "$itemId|$title|${episode.orEmpty()}|$playerIdentity"
+
+/** Read/command seam implemented by the H4 remotePort; only accessed on the main thread. */
+internal interface PlayerRemoteSource {
+    fun displayKey(): String
+    fun buildSnapshot(playerGen: String, seq: Long, tvName: String): PlayerSnapshot
+    fun executePlayerCommand(command: PlayerCommand): Boolean
+    fun posterMetadata(): PlayerArtwork.Metadata? = null
+}
+
+/**
+ * Pure TV-side snapshot and command controller. Generation changes invalidate old commands;
+ * snapshots are emitted on attach/change while playing samples are produced every tick.
+ */
+internal class PlayerBridgeController(
+    private val newId: () -> String = { UUID.randomUUID().toString() },
+    private val log: (String) -> Unit = {},
+) {
+    private val commandGate = TvPlayerCommandGate()
+    private var source: PlayerRemoteSource? = null
+    private var tvName: String = "TV"
+    private var generation: String? = null
+    private var seq: Long = 0L
+    private var lastDisplayKey: String? = null
+    private var lastSnapshot: PlayerSnapshot? = null
+
+    fun attach(newSource: PlayerRemoteSource, tvName: String): PlayerSnapshot {
+        val cleanedTvName = PlayerRemoteText.cleanLabel(
+            tvName,
+            PlayerRemoteLimits.MAX_TV_NAME_UTF8_BYTES,
+        ) ?: "TV"
+        val nextGen = newId()
+        source = newSource
+        this.tvName = cleanedTvName
+        generation = nextGen
+        seq = 0L
+        lastDisplayKey = newSource.displayKey()
+        commandGate.observeGeneration(nextGen)
+        val snapshot = newSource.buildSnapshot(nextGen, seq, cleanedTvName)
+        lastSnapshot = snapshot
+        return snapshot
+    }
+
+    fun detach(oldSource: PlayerRemoteSource): PlayerSnapshot? {
+        if (source !== oldSource) return null
+        val gen = generation ?: return null
+        seq += 1L
+        val inactive = PlayerSnapshot(
+            playerGen = gen,
+            seq = seq,
+            active = false,
+            playing = false,
+            buffering = false,
+            positionMs = 0L,
+            durationMs = 0L,
+            title = null,
+            episodeLabel = null,
+            tvName = lastSnapshot?.tvName ?: tvName,
+            capabilities = emptyList(),
+        )
+        lastSnapshot = inactive
+        source = null
+        generation = null
+        lastDisplayKey = null
+        commandGate.observeGeneration(null)
+        return inactive
+    }
+
+    /** Rotates the generation immediately if the source/episode/player identity changed. */
+    fun refreshGeneration(): PlayerSnapshot? {
+        val src = source ?: return null
+        val key = src.displayKey()
+        if (key == lastDisplayKey) return null
+        return rotateGeneration(src, key)
+    }
+
+    /** Returns a fresh snapshot when state changed or while playing; null when idle and unchanged. */
+    fun sample(): PlayerSnapshot? {
+        val src = source ?: return null
+        val gen = generation ?: return null
+        val key = src.displayKey()
+        if (key != lastDisplayKey) {
+            return rotateGeneration(src, key)
+        }
+        val previous = lastSnapshot
+        val candidate = src.buildSnapshot(gen, seq, tvName)
+        val changed = previous == null || !sameState(previous, candidate)
+        if (!changed && !candidate.playing) return null
+        seq += 1L
+        val next = candidate.copy(seq = seq)
+        lastSnapshot = next
+        return next
+    }
+
+    /** Snapshot for session attach (or forced refresh); null when no player is attached. */
+    fun forceSnapshot(): PlayerSnapshot? {
+        val src = source ?: return null
+        val gen = generation ?: return null
+        val key = src.displayKey()
+        if (key != lastDisplayKey) {
+            return rotateGeneration(src, key)
+        }
+        seq += 1L
+        val next = src.buildSnapshot(gen, seq, tvName)
+        lastSnapshot = next
+        return next
+    }
+
+    /** Inactive snapshot with a fresh random generation, sent when a session attaches without a player. */
+    fun idleSnapshot(): PlayerSnapshot = PlayerSnapshot(
+        playerGen = newId(),
+        seq = 0L,
+        active = false,
+        playing = false,
+        buffering = false,
+        positionMs = 0L,
+        durationMs = 0L,
+        title = null,
+        episodeLabel = null,
+        tvName = tvName,
+        capabilities = emptyList(),
+    )
+
+    /** Executes an already-decoded command after the caller's live grant check. */
+    fun executeCommand(command: PlayerCommand, authorized: () -> Boolean): Boolean {
+        if (!authorized()) {
+            log("player-command drop reason=unauthorized")
+            return false
+        }
+        // Refresh/rotate before the gate so an episode/reload/source change cannot be acted on
+        // with the old generation even before the next periodic sample.
+        refreshGeneration()
+        try {
+            PlayerRemoteValidation.validateCommand(command)
+        } catch (_: IllegalArgumentException) {
+            log("player-command drop reason=invalid")
+            return false
+        }
+        val decision = commandGate.decide(generation, command)
+        if (decision != TvPlayerCommandDecision.ACCEPTED) {
+            val reason = when (decision) {
+                TvPlayerCommandDecision.STALE_GENERATION -> "stale_generation"
+                TvPlayerCommandDecision.DUPLICATE_ID -> "duplicate_id"
+                TvPlayerCommandDecision.ACCEPTED -> "accepted"
+            }
+            log("player-command drop reason=$reason")
+            return false
+        }
+        val src = source
+        if (src == null || generation == null) {
+            log("player-command drop reason=no_player")
+            return false
+        }
+        val ok = try {
+            src.executePlayerCommand(command)
+        } catch (_: Throwable) {
+            false
+        }
+        log("player-command action=${command.action.name} result=${if (ok) "ok" else "failed"}")
+        return ok
+    }
+
+    private fun rotateGeneration(src: PlayerRemoteSource, key: String): PlayerSnapshot {
+        val nextGen = newId()
+        generation = nextGen
+        seq = 0L
+        lastDisplayKey = key
+        commandGate.observeGeneration(nextGen)
+        val snapshot = src.buildSnapshot(nextGen, seq, tvName)
+        lastSnapshot = snapshot
+        return snapshot
+    }
+
+    private fun sameState(a: PlayerSnapshot, b: PlayerSnapshot): Boolean =
+        a.active == b.active &&
+            a.playing == b.playing &&
+            a.buffering == b.buffering &&
+            a.positionMs == b.positionMs &&
+            a.durationMs == b.durationMs &&
+            a.title == b.title &&
+            a.episodeLabel == b.episodeLabel &&
+            a.tvName == b.tvName &&
+            a.capabilities == b.capabilities &&
+            a.artworkBase64 == b.artworkBase64
+}

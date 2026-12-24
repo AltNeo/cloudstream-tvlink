@@ -395,6 +395,16 @@ internal class TvLinkReceiverRuntime(
                         dispatched && allowed
                     }
                 },
+                authorizeControlCheck = {
+                    val pinnedControl = state.peer(peerId)?.grants?.contains("control") == true
+                    if (!pinnedControl) {
+                        false
+                    } else {
+                        var allowed = false
+                        val dispatched = dispatchGate.dispatch(liveSession) { allowed = true }
+                        dispatched && allowed
+                    }
+                },
                 closeOnFailure = { closeLiveSession(entry) },
             )
             entry.adapter = adapter

@@ -1,0 +1,133 @@
+package com.lagradost.cloudstream3.tvlink.player
+
+import com.lagradost.cloudstream3.lanlink.remote.OutgoingPlayerCommand
+import com.lagradost.cloudstream3.lanlink.remote.PhonePlayerRemote
+import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteSession
+import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteView
+import com.lagradost.cloudstream3.lanlink.wire.PlayerAction
+import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
+import com.lagradost.cloudstream3.tvlink.TvLinkPhoneTarget
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+
+internal interface PhonePlayerObserver {
+    fun onSessionConnected(session: PlayerRemoteSession)
+    fun onSessionDisconnected(session: PlayerRemoteSession)
+    fun onSnapshot(target: PlayerRemoteSession, snapshot: PlayerSnapshot)
+}
+
+internal fun TvLinkPhoneTarget.toPlayerRemoteSession(): PlayerRemoteSession =
+    PlayerRemoteSession(
+        peerId = peerId,
+        sessionToken = sessionToken,
+        sessionGeneration = sessionGeneration,
+        tvName = displayName?.takeIf { it.isNotBlank() } ?: "TV",
+    )
+
+/**
+ * Phone-side holder around the pure [PhonePlayerRemote]: shared state for rotation, bounded
+ * off-main command sends and a lightweight ticker for pending/retention deadlines.
+ */
+internal class TvLinkPlayerController(
+    private val scope: CoroutineScope,
+    private val stateSink: MutableStateFlow<PlayerRemoteView> = MutableStateFlow(PlayerRemoteView()),
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val newId: () -> String = { UUID.randomUUID().toString() },
+    private val sendCommand: suspend (OutgoingPlayerCommand) -> Boolean,
+    private val log: (String) -> Unit = {},
+) : PhonePlayerObserver {
+    private val lock = Any()
+    private val model = PhonePlayerRemote(newId)
+    val state: StateFlow<PlayerRemoteView> = stateSink
+    private var ticker: Job? = null
+
+    fun start() {
+        synchronized(lock) {
+            if (ticker != null) return
+            ticker = scope.launch {
+                while (isActive) {
+                    delay(TICK_MS)
+                    tick()
+                }
+            }
+        }
+    }
+
+    override fun onSessionConnected(session: PlayerRemoteSession) {
+        synchronized(lock) {
+            if (model.onSessionConnected(session, nowMs())) publishLocked()
+        }
+    }
+
+    override fun onSessionDisconnected(session: PlayerRemoteSession) {
+        synchronized(lock) {
+            if (model.onSessionDisconnected(session, nowMs())) publishLocked()
+        }
+    }
+
+    override fun onSnapshot(target: PlayerRemoteSession, snapshot: PlayerSnapshot) {
+        val confirmation = synchronized(lock) {
+            val changed = model.onSnapshot(target, snapshot, nowMs())
+            if (changed) publishLocked()
+            model.takeConfirmation()
+        }
+        confirmation?.let { confirmed ->
+            log(
+                "player-latency stage=phone-confirm action=${confirmed.action.name} " +
+                    "click_to_confirm_ms=${boundedMs(confirmed.elapsedMs)}",
+            )
+        }
+    }
+
+    fun send(action: PlayerAction, arg: Long? = null) {
+        val clickAtMs = nowMs()
+        val outgoing = synchronized(lock) {
+            val next = model.issueCommand(action, arg, clickAtMs) ?: return
+            publishLocked()
+            next
+        }
+        val issuedAtMs = nowMs()
+        val clickToIssuedMs = boundedMs(issuedAtMs - clickAtMs)
+        scope.launch {
+            val ok = try {
+                sendCommand(outgoing)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
+                false
+            }
+            val doneAtMs = nowMs()
+            log(
+                "player-latency stage=phone-send action=${action.name} " +
+                    "click_to_issued_ms=$clickToIssuedMs " +
+                    "issued_to_write_ms=${boundedMs(doneAtMs - issuedAtMs)} " +
+                    "click_to_sent_ms=${boundedMs(doneAtMs - clickAtMs)} " +
+                    "result=${if (ok) "ok" else "failed"}",
+            )
+        }
+    }
+
+    private fun boundedMs(value: Long): Long = value.coerceIn(0L, MAX_REPORTED_MS)
+
+    private fun tick() {
+        synchronized(lock) {
+            if (model.tick(nowMs())) publishLocked()
+        }
+    }
+
+    private fun publishLocked() {
+        stateSink.value = model.view
+    }
+
+    private companion object {
+        const val TICK_MS = 250L
+        const val MAX_REPORTED_MS = 3_600_000L
+    }
+}

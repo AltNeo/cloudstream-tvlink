@@ -14,6 +14,8 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.lanlink.discovery.ManualEndpoint
+import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteView
+import com.lagradost.cloudstream3.lanlink.wire.PlayerAction
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.cloudstream3.ui.account.AccountSelectActivity
 import com.lagradost.cloudstream3.ui.account.AccountSelectActivity2
@@ -27,6 +29,9 @@ import com.lagradost.cloudstream3.tvlink.handoff.UpstreamHeaderCachePort
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingStore
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileSnapshot
 import com.lagradost.cloudstream3.tvlink.handoff.TvLauncher
+import com.lagradost.cloudstream3.tvlink.player.TvLinkMediaBarHost
+import com.lagradost.cloudstream3.tvlink.player.TvLinkPlayerBridge
+import com.lagradost.cloudstream3.tvlink.player.TvLinkPlayerController
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,8 +48,10 @@ internal object TvLink {
     private val stateDeferred = CompletableDeferred<ObservedTvLinkState>()
     private val phoneActionsDeferred = CompletableDeferred<TvLinkPhoneActions>()
     private val phoneStateFlow = MutableStateFlow(TvLinkPhoneState())
+    private val phonePlayerStateFlow = MutableStateFlow(PlayerRemoteView())
     private val handoffBackendDeferred = CompletableDeferred<TvLinkPhoneHandoff>()
     private var phoneRuntime: TvLinkPhoneRuntime? = null
+    private var phonePlayerController: TvLinkPlayerController? = null
     private var phoneBindingStore: ProfileBindingStore? = null
     @Volatile
     private var phoneHandoffBackend: TvLinkPhoneHandoff? = null
@@ -92,6 +99,13 @@ internal object TvLink {
 
     /** Observable immutable phone connection state for the task 3 UI. */
     val phoneState: StateFlow<TvLinkPhoneState> = phoneStateFlow
+
+    /** Shared media-bar state for the phone (survives rotation). */
+    internal val phonePlayerState: StateFlow<PlayerRemoteView> = phonePlayerStateFlow
+
+    internal fun sendPhonePlayerAction(action: PlayerAction, arg: Long? = null) {
+        phonePlayerController?.send(action, arg)
+    }
 
     internal fun isTvRole(): Boolean = runtimeRole == TvLinkUiRole.TV
 
@@ -164,6 +178,12 @@ internal object TvLink {
         }
         trackActivity(activity)
         TvLinkHandoffHost.attach(activity, role)
+        if (role == TvLinkUiRole.TV) {
+            (activity as? MainActivity)?.let { TvLinkPlayerBridge.attachHost(it) }
+        }
+        if (role == TvLinkUiRole.PHONE) {
+            (activity as? MainActivity)?.let { TvLinkMediaBarHost.attach(it) }
+        }
         if (shouldStart) initializeState(appContext)
     }
 
@@ -257,6 +277,15 @@ internal object TvLink {
                                 else -> null
                             }
                         },
+                        onPlayerSessionOpened = { session ->
+                            TvLinkPlayerBridge.onSessionOpened(session)
+                        },
+                        onPlayerSessionClosed = { session ->
+                            TvLinkPlayerBridge.onSessionClosed(session)
+                        },
+                        onPlayerCommand = { session, command ->
+                            TvLinkPlayerBridge.onCommand(session, command)
+                        },
                     ).also { port ->
                         ioScope.launch {
                             port.prompt.collect { receiverOwnedPromptFlow.value = it }
@@ -302,6 +331,21 @@ internal object TvLink {
         val bindingStore = phoneBindingStore
         TvLinkPhoneBridge.install(phone, bindingStore)
         phoneActionsDeferred.complete(phone)
+        val playerController = TvLinkPlayerController(
+            scope = mainScope,
+            stateSink = phonePlayerStateFlow,
+            sendCommand = { outgoing ->
+                phoneRuntime?.sendPlayerCommand(
+                    outgoing.command,
+                    outgoing.peerId,
+                    outgoing.sessionToken,
+                    outgoing.sessionGeneration,
+                ) ?: false
+            },
+            log = { TvLinkLog.log(it) },
+        )
+        playerController.start()
+        phonePlayerController = playerController
         if (bindingStore == null) {
             handoffBackendDeferred.completeExceptionally(
                 IllegalStateException("TV Link handoff store unavailable"),
@@ -316,6 +360,7 @@ internal object TvLink {
                 capabilities = productionProviderCapabilityLookup(),
                 scope = ioScope,
                 contextForTarget = { target -> phoneConsentContext(appContext, state, target) },
+                playerObserver = playerController,
             )
             phoneHandoffBackend = wiring.backend
             handoffBackendDeferred.complete(wiring.backend)
@@ -367,6 +412,7 @@ internal object TvLink {
                 Lifecycle.Event.ON_DESTROY -> {
                     foregroundOwner.remove(activity)
                     receiverGate.stopped(activity)
+                    (activity as? MainActivity)?.let { TvLinkPlayerBridge.detachHost(it) }
                     activities.remove(activity)
                     refreshConsentHostEligible()
                 }

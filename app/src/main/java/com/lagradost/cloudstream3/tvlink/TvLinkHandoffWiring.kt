@@ -1,5 +1,6 @@
 package com.lagradost.cloudstream3.tvlink
 
+import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
 import com.lagradost.cloudstream3.tvlink.handoff.HeaderCachePort
 import com.lagradost.cloudstream3.tvlink.handoff.HeaderCacheWriter
 import com.lagradost.cloudstream3.tvlink.handoff.PhoneResumePositionStore
@@ -11,6 +12,10 @@ import com.lagradost.cloudstream3.tvlink.handoff.TvHostKind
 import com.lagradost.cloudstream3.tvlink.handoff.TvLauncher
 import com.lagradost.cloudstream3.tvlink.handoff.TvResumePositionWriter
 import com.lagradost.cloudstream3.tvlink.handoff.TvLinkPhoneHandoff
+import com.lagradost.cloudstream3.tvlink.player.PhonePlayerObserver
+import com.lagradost.cloudstream3.tvlink.player.PlayerRuntimeSessionSync
+import com.lagradost.cloudstream3.tvlink.player.PlayerSessionCoordinator
+import com.lagradost.cloudstream3.tvlink.player.toPlayerRemoteSession
 import com.lagradost.cloudstream3.tvlink.handoff.TvTarget
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -34,6 +39,7 @@ internal fun createProductionPhoneHandoff(
     clockMillis: () -> Long = { System.nanoTime() / 1_000_000L },
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     phoneResumePositionStore: PhoneResumePositionStore = UpstreamPhoneResumePositionStore,
+    playerObserver: PhonePlayerObserver? = null,
 ): ProductionPhoneHandoffWiring {
     val adapter = PhoneLiveHandoffAdapter(runtime) { target -> contextForTarget(target) }
     val backend = TvLinkPhoneHandoff(
@@ -50,14 +56,21 @@ internal fun createProductionPhoneHandoff(
     )
     TvLinkPhoneBridge.installHandoff(backend)
     scope.coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { backend.close() }
+    val playerSessions = PlayerSessionCoordinator(playerObserver, log = { TvLinkLog.log(it) })
+    val playerSync = PlayerRuntimeSessionSync(playerSessions) { runtime.targets.value }
     // All session/lifecycle/profile/target transitions are actor events; no timers outside actor.
     scope.launch {
         runtime.incoming.collect { event ->
+            val message = event.message
+            if (message is TvLinkPhoneInbound.PlayerSnapshot) {
+                playerSync.onSnapshot(event.target, message.snapshot)
+                return@collect
+            }
             val context = contextForTarget(event.target)
             if (context == null) {
                 backend.onSessionDisconnected()
             } else {
-                backend.deliverMessage(event.message, context)
+                backend.deliverMessage(message, context)
             }
         }
     }
@@ -69,6 +82,9 @@ internal fun createProductionPhoneHandoff(
     }
     scope.launch {
         runtime.targets.collect { live ->
+            // Re-read runtime.targets.value inside: a stale captured emission (especially an old
+            // null) must not disconnect a newer live session.
+            playerSync.onTargetsEmitted(live)
             val liveByPeer = live.associateBy { it.peerId }
             val targets = state.peers().map { peer ->
                 val current = liveByPeer[peer.deviceId]
@@ -108,6 +124,9 @@ internal fun createProductionReceiverSessionPort(
     onConsentState: (ReceiverSessionTransport, ProfileBindingConsentUiState) -> Unit = { _, _ -> },
     hostKindProvider: (ReceiverSessionTransport) -> TvHostKind? = { null },
     resumePositionWriter: TvResumePositionWriter = TvResumePositionWriter(),
+    onPlayerSessionOpened: (ReceiverSessionTransport) -> Unit = {},
+    onPlayerSessionClosed: (ReceiverSessionTransport) -> Unit = {},
+    onPlayerCommand: (ReceiverSessionTransport, PlayerCommand) -> Unit = { _, _ -> },
 ): TvLinkReceiverSessionPort = TvLinkReceiverSessionPort(
     store = bindingStore,
     launcher = launcher,
@@ -115,4 +134,7 @@ internal fun createProductionReceiverSessionPort(
     onConsentState = onConsentState,
     hostKindProvider = hostKindProvider,
     resumePositionWriter = resumePositionWriter,
+    onPlayerSessionOpened = onPlayerSessionOpened,
+    onPlayerSessionClosed = onPlayerSessionClosed,
+    onPlayerCommand = onPlayerCommand,
 )

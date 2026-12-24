@@ -364,6 +364,7 @@ internal class TvLinkPhoneHandoff(
                     reduceAndApply(PhoneSessionClosed(origin, opId, at))
                     return@submit
                 }
+                is TvLinkPhoneInbound.PlayerSnapshot -> return@submit
             }
             reduceAndApply(event)
         }
