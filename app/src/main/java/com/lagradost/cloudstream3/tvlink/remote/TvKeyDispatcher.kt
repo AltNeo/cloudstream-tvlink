@@ -87,7 +87,9 @@ internal class TvKeyDispatcher(
         val direction = RemoteKeyMap.focusDirection(keyCode) ?: return
         val focused = root.findFocus()
         if (focused == null) {
-            root.restoreDefaultFocus()
+            // restoreDefaultFocus is API 26; minSdk is 23. requestFocus picks the first focusable.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) root.restoreDefaultFocus()
+            else root.requestFocus(View.FOCUS_DOWN)
             return
         }
         focused.focusSearch(direction)?.requestFocus(direction)

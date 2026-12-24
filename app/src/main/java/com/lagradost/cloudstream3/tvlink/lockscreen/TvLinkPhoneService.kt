@@ -376,7 +376,11 @@ class TvLinkPhoneService : Service() {
             }
         }
         try {
-            cm.registerDefaultNetworkCallback(cb)  // API 24+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                cm.registerDefaultNetworkCallback(cb)
+            } else {
+                cm.registerNetworkCallback(android.net.NetworkRequest.Builder().build(), cb)
+            }
             netCallback = cb
         } catch (_: Throwable) {
             try {
