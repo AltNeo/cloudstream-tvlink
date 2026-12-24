@@ -44,8 +44,37 @@ sealed interface WireMessage {
 }
 
 /** Cause is intentionally dropped so messages/stack text never echo wire values. */
-class WireFormatException(message: String, @Suppress("UNUSED_PARAMETER") cause: Throwable? = null) :
-    IllegalArgumentException(message, null)
+class WireFormatException(
+    message: String,
+    @Suppress("UNUSED_PARAMETER") cause: Throwable? = null,
+    val field: WireField? = null,
+) : IllegalArgumentException(message, null)
+
+/** Fixed schema field names for refusal logs; never wire values. */
+enum class WireField {
+    requestId,
+    url,
+    apiName,
+    displayName,
+    parentId,
+    episodeId,
+    episode,
+    season,
+    positionMs,
+    durationMs,
+    playerGen,
+    seq,
+    title,
+    episodeLabel,
+    tvName,
+    capabilities,
+    artworkBase64,
+    id,
+    action,
+    arg,
+    envelope,
+    body,
+}
 
 object WireCodec {
     const val ENVELOPE_VERSION = 1
@@ -101,6 +130,26 @@ object WireCodec {
             decodeBody(ProfileBindingDecision.serializer(), body, "ProfileBindingDecision")
                 .also(HandoffWireRules::validateDecision)
         },
+        "PlayerSnapshot" to { body ->
+            decodeBody(PlayerSnapshot.serializer(), body, "PlayerSnapshot")
+                .also(PlayerRemoteValidation::validateSnapshot)
+        },
+        "PlayerCommand" to { body ->
+            decodeBody(PlayerCommand.serializer(), body, "PlayerCommand")
+                .also(PlayerRemoteValidation::validateCommand)
+        },
+        "ContinueWatchingRequest" to { body ->
+            decodeBody(ContinueWatchingRequest.serializer(), body, "ContinueWatchingRequest")
+                .also(ContinueWatchingValidation::validateRequest)
+        },
+        "ContinueWatchingCancel" to { body ->
+            decodeBody(ContinueWatchingCancel.serializer(), body, "ContinueWatchingCancel")
+                .also(ContinueWatchingValidation::validateCancel)
+        },
+        "ContinueWatchingResult" to { body ->
+            decodeBody(ContinueWatchingResult.serializer(), body, "ContinueWatchingResult")
+                .also(ContinueWatchingValidation::validateResult)
+        },
     )
 
     fun helloEnvelope(value: Hello, sequence: Long): WireEnvelope {
@@ -143,6 +192,31 @@ object WireCodec {
         return envelope("ProfileBindingDecision", sequence, ProfileBindingDecision.serializer(), value)
     }
 
+    fun playerSnapshotEnvelope(value: PlayerSnapshot, sequence: Long): WireEnvelope {
+        PlayerRemoteValidation.validateSnapshot(value)
+        return envelope("PlayerSnapshot", sequence, PlayerSnapshot.serializer(), value)
+    }
+
+    fun playerCommandEnvelope(value: PlayerCommand, sequence: Long): WireEnvelope {
+        PlayerRemoteValidation.validateCommand(value)
+        return envelope("PlayerCommand", sequence, PlayerCommand.serializer(), value)
+    }
+
+    fun continueWatchingRequestEnvelope(value: ContinueWatchingRequest, sequence: Long): WireEnvelope {
+        ContinueWatchingValidation.validateRequest(value)
+        return envelope("ContinueWatchingRequest", sequence, ContinueWatchingRequest.serializer(), value)
+    }
+
+    fun continueWatchingCancelEnvelope(value: ContinueWatchingCancel, sequence: Long): WireEnvelope {
+        ContinueWatchingValidation.validateCancel(value)
+        return envelope("ContinueWatchingCancel", sequence, ContinueWatchingCancel.serializer(), value)
+    }
+
+    fun continueWatchingResultEnvelope(value: ContinueWatchingResult, sequence: Long): WireEnvelope {
+        ContinueWatchingValidation.validateResult(value)
+        return envelope("ContinueWatchingResult", sequence, ContinueWatchingResult.serializer(), value)
+    }
+
     fun encode(envelope: WireEnvelope): String {
         validateEnvelope(envelope)
         if (envelope.v == ENVELOPE_VERSION) {
@@ -151,26 +225,26 @@ object WireCodec {
         val encoded = try {
             json.encodeToString(WireEnvelope.serializer(), envelope)
         } catch (error: SerializationException) {
-            throw WireFormatException("invalid envelope")
+            throw WireFormatException("invalid envelope", field = WireField.envelope)
         } catch (error: IllegalArgumentException) {
-            throw WireFormatException("invalid envelope")
+            throw WireFormatException("invalid envelope", field = WireField.envelope)
         }
         if (utf8Size(encoded) > MAX_ENVELOPE_PLAINTEXT_UTF8_BYTES) {
-            throw WireFormatException("envelope plaintext exceeds 65519 bytes")
+            throw WireFormatException("envelope plaintext exceeds 65519 bytes", field = WireField.envelope)
         }
         return encoded
     }
 
     fun decode(encoded: String): WireMessage {
         if (utf8Size(encoded) > MAX_ENVELOPE_PLAINTEXT_UTF8_BYTES) {
-            throw WireFormatException("envelope plaintext exceeds 65519 bytes")
+            throw WireFormatException("envelope plaintext exceeds 65519 bytes", field = WireField.envelope)
         }
         val envelope = try {
             json.decodeFromString(WireEnvelope.serializer(), encoded)
         } catch (error: SerializationException) {
-            throw WireFormatException("invalid envelope")
+            throw WireFormatException("invalid envelope", field = WireField.envelope)
         } catch (error: IllegalArgumentException) {
-            throw WireFormatException("invalid envelope")
+            throw WireFormatException("invalid envelope", field = WireField.envelope)
         }
         validateEnvelope(envelope)
         if (envelope.v != ENVELOPE_VERSION) {
@@ -193,9 +267,9 @@ object WireCodec {
         val body = try {
             json.encodeToJsonElement(serializer, value)
         } catch (error: SerializationException) {
-            throw WireFormatException("invalid $type body")
+            throw WireFormatException("invalid $type body", field = WireField.body)
         } catch (error: IllegalArgumentException) {
-            throw WireFormatException("invalid $type body")
+            throw WireFormatException("invalid $type body", field = WireField.body)
         }
         return WireEnvelope(
             v = ENVELOPE_VERSION,
@@ -208,21 +282,30 @@ object WireCodec {
     private fun validateEnvelope(envelope: WireEnvelope) {
         if (envelope.v < 1 || envelope.seq < 0 || envelope.t.isBlank()
             || (envelope.gen != null && envelope.gen < 0) || envelope.body !is JsonObject) {
-            throw WireFormatException("invalid envelope fields")
+            throw WireFormatException("invalid envelope fields", field = WireField.envelope)
         }
         if (envelope.t in STRICT_RE_TYPES) {
             envelope.re?.let { HandoffValidation.validateOpaqueId("WireEnvelope.re", it) }
         }
-        if (envelope.t == "Handoff") {
+        val bodyLimit = when (envelope.t) {
+            "Handoff" -> HandoffLimits.MAX_HANDOFF_BODY_UTF8_BYTES
+            "PlayerSnapshot" -> PlayerRemoteLimits.MAX_SNAPSHOT_BODY_UTF8_BYTES
+            "PlayerCommand" -> PlayerRemoteLimits.MAX_COMMAND_BODY_UTF8_BYTES
+            "ContinueWatchingRequest" -> ContinueWatchingLimits.MAX_REQUEST_BODY_UTF8_BYTES
+            "ContinueWatchingCancel", "ContinueWatchingResult" -> ContinueWatchingLimits.MAX_CONTROL_BODY_UTF8_BYTES
+            else -> null
+        }
+        if (bodyLimit != null) {
             val bodySize = try {
                 utf8Size(json.encodeToString(JsonElement.serializer(), envelope.body))
             } catch (error: SerializationException) {
-                throw WireFormatException("invalid Handoff body")
+                throw WireFormatException("invalid ${envelope.t} body", field = WireField.body)
             } catch (error: IllegalArgumentException) {
-                throw WireFormatException("invalid Handoff body")
+                throw WireFormatException("invalid ${envelope.t} body", field = WireField.body)
             }
-            if (bodySize > MAX_HANDOFF_BODY_UTF8_BYTES) {
-                throw WireFormatException("Handoff body exceeds 60000 bytes")
+            if (bodySize > bodyLimit) {
+                val limitText = if (envelope.t == "Handoff") "60000" else bodyLimit.toString()
+                throw WireFormatException("${envelope.t} body exceeds $limitText bytes", field = WireField.body)
             }
         }
     }
@@ -242,9 +325,9 @@ object WireCodec {
         try {
             json.decodeFromJsonElement(serializer, body)
         } catch (error: SerializationException) {
-            throw WireFormatException("invalid $type body")
+            throw WireFormatException("invalid $type body", field = WireField.body)
         } catch (error: IllegalArgumentException) {
-            throw WireFormatException("invalid $type body")
+            throw WireFormatException("invalid $type body", field = WireField.body)
         }
 
     private fun utf8Size(value: String): Int = HandoffValidation.utf8Size(value)

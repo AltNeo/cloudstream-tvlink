@@ -15,7 +15,12 @@ import com.lagradost.cloudstream3.lanlink.wire.Bye
 import com.lagradost.cloudstream3.lanlink.wire.DisplayName
 import com.lagradost.cloudstream3.lanlink.wire.Handoff
 import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
+import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingCancel
+import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingRequest
+import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingResult
 import com.lagradost.cloudstream3.lanlink.wire.Hello
+import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingOffer
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingQuote
@@ -365,6 +370,54 @@ internal class TvLinkPhoneRuntime(
         expectedSessionGeneration: Long,
     ): Boolean = sendEnvelopeBlocking(expectedPeerId, expectedLocalDeviceId, expectedSessionToken, expectedSessionGeneration) { sequence ->
         WireCodec.handoffStatusEnvelope(status, sequence)
+    }
+
+    override suspend fun sendPlayerCommand(
+        command: PlayerCommand,
+        expectedPeerId: String,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean = withContext(ioDispatcher) {
+        val localId = localDeviceId() ?: return@withContext false
+        sendPlayerCommandBlocking(
+            command,
+            expectedPeerId,
+            localId,
+            expectedSessionToken,
+            expectedSessionGeneration,
+        )
+    }
+
+    internal fun sendPlayerCommandBlocking(
+        command: PlayerCommand,
+        expectedPeerId: String,
+        expectedLocalDeviceId: String,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean = sendEnvelopeBlocking(
+        expectedPeerId,
+        expectedLocalDeviceId,
+        expectedSessionToken,
+        expectedSessionGeneration,
+    ) { sequence ->
+        WireCodec.playerCommandEnvelope(command, sequence)
+    }
+
+    override suspend fun sendContinueWatchingResult(
+        result: ContinueWatchingResult,
+        expectedPeerId: String,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean = withContext(ioDispatcher) {
+        val localId = localDeviceId() ?: return@withContext false
+        sendEnvelopeBlocking(
+            expectedPeerId,
+            localId,
+            expectedSessionToken,
+            expectedSessionGeneration,
+        ) { sequence ->
+            WireCodec.continueWatchingResultEnvelope(result, sequence)
+        }
     }
 
     internal fun sendStatusBlocking(status: HandoffStatus, token: String, generation: Long): Boolean {
@@ -1147,6 +1200,9 @@ internal class TvLinkPhoneRuntime(
                 is ProfileBindingQuote -> TvLinkPhoneInbound.Quote(payload)
                 is ProfileBindingDecision -> TvLinkPhoneInbound.Decision(payload)
                 is ProfileBindingOffer -> TvLinkPhoneInbound.Offer(payload)
+                is PlayerSnapshot -> TvLinkPhoneInbound.PlayerSnapshot(payload)
+                is ContinueWatchingRequest -> TvLinkPhoneInbound.ContinueWatchingRequest(payload)
+                is ContinueWatchingCancel -> TvLinkPhoneInbound.ContinueWatchingCancel(payload)
                 else -> null
             } ?: return
             val target = TvLinkPhoneTarget(

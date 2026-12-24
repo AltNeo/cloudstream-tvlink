@@ -172,11 +172,14 @@ data class Handoff(
     val subs: List<WireSub>,
     val preferredLink: Int? = null,
     val startPositionMs: Long? = null,
+    /** Optional phone-side CW request correlation; old peers ignore the unknown field. */
+    val correlationId: String? = null,
 ) {
     override fun toString(): String =
         "Handoff(id=$id, leaseGen=$leaseGen, profile=$profile, header=$header, episode=$episode, " +
             "linkCount=${links.size}, subCount=${subs.size}, hasSiblings=${siblings != null}, " +
-            "preferredLink=$preferredLink, hasStartPosition=${startPositionMs != null})"
+            "preferredLink=$preferredLink, hasStartPosition=${startPositionMs != null}, " +
+            "hasCorrelation=${correlationId != null})"
 }
 
 /** Optional authenticated phone display name. Never an identity; ignored by older peers. */

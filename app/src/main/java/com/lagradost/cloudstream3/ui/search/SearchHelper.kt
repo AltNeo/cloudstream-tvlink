@@ -45,6 +45,7 @@ object SearchHelper {
                                 )
                             )
                         } else {
+                            if(com.lagradost.cloudstream3.tvlink.TvLinkContinueWatching.tryResume(activity,card)) return
                             loadSearchResult(card, START_ACTION_LOAD_EP, id)
                         }
                     }

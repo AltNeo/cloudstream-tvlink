@@ -1,0 +1,340 @@
+package com.lagradost.cloudstream3.lanlink.remote
+
+import com.lagradost.cloudstream3.lanlink.wire.PlayerAction
+import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteLimits
+import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteSeek
+import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
+import kotlin.math.abs
+import java.util.UUID
+
+/** Exact live phone session binding for player snapshots/commands. */
+data class PlayerRemoteSession(
+    val peerId: String,
+    val sessionToken: String,
+    val sessionGeneration: Long,
+    val tvName: String,
+) {
+    fun sameSession(other: PlayerRemoteSession): Boolean =
+        peerId == other.peerId &&
+            sessionToken == other.sessionToken &&
+            sessionGeneration == other.sessionGeneration
+
+    override fun toString(): String =
+        "PlayerRemoteSession(peerPresent=${peerId.isNotBlank()}, " +
+            "sessionGeneration=$sessionGeneration)"
+}
+
+/** Immutable UI state for the phone media bar and sheet. */
+data class PlayerRemoteView(
+    val visible: Boolean = false,
+    val reconnecting: Boolean = false,
+    val tvName: String = "TV",
+    val active: Boolean = false,
+    val playing: Boolean = false,
+    val buffering: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val title: String? = null,
+    val episodeLabel: String? = null,
+    val playerGen: String? = null,
+    val pendingAction: PlayerAction? = null,
+    val failed: Boolean = false,
+    val canPlayPause: Boolean = false,
+    val canSeek: Boolean = false,
+    val artworkBase64: String? = null,
+) {
+    val pending: Boolean get() = pendingAction != null
+}
+
+/** Bounded truthful confirmation metric for one issued command. */
+data class PlayerRemoteConfirmation(
+    val action: PlayerAction,
+    val issuedAtMs: Long,
+    val confirmedAtMs: Long,
+) {
+    val elapsedMs: Long get() = (confirmedAtMs - issuedAtMs).coerceIn(0L, MAX_REPORTED_MS)
+    override fun toString(): String = "PlayerRemoteConfirmation(action=$action, elapsedMs=$elapsedMs)"
+
+    private companion object {
+        const val MAX_REPORTED_MS = 60_000L
+    }
+}
+
+data class OutgoingPlayerCommand(
+    val command: PlayerCommand,
+    val peerId: String,
+    val sessionToken: String,
+    val sessionGeneration: Long,
+) {
+    override fun toString(): String =
+        "OutgoingPlayerCommand(command=$command, peerPresent=${peerId.isNotBlank()}, " +
+            "sessionGeneration=$sessionGeneration)"
+}
+
+/**
+ * Pure phone-side player state machine: exact-session binding, latest snapshot per generation,
+ * 5 s pending failure and 10 s reconnect retention. No optimistic state changes.
+ */
+class PhonePlayerRemote(
+    private val newId: () -> String = { UUID.randomUUID().toString() },
+    private val pendingTimeoutMs: Long = 5_000L,
+    private val reconnectRetentionMs: Long = 10_000L,
+) {
+    private data class Pending(
+        val commandId: String,
+        val startedAtMs: Long,
+        val action: PlayerAction,
+        val arg: Long?,
+        val baselineGen: String,
+        val baselineSeq: Long,
+        val skipConfirm: Boolean,
+    )
+
+    var view: PlayerRemoteView = PlayerRemoteView()
+        private set
+
+    private var session: PlayerRemoteSession? = null
+    private var currentGen: String? = null
+    private var lastSeq: Long = -1L
+    private val retiredGens = LinkedHashSet<String>()
+    private var pending: Pending? = null
+    private var latencyCandidate: Pending? = null
+    private var pendingConfirmation: PlayerRemoteConfirmation? = null
+    private var skippedConfirmation: PlayerAction? = null
+    private var disconnectDeadlineMs: Long? = null
+
+    fun onSessionConnected(next: PlayerRemoteSession, nowMs: Long): Boolean {
+        val current = session
+        if (current != null && current.sameSession(next)) return false
+        // A new exact session must accept the TV's fresh snapshot before any control is allowed;
+        // old generation/sequence state never carries over to the replacement session.
+        session = next
+        currentGen = null
+        lastSeq = -1L
+        retiredGens.clear()
+        pending = null
+        latencyCandidate = null
+        pendingConfirmation = null
+        skippedConfirmation = null
+        disconnectDeadlineMs = null
+        if (!view.visible) return false
+        val updated = view.copy(
+            reconnecting = true,
+            pendingAction = null,
+            failed = false,
+            tvName = next.tvName.ifBlank { view.tvName },
+        )
+        if (updated == view) return false
+        view = updated
+        return true
+    }
+
+    fun onSessionDisconnected(old: PlayerRemoteSession, nowMs: Long): Boolean {
+        val current = session
+        if (current == null || !current.sameSession(old)) return false
+        session = null
+        currentGen = null
+        lastSeq = -1L
+        retiredGens.clear()
+        pending = null
+        latencyCandidate = null
+        pendingConfirmation = null
+        skippedConfirmation = null
+        if (!view.visible) {
+            disconnectDeadlineMs = null
+            return false
+        }
+        disconnectDeadlineMs = nowMs + reconnectRetentionMs
+        val updated = view.copy(
+            reconnecting = true,
+            pendingAction = null,
+            failed = false,
+        )
+        if (updated == view) return false
+        view = updated
+        return true
+    }
+
+    fun onSnapshot(target: PlayerRemoteSession, rawSnapshot: PlayerSnapshot, nowMs: Long): Boolean {
+        val snapshot = rawSnapshot.normalized()
+        val current = session
+        if (current == null || !current.sameSession(target)) return false
+        if (snapshot.playerGen in retiredGens) return false
+        if (snapshot.playerGen == currentGen) {
+            if (snapshot.seq <= lastSeq) return false
+        } else {
+            currentGen?.let { previous ->
+                retiredGens.add(previous)
+                while (retiredGens.size > MAX_RETIRED_GENERATIONS) {
+                    retiredGens.remove(retiredGens.first())
+                }
+            }
+            currentGen = snapshot.playerGen
+        }
+        lastSeq = snapshot.seq
+        pending = null
+        disconnectDeadlineMs = null
+        val candidate = latencyCandidate
+        if (candidate != null) {
+            if (!snapshot.active) {
+                latencyCandidate = null
+            } else if (snapshot.playerGen != candidate.baselineGen) {
+                latencyCandidate = null
+            } else if (snapshot.seq > candidate.baselineSeq &&
+                matchesConfirmation(candidate, snapshot)
+            ) {
+                if (candidate.skipConfirm) {
+                    // The state already matched at click time, so this snapshot cannot prove the
+                    // action caused it. Report a skipped confirmation instead of a success metric.
+                    skippedConfirmation = candidate.action
+                } else {
+                    pendingConfirmation = PlayerRemoteConfirmation(
+                        action = candidate.action,
+                        issuedAtMs = candidate.startedAtMs,
+                        confirmedAtMs = nowMs,
+                    )
+                }
+                latencyCandidate = null
+            }
+        }
+        if (!snapshot.active) {
+            val next = PlayerRemoteView(
+                visible = false,
+                tvName = snapshot.tvName ?: current.tvName.ifBlank { view.tvName },
+            )
+            if (next == view) return false
+            view = next
+            return true
+        }
+        val tvName = snapshot.tvName?.takeIf { it.isNotBlank() }
+            ?: current.tvName.takeIf { it.isNotBlank() }
+            ?: view.tvName.ifBlank { "TV" }
+        val next = PlayerRemoteView(
+            visible = true,
+            reconnecting = false,
+            tvName = tvName,
+            active = true,
+            playing = snapshot.playing,
+            buffering = snapshot.buffering,
+            positionMs = snapshot.positionMs,
+            durationMs = snapshot.durationMs,
+            title = snapshot.title,
+            episodeLabel = snapshot.episodeLabel,
+            playerGen = snapshot.playerGen,
+            pendingAction = null,
+            failed = false,
+            canPlayPause = snapshot.capabilities.contains("playPause"),
+            canSeek = snapshot.capabilities.contains("seek"),
+            artworkBase64 = snapshot.artworkBase64,
+        )
+        if (next == view) return false
+        view = next
+        return true
+    }
+
+    fun tick(nowMs: Long): Boolean {
+        var changed = false
+        val activePending = pending
+        if (activePending != null && nowMs >= activePending.startedAtMs + pendingTimeoutMs) {
+            pending = null
+            view = view.copy(pendingAction = null, failed = true)
+            changed = true
+        }
+        val candidate = latencyCandidate
+        if (candidate != null && nowMs >= candidate.startedAtMs + pendingTimeoutMs) {
+            latencyCandidate = null
+        }
+        val deadline = disconnectDeadlineMs
+        if (session == null && deadline != null && nowMs >= deadline) {
+            disconnectDeadlineMs = null
+            if (view.visible) {
+                view = PlayerRemoteView(visible = false, tvName = view.tvName)
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    fun takeConfirmation(): PlayerRemoteConfirmation? {
+        val confirmation = pendingConfirmation
+        pendingConfirmation = null
+        return confirmation
+    }
+
+    /** One-shot action whose confirmation was truthfully skipped because its baseline matched. */
+    fun takeSkippedConfirmation(): PlayerAction? {
+        val action = skippedConfirmation
+        skippedConfirmation = null
+        return action
+    }
+
+    private fun matchesConfirmation(pending: Pending, snapshot: PlayerSnapshot): Boolean =
+        when (pending.action) {
+            PlayerAction.play -> snapshot.playing
+            PlayerAction.pause -> !snapshot.playing
+            PlayerAction.seekTo -> {
+                val arg = pending.arg ?: return false
+                val expected = PlayerRemoteSeek.clamp(arg, snapshot.durationMs) ?: return false
+                abs(snapshot.positionMs - expected) <= SEEK_CONFIRM_TOLERANCE_MS
+            }
+        }
+
+    private companion object {
+        const val MAX_RETIRED_GENERATIONS = 16
+        const val SEEK_CONFIRM_TOLERANCE_MS = 1_000L
+    }
+
+    fun issueCommand(action: PlayerAction, arg: Long?, nowMs: Long): OutgoingPlayerCommand? {
+        val liveSession = session ?: return null
+        val gen = currentGen ?: return null
+        if (!view.visible || !view.active || view.reconnecting || pending != null) return null
+        val normalizedArg: Long? = when (action) {
+            PlayerAction.play, PlayerAction.pause -> {
+                if (!view.canPlayPause || arg != null) return null
+                null
+            }
+            PlayerAction.seekTo -> {
+                if (!view.canSeek || arg == null) return null
+                if (arg !in 0L..PlayerRemoteLimits.MAX_POSITION_MS) return null
+                arg
+            }
+        }
+        val command = PlayerCommand(
+            id = newId(),
+            playerGen = gen,
+            action = action,
+            arg = normalizedArg,
+        )
+        val baselineGen = gen
+        val baselineSeq = lastSeq
+        val skipConfirm = when (action) {
+            PlayerAction.play -> view.playing
+            PlayerAction.pause -> !view.playing
+            PlayerAction.seekTo -> {
+                val target = PlayerRemoteSeek.clamp(normalizedArg ?: return null, view.durationMs)
+                target != null && abs(view.positionMs - target) <= SEEK_CONFIRM_TOLERANCE_MS
+            }
+        }
+        val nextPending = Pending(
+            commandId = command.id,
+            startedAtMs = nowMs,
+            action = action,
+            arg = normalizedArg,
+            baselineGen = baselineGen,
+            baselineSeq = baselineSeq,
+            skipConfirm = skipConfirm,
+        )
+        pending = nextPending
+        latencyCandidate = nextPending
+        pendingConfirmation = null
+        skippedConfirmation = null
+        view = view.copy(pendingAction = action, failed = false)
+        return OutgoingPlayerCommand(
+            command = command,
+            peerId = liveSession.peerId,
+            sessionToken = liveSession.sessionToken,
+            sessionGeneration = liveSession.sessionGeneration,
+        )
+    }
+}

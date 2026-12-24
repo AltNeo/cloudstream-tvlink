@@ -64,6 +64,7 @@ object HandoffValidation {
         if (preferredLink != null && preferredLink !in value.links.indices) {
             throw WireFormatException("Handoff.preferredLink must index a link")
         }
+        value.correlationId?.let { validateOpaqueId("Handoff.correlationId", it) }
     }
 
     fun validateDisplayName(value: DisplayName) {
@@ -147,15 +148,15 @@ object HandoffValidation {
         }
     }
 
-    fun validateOpaqueId(field: String, value: String) {
+    fun validateOpaqueId(field: String, value: String, errorField: WireField? = null) {
         if (value.isEmpty() || value.length > HandoffLimits.MAX_ID_UTF8_BYTES) {
-            throw WireFormatException("$field must be an opaque id of at most 128 bytes")
+            throw WireFormatException("$field must be an opaque id of at most 128 bytes", field = errorField)
         }
         for (ch in value) {
             val allowed = ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' ||
                 ch == '.' || ch == '_' || ch == '-'
             if (!allowed) {
-                throw WireFormatException("$field must be an opaque id of at most 128 bytes")
+                throw WireFormatException("$field must be an opaque id of at most 128 bytes", field = errorField)
             }
         }
     }
@@ -265,19 +266,25 @@ object HandoffValidation {
         validateText(field, value, allowBlank = false, maxBytes = HandoffLimits.MAX_NAME_UTF8_BYTES)
     }
 
-    private fun validateText(field: String, value: String, allowBlank: Boolean, maxBytes: Int) {
+    fun validateText(
+        field: String,
+        value: String,
+        allowBlank: Boolean,
+        maxBytes: Int,
+        errorField: WireField? = null,
+    ) {
         if (value.isEmpty()) {
             if (allowBlank) return
-            throw WireFormatException("$field must not be blank")
+            throw WireFormatException("$field must not be blank", field = errorField)
         }
         if (value.isBlank()) {
-            throw WireFormatException("$field must not be blank")
+            throw WireFormatException("$field must not be blank", field = errorField)
         }
         if (utf8Size(value) > maxBytes) {
-            throw WireFormatException("$field exceeds $maxBytes bytes")
+            throw WireFormatException("$field exceeds $maxBytes bytes", field = errorField)
         }
         if (SharedMediaUrlPolicy.containsForbiddenText(value)) {
-            throw WireFormatException("$field contains disallowed characters")
+            throw WireFormatException("$field contains disallowed characters", field = errorField)
         }
     }
 

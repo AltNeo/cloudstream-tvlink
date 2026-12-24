@@ -395,6 +395,16 @@ internal class TvLinkReceiverRuntime(
                         dispatched && allowed
                     }
                 },
+                authorizeControlCheck = {
+                    val pinnedControl = state.peer(peerId)?.grants?.contains("control") == true
+                    if (!pinnedControl) {
+                        false
+                    } else {
+                        var allowed = false
+                        val dispatched = dispatchGate.dispatch(liveSession) { allowed = true }
+                        dispatched && allowed
+                    }
+                },
                 closeOnFailure = { closeLiveSession(entry) },
             )
             entry.adapter = adapter
@@ -487,6 +497,10 @@ internal class TvLinkReceiverRuntime(
             }
             val message = try {
                 WireCodec.decode(plaintext.decodeToString())
+            } catch (error: com.lagradost.cloudstream3.lanlink.wire.WireFormatException) {
+                val field = error.field?.name ?: "envelope"
+                TvLinkLog.log("wire-decode drop field=$field")
+                return
             } catch (_: Exception) {
                 return
             }

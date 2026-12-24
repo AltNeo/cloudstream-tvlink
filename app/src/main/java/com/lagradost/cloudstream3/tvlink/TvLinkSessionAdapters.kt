@@ -2,7 +2,12 @@ package com.lagradost.cloudstream3.tvlink
 
 import com.lagradost.cloudstream3.lanlink.wire.Handoff
 import com.lagradost.cloudstream3.lanlink.wire.HandoffState
+import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingCancel
+import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingRequest
+import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingResult
 import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
+import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingOffer
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingQuote
@@ -24,7 +29,9 @@ import kotlinx.coroutines.flow.StateFlow
 internal object TvLinkFailureLog {
     fun log(operation: String, error: Throwable) {
         val cls = error::class.java.simpleName.takeIf { it.isNotBlank() } ?: "Throwable"
-        TvLinkLog.log("op=$operation class=$cls")
+        val field = (error as? com.lagradost.cloudstream3.lanlink.wire.WireFormatException)?.field?.name
+        val suffix = if (field != null) " field=$field" else ""
+        TvLinkLog.log("op=$operation class=$cls$suffix")
     }
 }
 /**
@@ -40,6 +47,7 @@ internal class ReceiverSessionTransport(
     private val liveCheck: () -> Boolean,
     private val authorizePlayCheck: () -> Boolean,
     private val closeOnFailure: () -> Unit = {},
+    private val authorizeControlCheck: () -> Boolean = { authorizePlayCheck() },
 ) : ReceiverHandoffSession, ProfileBindingTransport {
     private val lock = Any()
     private val sequence = AtomicLong(0L)
@@ -53,6 +61,8 @@ internal class ReceiverSessionTransport(
     }
 
     override fun authorizePlay(): Boolean = isLive() && authorizePlayCheck()
+
+    fun authorizeControl(): Boolean = isLive() && authorizeControlCheck()
 
     private fun encodeAndSend(build: () -> WireEnvelope): Boolean = synchronized(lock) {
         if (closed || !liveCheck()) return false
@@ -79,6 +89,15 @@ internal class ReceiverSessionTransport(
 
     override fun sendDecision(decision: ProfileBindingDecision): Boolean =
         encodeAndSend { WireCodec.profileBindingDecisionEnvelope(decision, sequence.incrementAndGet()) }
+
+    fun sendPlayerSnapshot(snapshot: PlayerSnapshot): Boolean =
+        encodeAndSend { WireCodec.playerSnapshotEnvelope(snapshot, sequence.incrementAndGet()) }
+
+    fun sendContinueWatchingRequest(request: ContinueWatchingRequest): Boolean =
+        encodeAndSend { WireCodec.continueWatchingRequestEnvelope(request, sequence.incrementAndGet()) }
+
+    fun sendContinueWatchingCancel(cancel: ContinueWatchingCancel): Boolean =
+        encodeAndSend { WireCodec.continueWatchingCancelEnvelope(cancel, sequence.incrementAndGet()) }
 
     /** Returns true only on the first close transition. */
     fun markClosed(): Boolean = synchronized(lock) {
@@ -122,6 +141,9 @@ sealed interface TvLinkPhoneInbound {
     data class Quote(val quote: ProfileBindingQuote) : TvLinkPhoneInbound
     data class Decision(val decision: ProfileBindingDecision) : TvLinkPhoneInbound
     data class Offer(val offer: ProfileBindingOffer) : TvLinkPhoneInbound
+    data class PlayerSnapshot(val snapshot: com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot) : TvLinkPhoneInbound
+    data class ContinueWatchingRequest(val request: com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingRequest) : TvLinkPhoneInbound
+    data class ContinueWatchingCancel(val cancel: com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingCancel) : TvLinkPhoneInbound
 }
 
 /** Inbound event bound to the exact originating live session snapshot (never currentSession). */
@@ -142,6 +164,18 @@ interface TvLinkPhoneLiveGateway {
     suspend fun sendQuote(quote: ProfileBindingQuote, expectedSessionToken: String, expectedSessionGeneration: Long): Boolean
     suspend fun sendDecision(decision: ProfileBindingDecision, expectedSessionToken: String, expectedSessionGeneration: Long): Boolean
     suspend fun sendStatus(status: HandoffStatus, expectedSessionToken: String, expectedSessionGeneration: Long): Boolean
+    suspend fun sendPlayerCommand(
+        command: PlayerCommand,
+        expectedPeerId: String,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean = false
+    suspend fun sendContinueWatchingResult(
+        result: ContinueWatchingResult,
+        expectedPeerId: String,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean = false
     fun disconnect()
 }
 

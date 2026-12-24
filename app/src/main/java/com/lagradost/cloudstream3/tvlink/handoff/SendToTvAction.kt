@@ -9,6 +9,7 @@ import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.result.LinkLoadingResult
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import com.lagradost.cloudstream3.utils.txt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -40,6 +41,10 @@ internal class SendToTvRequest(
     val subtitles: List<SubtitleData>,
     /** Opaque id of this send. The backend tags every status for it with the same id. */
     val operationId: String = UUID.randomUUID().toString(),
+    /** Optional CW request correlation carried on the resulting Handoff. */
+    val correlationId: String? = null,
+    /** Optional transient header metadata for CW resolution (never written to phone disk cache). */
+    val headerOverride: DownloadObjects.DownloadHeaderCached? = null,
 ) {
     override fun toString(): String = "SendToTvRequest(links=${links.size}, subs=${subtitles.size})"
 }
