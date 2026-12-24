@@ -121,6 +121,69 @@ class TvLinkPhoneReconnectTest {
     }
 
     @Test
+    fun background_hold_keeps_session_and_release_while_backgrounded_drops_it(): Unit = runBlocking {
+        val state = observeTvLinkState(TvLinkStateStore(folder.newFolder()))
+        val server = ReconnectServer()
+        val runtime = runtime(state, initialRetryMillis = 25, maxRetryMillis = 80)
+        try {
+            state.trustPeer(TvLinkPeer("tv-1", "Den TV", tvPublic, endpoint = server.endpoint().text()))
+            runtime.setForeground(true)
+            waitUntil { runtime.phoneState.value.status == TvLinkPhoneStatus.READY }
+            runtime.setBackgroundHold(true)
+            runtime.setForeground(false)
+            Thread.sleep(300)
+            assertEquals(TvLinkPhoneStatus.READY, runtime.phoneState.value.status)
+            assertEquals(0, server.closedCount.get())
+            runtime.setBackgroundHold(false)
+            assertEquals(TvLinkPhoneStatus.UNAVAILABLE, runtime.phoneState.value.status)
+            waitUntil { server.closedCount.get() >= 1 }
+        } finally {
+            runtime.close()
+            server.close()
+        }
+    }
+
+    @Test
+    fun background_hold_reconnects_after_link_loss_while_backgrounded(): Unit = runBlocking {
+        val state = observeTvLinkState(TvLinkStateStore(folder.newFolder()))
+        val server = ReconnectServer()
+        val runtime = runtime(state, initialRetryMillis = 25, maxRetryMillis = 80)
+        try {
+            state.trustPeer(TvLinkPeer("tv-1", "Den TV", tvPublic, endpoint = server.endpoint().text()))
+            runtime.setForeground(true)
+            waitUntil { runtime.phoneState.value.status == TvLinkPhoneStatus.READY }
+            runtime.setBackgroundHold(true)
+            runtime.setForeground(false)
+            server.dropConnection()
+            waitUntil { server.accepted.get() >= 2 && runtime.phoneState.value.status == TvLinkPhoneStatus.READY }
+        } finally {
+            runtime.close()
+            server.close()
+        }
+    }
+
+    @Test
+    fun network_change_replaces_a_stale_live_session_at_once(): Unit = runBlocking {
+        val state = observeTvLinkState(TvLinkStateStore(folder.newFolder()))
+        val server = ReconnectServer()
+        val runtime = runtime(state, initialRetryMillis = 25, maxRetryMillis = 80)
+        try {
+            state.trustPeer(TvLinkPeer("tv-1", "Den TV", tvPublic, endpoint = server.endpoint().text()))
+            runtime.setForeground(true)
+            waitUntil { runtime.phoneState.value.status == TvLinkPhoneStatus.READY }
+            assertEquals(1, server.accepted.get())
+            runtime.onNetworkChanged(replaceLive = false) // same network: live session is kept
+            Thread.sleep(150)
+            assertEquals(1, server.accepted.get())
+            runtime.onNetworkChanged(replaceLive = true)
+            waitUntil { server.accepted.get() >= 2 && runtime.phoneState.value.status == TvLinkPhoneStatus.READY }
+        } finally {
+            runtime.close()
+            server.close()
+        }
+    }
+
+    @Test
     fun foreground_lifecycle_disconnects_unavailable_and_reconnects_saved_peer(): Unit = runBlocking {
         val store = TvLinkStateStore(folder.newFolder())
         val state = observeTvLinkState(store)

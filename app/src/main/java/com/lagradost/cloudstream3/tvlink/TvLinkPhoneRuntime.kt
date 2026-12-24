@@ -88,6 +88,9 @@ internal class TvLinkPhoneRuntime(
     @Volatile
     private var lastPairFailure: TvLinkPairingFailure = TvLinkPairingFailure.OTHER
     private var foreground = false
+    /** Keeps the link alive while backgrounded (set only during an active TV player session). */
+    private var hold = false
+    private val active: Boolean get() = foreground || hold
     private var notifyCount = 0
     private var targetPeerId: String? = null
     private var generation = 0L
@@ -164,8 +167,12 @@ internal class TvLinkPhoneRuntime(
                 // Activation must not revoke a valid foreground pairing or reconnect attempt.
                 this.foreground = true
                 launchLoop = true
+            } else if (hold) {
+                // Active TV player + lockscreen service: keep the session across backgrounding.
+                this.foreground = false
+                launchLoop = false
             } else {
-                // Actual backgrounding always revokes the active connection attempt and session.
+                // Actual backgrounding revokes the active connection attempt and session.
                 this.foreground = false
                 generation++
                 job = reconnectJob.also { reconnectJob = null }
@@ -186,6 +193,62 @@ internal class TvLinkPhoneRuntime(
         if (launchLoop) startForegroundLoopIfNeeded()
     }
 
+    /** Hold the link while backgrounded; releasing while backgrounded performs the old teardown. */
+    internal fun setBackgroundHold(hold: Boolean) {
+        var job: Job? = null
+        var attempt: AttemptHandle? = null
+        var session: LiveSession? = null
+        var launchLoop = false
+        synchronized(lock) {
+            if (closed || this.hold == hold) return
+            this.hold = hold
+            if (hold) {
+                launchLoop = true
+            } else if (!foreground) {
+                generation++
+                job = reconnectJob.also { reconnectJob = null }
+                attempt = activeAttempt.also { activeAttempt = null }
+                session = liveSession.also { liveSession = null }
+                if (session != null) publishTargetLocked(null)
+                mutablePhoneState.value = TvLinkPhoneState(TvLinkPhoneStatus.UNAVAILABLE, targetPeerId, null)
+            }
+        }
+        job?.cancel()
+        attempt?.close()
+        session?.close()
+        if (launchLoop) startForegroundLoopIfNeeded()
+    }
+
+    /**
+     * Network changed. With [replaceLive] (the default network is a different one) the live socket
+     * is stale: drop it and reconnect at once. Otherwise only skip the retry wait when not connected.
+     */
+    internal fun onNetworkChanged(replaceLive: Boolean) {
+        var job: Job? = null
+        var attempt: AttemptHandle? = null
+        var session: LiveSession? = null
+        synchronized(lock) {
+            if (closed || !active) return
+            if (activeAttempt?.isPairing == true) return
+            if (replaceLive) {
+                generation++
+                attempt = activeAttempt.also { activeAttempt = null }
+                session = liveSession.also { liveSession = null }
+                if (session != null) {
+                    publishTargetLocked(null)
+                    mutablePhoneState.value = TvLinkPhoneState(TvLinkPhoneStatus.UNAVAILABLE, targetPeerId, null)
+                }
+            } else if (liveSession != null || activeAttempt != null) {
+                return
+            }
+            job = reconnectJob.also { reconnectJob = null }
+        }
+        job?.cancel()
+        attempt?.close()
+        session?.close()
+        startForegroundLoopIfNeeded()
+    }
+
     override fun setPairedPeerCount(count: Int) {
         var job: Job? = null
         var attempt: AttemptHandle? = null
@@ -194,7 +257,7 @@ internal class TvLinkPhoneRuntime(
         synchronized(lock) {
             notifyCount = count
             if (count > 0) {
-                launchLoop = foreground
+                launchLoop = active
             } else {
                 val pairingActive = activeAttempt?.isPairing == true
                 targetPeerId = null
@@ -674,7 +737,7 @@ internal class TvLinkPhoneRuntime(
             synchronized(lock) {
                 if (closed) return@withLock false
                 if (automatic) {
-                    if (!foreground || (expectedGeneration != null && generation != expectedGeneration)) {
+                    if (!active || (expectedGeneration != null && generation != expectedGeneration)) {
                         return@withLock false
                     }
                     if (targetPeerId != null && targetPeerId != peerId) return@withLock false
@@ -871,7 +934,7 @@ internal class TvLinkPhoneRuntime(
         val loopGeneration: Long
         val peerId: String
         synchronized(lock) {
-            if (closed || !foreground) return
+            if (closed || !active) return
             val selected = targetPeerId ?: state.peers().firstOrNull()?.deviceId
             if (selected == null || state.peer(selected) == null) {
                 targetPeerId = null
@@ -898,14 +961,14 @@ internal class TvLinkPhoneRuntime(
         var attemptIndex = 0
         while (currentCoroutineContext().isActive) {
             val shouldRun = synchronized(lock) {
-                !closed && foreground && generation == loopGeneration && targetPeerId == peerId &&
+                !closed && active && generation == loopGeneration && targetPeerId == peerId &&
                     liveSession?.peerId != peerId && state.peer(peerId) != null
             }
             if (!shouldRun) return
             val connected = performReconnect(peerId, null, automatic = true, expectedGeneration = loopGeneration)
             if (connected) return
             val stillRunning = synchronized(lock) {
-                !closed && foreground && generation == loopGeneration && targetPeerId == peerId
+                !closed && active && generation == loopGeneration && targetPeerId == peerId
             }
             if (!stillRunning) return
             val waitMillis = tvLinkRetryDelayMillis(attemptIndex++, initialRetryMillis, maxRetryMillis)
@@ -929,7 +992,7 @@ internal class TvLinkPhoneRuntime(
             } else {
                 mutablePhoneState.value = TvLinkPhoneState(TvLinkPhoneStatus.UNAVAILABLE, null, null)
             }
-            restart = foreground && peerId != null && state.peer(peerId) != null
+            restart = active && peerId != null && state.peer(peerId) != null
         }
         if (restart) startForegroundLoopIfNeeded()
     }
