@@ -16,6 +16,7 @@ import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.lanlink.discovery.ManualEndpoint
 import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteView
 import com.lagradost.cloudstream3.lanlink.wire.PlayerAction
+import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionGroup
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.cloudstream3.ui.account.AccountSelectActivity
 import com.lagradost.cloudstream3.ui.account.AccountSelectActivity2
@@ -106,6 +107,10 @@ internal object TvLink {
 
     internal fun sendPhonePlayerAction(action: PlayerAction, arg: Long? = null) {
         phonePlayerController?.send(action, arg)
+    }
+
+    internal fun sendPhonePlayerOption(group: PlayerOptionGroup, optionId: Long) {
+        phonePlayerController?.selectOption(group, optionId)
     }
 
     internal fun isTvRole(): Boolean = runtimeRole == TvLinkUiRole.TV
@@ -290,6 +295,9 @@ internal object TvLink {
                         onPlayerCommand = { session, command ->
                             TvLinkPlayerBridge.onCommand(session, command)
                         },
+                        onPlayerOptionCommand = { session, command ->
+                            TvLinkPlayerBridge.onOptionCommand(session, command)
+                        },
                         continueWatchingHook = TvLinkContinueWatching,
                         phoneNameProvider = { peerId -> receiverState?.peer(peerId)?.name },
                     ).also { port ->
@@ -342,6 +350,14 @@ internal object TvLink {
             stateSink = phonePlayerStateFlow,
             sendCommand = { outgoing ->
                 phoneRuntime?.sendPlayerCommand(
+                    outgoing.command,
+                    outgoing.peerId,
+                    outgoing.sessionToken,
+                    outgoing.sessionGeneration,
+                ) ?: false
+            },
+            sendOptionCommand = { outgoing ->
+                phoneRuntime?.sendPlayerOptionCommand(
                     outgoing.command,
                     outgoing.peerId,
                     outgoing.sessionToken,

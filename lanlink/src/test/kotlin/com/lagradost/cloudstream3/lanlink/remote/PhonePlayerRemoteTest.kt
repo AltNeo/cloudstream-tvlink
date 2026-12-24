@@ -1,6 +1,8 @@
 package com.lagradost.cloudstream3.lanlink.remote
 
 import com.lagradost.cloudstream3.lanlink.wire.PlayerAction
+import com.lagradost.cloudstream3.lanlink.wire.PlayerOption
+import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionGroup
 import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -146,6 +148,51 @@ class PhonePlayerRemoteTest {
     }
 
 
+
+    @Test
+    fun option_selection_pending_validation_and_timeout() {
+        val remote = PhonePlayerRemote(newId = { "opt-cmd" })
+        val withOptions = snapshot(gen = "gen-opt", seq = 1L).copy(
+            sourceOptions = listOf(
+                PlayerOption(11L, "Source A"),
+                PlayerOption(12L, "Hidden", "Hidden by profile"),
+                PlayerOption(13L, "Source B"),
+            ),
+            selectedSourceId = 11L,
+            subtitleOptions = listOf(PlayerOption(21L, "Off"), PlayerOption(22L, "Embedded")),
+            selectedSubtitleId = 22L,
+        )
+        remote.onSessionConnected(session, 0L)
+        assertTrue(remote.onSnapshot(session, withOptions, 100L))
+        assertNull("selected option is a no-op", remote.issueOptionCommand(PlayerOptionGroup.source, 11L, 200L))
+        assertNull("disabled option rejected", remote.issueOptionCommand(PlayerOptionGroup.source, 12L, 200L))
+
+        val outgoing = remote.issueOptionCommand(PlayerOptionGroup.source, 13L, 200L)
+        assertNotNull(outgoing)
+        assertEquals(PlayerOptionGroup.source, outgoing!!.command.group)
+        assertEquals(13L, outgoing.command.optionId)
+        assertEquals("gen-opt", outgoing.command.playerGen)
+        assertEquals("opt-cmd", outgoing.command.id)
+        assertEquals(PlayerOptionGroup.source, remote.view.pendingOptionGroup)
+        assertTrue(remote.view.pending)
+        assertNull("play/pause blocked while option pending", remote.issueCommand(PlayerAction.pause, null, 250L))
+        assertNull("second option blocked while pending", remote.issueOptionCommand(PlayerOptionGroup.subtitles, 21L, 250L))
+
+        val updated = withOptions.copy(seq = 2L, selectedSourceId = 13L)
+        assertTrue(remote.onSnapshot(session, updated, 300L))
+        assertFalse(remote.view.pending)
+        assertNull(remote.view.pendingOptionGroup)
+        assertEquals(13L, remote.view.selectedSourceId)
+
+        val pendingAgain = remote.issueOptionCommand(PlayerOptionGroup.subtitles, 21L, 1_000L)
+        assertNotNull(pendingAgain)
+        assertTrue(remote.tick(5_999L).not())
+        assertTrue(remote.tick(6_000L))
+        assertFalse(remote.view.pending)
+        assertTrue(remote.view.failed)
+        assertNull(remote.view.pendingOptionGroup)
+    }
+
     @Test
     fun commands_stay_disabled_while_reconnecting_until_fresh_session_snapshot() {
         val remote = PhonePlayerRemote(newId = { "cmd-new" })
@@ -255,4 +302,54 @@ class PhonePlayerRemoteTest {
         // Pending blocks a second command until the next snapshot.
         assertNull(remote.issueCommand(PlayerAction.seekTo, 40_000L, 250L))
     }
+
+    @Test
+    fun reconnect_while_option_pending_clears_pending_option_and_view_for_immediate_commands() {
+        val remote = PhonePlayerRemote()
+        val withOptions = snapshot(gen = "gen-opt", seq = 1L).copy(
+            sourceOptions = listOf(
+                PlayerOption(11L, "Source A"),
+                PlayerOption(13L, "Source B"),
+            ),
+            selectedSourceId = 11L,
+            subtitleOptions = listOf(PlayerOption(21L, "Off"), PlayerOption(22L, "Embedded")),
+            selectedSubtitleId = 21L,
+        )
+        remote.onSessionConnected(session, 0L)
+        assertTrue(remote.onSnapshot(session, withOptions, 100L))
+        assertNotNull(remote.issueOptionCommand(PlayerOptionGroup.source, 13L, 200L))
+        assertNotNull(remote.view.pendingOptionGroup)
+
+        remote.onSessionDisconnected(session, 300L)
+        assertFalse(remote.view.pending)
+        assertNull(remote.view.pendingOptionGroup)
+        remote.onSessionConnected(secondSession, 400L)
+        assertTrue(remote.view.reconnecting)
+        assertFalse(remote.view.pending)
+        assertNull(remote.view.pendingOptionGroup)
+        assertNull(remote.view.pendingOptionId)
+        assertNull("no command before fresh reconnect snapshot", remote.issueCommand(PlayerAction.pause, null, 450L))
+
+        val fresh = withOptions.copy(playerGen = "gen-new", seq = 1L, selectedSourceId = 11L)
+        assertTrue(remote.onSnapshot(secondSession, fresh, 500L))
+        assertFalse(remote.view.reconnecting)
+        assertNotNull(
+            "play command must not wait for old option timeout after reconnect",
+            remote.issueCommand(PlayerAction.pause, null, 550L),
+        )
+        assertTrue(remote.onSnapshot(secondSession, fresh.copy(seq = 2L), 600L))
+
+        // Same reconnect path for issuing a fresh option command immediately.
+        assertNotNull(remote.issueOptionCommand(PlayerOptionGroup.source, 13L, 650L))
+        remote.onSessionDisconnected(secondSession, 700L)
+        val thirdSession = PlayerRemoteSession("tv-1", "token-3", 3L, "Living Room TV")
+        remote.onSessionConnected(thirdSession, 800L)
+        assertNull(remote.view.pendingOptionGroup)
+        assertTrue(remote.onSnapshot(thirdSession, fresh.copy(playerGen = "gen-new-3", seq = 1L), 900L))
+        assertNotNull(
+            "option command must not wait for old option timeout after reconnect",
+            remote.issueOptionCommand(PlayerOptionGroup.source, 13L, 950L),
+        )
+    }
+
 }

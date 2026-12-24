@@ -13,6 +13,20 @@ import kotlinx.serialization.Serializable
 @Serializable
 enum class PlayerAction { play, pause, seekTo }
 
+/** Bounded selectable option (source/subtitle/audio/quality) with opaque per-generation id. */
+@Serializable
+data class PlayerOption(
+    val id: Long,
+    val label: String,
+    val disabledReason: String? = null,
+) {
+    override fun toString(): String =
+        "PlayerOption(idPresent=${id > 0L}, labelLength=${label.length}, disabled=${disabledReason != null})"
+}
+
+@Serializable
+enum class PlayerOptionGroup { source, subtitles, audio, quality }
+
 /** TV-authoritative player state. Inactive snapshots mean the TV player is closed. */
 @Serializable
 data class PlayerSnapshot(
@@ -29,12 +43,21 @@ data class PlayerSnapshot(
     val capabilities: List<String> = emptyList(),
     /** Optional bounded inline JPEG thumbnail (base64, no URL); older peers ignore the field. */
     val artworkBase64: String? = null,
+    val sourceOptions: List<PlayerOption> = emptyList(),
+    val selectedSourceId: Long? = null,
+    val subtitleOptions: List<PlayerOption> = emptyList(),
+    val selectedSubtitleId: Long? = null,
+    val audioOptions: List<PlayerOption> = emptyList(),
+    val selectedAudioId: Long? = null,
+    val qualityOptions: List<PlayerOption> = emptyList(),
+    val selectedQualityId: Long? = null,
 ) {
     override fun toString(): String =
         "PlayerSnapshot(playerGenPresent=${playerGen.isNotBlank()}, seq=$seq, active=$active, " +
             "playing=$playing, buffering=$buffering, hasTitle=${title != null}, " +
             "hasEpisode=${episodeLabel != null}, hasTvName=${tvName != null}, " +
-            "capabilityCount=${capabilities.size}, hasArtwork=${artworkBase64 != null})"
+            "capabilityCount=${capabilities.size}, hasArtwork=${artworkBase64 != null}, " +
+            "options=${sourceOptions.size}/${subtitleOptions.size}/${audioOptions.size}/${qualityOptions.size})"
 
     /** Clamps media values and cleans optional display labels before use/validation. */
     fun normalized(): PlayerSnapshot {
@@ -66,10 +89,29 @@ data class PlayerCommand(
             "action=$action, hasArg=${arg != null})"
 }
 
+/** B-only option selection envelope; old A builds ignore the unknown message type. */
+@Serializable
+data class PlayerOptionCommand(
+    val id: String,
+    val playerGen: String,
+    val group: PlayerOptionGroup,
+    val optionId: Long,
+) {
+    override fun toString(): String =
+        "PlayerOptionCommand(idPresent=${id.isNotBlank()}, playerGenPresent=${playerGen.isNotBlank()}, " +
+            "group=$group, optionIdPresent=${optionId > 0L})"
+}
+
 /** Explicit size bounds for player messages; optional data is trimmed before options. */
 object PlayerRemoteLimits {
     const val MAX_SNAPSHOT_BODY_UTF8_BYTES = 12_000
     const val MAX_COMMAND_BODY_UTF8_BYTES = 1_024
+    const val MAX_SOURCE_OPTIONS = 16
+    const val MAX_SUBTITLE_OPTIONS = 24
+    const val MAX_AUDIO_OPTIONS = 8
+    const val MAX_QUALITY_OPTIONS = 8
+    const val MAX_OPTION_LABEL_UTF8_BYTES = 128
+    const val MAX_OPTION_REASON_UTF8_BYTES = 64
     const val MAX_ARTWORK_BASE64_CHARS = 8_000
     const val MAX_ARTWORK_IMAGE_BYTES = 5_900
     const val MAX_ARTWORK_DIMENSION_PX = 512
@@ -111,6 +153,46 @@ object PlayerRemoteValidation {
             validateCapability("PlayerSnapshot.capabilities", capability)
         }
         value.artworkBase64?.let(::validateArtwork)
+        validateOptions(
+            "PlayerSnapshot.sourceOptions",
+            value.sourceOptions,
+            PlayerRemoteLimits.MAX_SOURCE_OPTIONS,
+            value.selectedSourceId,
+        )
+        validateOptions(
+            "PlayerSnapshot.subtitleOptions",
+            value.subtitleOptions,
+            PlayerRemoteLimits.MAX_SUBTITLE_OPTIONS,
+            value.selectedSubtitleId,
+        )
+        validateOptions(
+            "PlayerSnapshot.audioOptions",
+            value.audioOptions,
+            PlayerRemoteLimits.MAX_AUDIO_OPTIONS,
+            value.selectedAudioId,
+        )
+        validateOptions(
+            "PlayerSnapshot.qualityOptions",
+            value.qualityOptions,
+            PlayerRemoteLimits.MAX_QUALITY_OPTIONS,
+            value.selectedQualityId,
+        )
+    }
+
+    private fun validateOptions(field: String, options: List<PlayerOption>, max: Int, selectedId: Long?) {
+        if (options.size > max) throw WireFormatException("$field exceeds $max entries")
+        val ids = HashSet<Long>(options.size)
+        for (option in options) {
+            if (option.id <= 0L) throw WireFormatException("$field id must be positive")
+            if (!ids.add(option.id)) throw WireFormatException("$field contains a duplicate id")
+            validateLabel("$field.label", option.label, PlayerRemoteLimits.MAX_OPTION_LABEL_UTF8_BYTES)
+            option.disabledReason?.let {
+                validateLabel("$field.disabledReason", it, PlayerRemoteLimits.MAX_OPTION_REASON_UTF8_BYTES)
+            }
+        }
+        if (selectedId != null && selectedId !in ids) {
+            throw WireFormatException("$field selected id must reference an option")
+        }
     }
 
     private fun validateArtwork(value: String) {
@@ -142,6 +224,46 @@ object PlayerRemoteValidation {
             value.playerGen,
             errorField = WireField.playerGen,
         )
+    }
+
+    fun validateOptionCommand(value: PlayerOptionCommand) {
+        validateCommandId("PlayerOptionCommand.id", value.id)
+        HandoffValidation.validateOpaqueId(
+            "PlayerOptionCommand.playerGen",
+            value.playerGen,
+            errorField = WireField.playerGen,
+        )
+        if (value.optionId <= 0L) {
+            throw WireFormatException("PlayerOptionCommand.optionId must be positive", field = WireField.optionId)
+        }
+    }
+
+    private fun validateCommandId(field: String, value: String) {
+        if (value.isEmpty() ||
+            HandoffValidation.utf8Size(value) > PlayerRemoteLimits.MAX_COMMAND_ID_UTF8_BYTES
+        ) {
+            throw WireFormatException("$field exceeds 128 bytes", field = WireField.id)
+        }
+        HandoffValidation.validateOpaqueId(field, value, errorField = WireField.id)
+    }
+
+    private fun validateMediaMs(field: String, value: Long) {
+        if (value < 0L || value > PlayerRemoteLimits.MAX_POSITION_MS) {
+            throw WireFormatException("$field must be within the media duration bounds")
+        }
+    }
+
+    private fun validateLabel(field: String, value: String, maxBytes: Int) {
+        if (value.isBlank()) throw WireFormatException("$field must not be blank")
+        if (HandoffValidation.utf8Size(value) > maxBytes) {
+            throw WireFormatException("$field exceeds $maxBytes bytes")
+        }
+        if (SharedMediaUrlPolicy.containsForbiddenText(value)) {
+            throw WireFormatException("$field contains disallowed characters")
+        }
+        if (PlayerRemoteText.looksLikeUrl(value)) {
+            throw WireFormatException("$field must not contain a URL")
+        }
     }
 
     private fun validateCapability(field: String, value: String) {

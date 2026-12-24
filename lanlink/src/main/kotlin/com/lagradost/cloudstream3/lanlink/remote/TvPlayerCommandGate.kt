@@ -18,11 +18,18 @@ class TvPlayerCommandGate(private val maxIdsPerGeneration: Int = 64) {
         seen.clear()
     }
 
-    fun decide(currentGeneration: String?, command: PlayerCommand): TvPlayerCommandDecision {
+    fun decide(currentGeneration: String?, command: PlayerCommand): TvPlayerCommandDecision =
+        decide(currentGeneration, command.id, command.playerGen)
+
+    fun decide(
+        currentGeneration: String?,
+        commandId: String,
+        commandGeneration: String,
+    ): TvPlayerCommandDecision {
         if (currentGeneration == null) return TvPlayerCommandDecision.STALE_GENERATION
         observeGeneration(currentGeneration)
-        if (command.playerGen != currentGeneration) return TvPlayerCommandDecision.STALE_GENERATION
-        if (!seen.add(command.id)) return TvPlayerCommandDecision.DUPLICATE_ID
+        if (commandGeneration != currentGeneration) return TvPlayerCommandDecision.STALE_GENERATION
+        if (!seen.add(commandId)) return TvPlayerCommandDecision.DUPLICATE_ID
         while (seen.size > maxIdsPerGeneration.coerceAtLeast(1)) {
             val oldest = seen.first()
             seen.remove(oldest)

@@ -8,6 +8,7 @@ import com.lagradost.cloudstream3.lanlink.wire.HandoffReason
 import com.lagradost.cloudstream3.lanlink.wire.HandoffState
 import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
 import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingOffer
@@ -163,6 +164,7 @@ internal class TvLinkReceiverSessionPort(
     private val onPlayerSessionOpened: (ReceiverSessionTransport) -> Unit = {},
     private val onPlayerSessionClosed: (ReceiverSessionTransport) -> Unit = {},
     private val onPlayerCommand: (ReceiverSessionTransport, PlayerCommand) -> Unit = { _, _ -> },
+    private val onPlayerOptionCommand: (ReceiverSessionTransport, PlayerOptionCommand) -> Unit = { _, _ -> },
     private val continueWatchingHook: ContinueWatchingTvHook? = null,
     private val phoneNameProvider: (String) -> String? = { null },
 ) : ReceiverSessionPort, ContinueWatchingTvPort, AutoCloseable {
@@ -330,6 +332,18 @@ internal class TvLinkReceiverSessionPort(
                 onPlayerCommand(session, payload)
             } catch (error: Throwable) {
                 TvLinkFailureLog.log("player-command", error)
+            }
+            return true
+        }
+        if (payload is PlayerOptionCommand) {
+            if (!session.isLive() || !session.authorizeControl()) {
+                TvLinkLog.log("player-option drop reason=unauthorized")
+                return true
+            }
+            try {
+                onPlayerOptionCommand(session, payload)
+            } catch (error: Throwable) {
+                TvLinkFailureLog.log("player-option", error)
             }
             return true
         }

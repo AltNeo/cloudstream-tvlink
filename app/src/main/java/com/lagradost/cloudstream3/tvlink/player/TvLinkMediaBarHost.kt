@@ -6,14 +6,19 @@ import android.view.ViewGroup
 import android.widget.LinearLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,6 +26,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -66,6 +72,8 @@ import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteView
 import com.lagradost.cloudstream3.lanlink.wire.PlayerAction
+import com.lagradost.cloudstream3.lanlink.wire.PlayerOption
+import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionGroup
 import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteLimits
 import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteSeek
 import com.lagradost.cloudstream4.compose.CloudStreamThemeAppSettings
@@ -91,6 +99,11 @@ internal object PlayerMediaText {
     const val SEEK_BACK_10 = "-10 s"
     const val SEEK_FORWARD_10 = "+10 s"
     const val SLIDER_LABEL = "Seek on TV"
+    const val SOURCE = "Source"
+    const val SUBTITLES = "Subtitles"
+    const val AUDIO = "Audio"
+    const val QUALITY = "Quality"
+    const val NO_OPTIONS = "No options available"
 
     fun status(view: PlayerRemoteView): String {
         val tv = view.tvName.ifBlank { "TV" }
@@ -116,6 +129,13 @@ internal object PlayerMediaText {
     fun canSeek(view: PlayerRemoteView): Boolean =
         view.visible && view.active && view.canSeek && view.durationMs > 0L &&
             !view.reconnecting && !view.pending
+
+    fun canSelectOption(view: PlayerRemoteView, option: PlayerOption): Boolean =
+        view.visible && view.active && !view.reconnecting && !view.pending &&
+            option.disabledReason == null
+
+    fun optionLabel(option: PlayerOption, selected: Boolean): String =
+        if (selected) "✓ ${option.label}" else option.label
 
     fun seekTargetBy(view: PlayerRemoteView, deltaMs: Long): Long? {
         val max = when {
@@ -321,6 +341,7 @@ internal fun TvLinkPlayerSheet(
     onTogglePlayPause: () -> Unit,
     onSeekTo: (Long) -> Unit,
     onSeekBy: (Long) -> Unit,
+    onSelectOption: (PlayerOptionGroup, Long) -> Unit,
 ) {
     Dialog(
         onDismissRequest = onDismiss,
@@ -338,6 +359,7 @@ internal fun TvLinkPlayerSheet(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
+                    .fillMaxHeight(0.9f)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -351,6 +373,7 @@ internal fun TvLinkPlayerSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .safeDrawingPadding()
+                        .verticalScroll(rememberScrollState())
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
@@ -474,6 +497,113 @@ internal fun TvLinkPlayerSheet(
                             ) { Text(PlayerMediaText.SEEK_FORWARD_10) }
                         }
                     }
+
+                    OptionGroupSection(
+                        title = PlayerMediaText.SOURCE,
+                        group = PlayerOptionGroup.source,
+                        view = view,
+                        onSelectOption = onSelectOption,
+                    )
+                    OptionGroupSection(
+                        title = PlayerMediaText.SUBTITLES,
+                        group = PlayerOptionGroup.subtitles,
+                        view = view,
+                        onSelectOption = onSelectOption,
+                    )
+                    OptionGroupSection(
+                        title = PlayerMediaText.AUDIO,
+                        group = PlayerOptionGroup.audio,
+                        view = view,
+                        onSelectOption = onSelectOption,
+                    )
+                    OptionGroupSection(
+                        title = PlayerMediaText.QUALITY,
+                        group = PlayerOptionGroup.quality,
+                        view = view,
+                        onSelectOption = onSelectOption,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OptionGroupSection(
+    title: String,
+    group: PlayerOptionGroup,
+    view: PlayerRemoteView,
+    onSelectOption: (PlayerOptionGroup, Long) -> Unit,
+) {
+    val options = view.optionsFor(group)
+    val selectedId = view.selectedOptionId(group)
+    val groupPending = view.pendingOptionGroup == group
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(text = title, style = MaterialTheme.typography.titleSmall)
+            if (groupPending) {
+                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+            }
+        }
+        if (options.isEmpty()) {
+            Text(
+                text = PlayerMediaText.NO_OPTIONS,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                options.forEach { option ->
+                    val selected = option.id == selectedId
+                    val pendingThis = groupPending && view.pendingOptionId == option.id
+                    OutlinedButton(
+                        onClick = { onSelectOption(group, option.id) },
+                        enabled = PlayerMediaText.canSelectOption(view, option),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .widthIn(max = 220.dp),
+                        border = BorderStroke(
+                            if (selected) 2.dp else 1.dp,
+                            if (selected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.outline,
+                        ),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (pendingThis) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                            }
+                            Column {
+                                Text(
+                                    text = PlayerMediaText.optionLabel(option, selected),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                option.disabledReason?.let { reason ->
+                                    Text(
+                                        text = reason,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -536,6 +666,9 @@ internal object TvLinkMediaBarHost {
                                     PlayerMediaText.seekTargetBy(playerView, delta)?.let { target ->
                                         TvLink.sendPhonePlayerAction(PlayerAction.seekTo, target)
                                     }
+                                },
+                                onSelectOption = { group, optionId ->
+                                    TvLink.sendPhonePlayerOption(group, optionId)
                                 },
                             )
                         }

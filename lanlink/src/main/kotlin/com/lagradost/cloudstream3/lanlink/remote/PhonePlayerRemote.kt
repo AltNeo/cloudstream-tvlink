@@ -2,6 +2,9 @@ package com.lagradost.cloudstream3.lanlink.remote
 
 import com.lagradost.cloudstream3.lanlink.wire.PlayerAction
 import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerOption
+import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionGroup
 import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteLimits
 import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteSeek
 import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
@@ -43,8 +46,32 @@ data class PlayerRemoteView(
     val canPlayPause: Boolean = false,
     val canSeek: Boolean = false,
     val artworkBase64: String? = null,
+    val sourceOptions: List<PlayerOption> = emptyList(),
+    val selectedSourceId: Long? = null,
+    val subtitleOptions: List<PlayerOption> = emptyList(),
+    val selectedSubtitleId: Long? = null,
+    val audioOptions: List<PlayerOption> = emptyList(),
+    val selectedAudioId: Long? = null,
+    val qualityOptions: List<PlayerOption> = emptyList(),
+    val selectedQualityId: Long? = null,
+    val pendingOptionGroup: PlayerOptionGroup? = null,
+    val pendingOptionId: Long? = null,
 ) {
-    val pending: Boolean get() = pendingAction != null
+    val pending: Boolean get() = pendingAction != null || pendingOptionGroup != null
+
+    fun optionsFor(group: PlayerOptionGroup): List<PlayerOption> = when (group) {
+        PlayerOptionGroup.source -> sourceOptions
+        PlayerOptionGroup.subtitles -> subtitleOptions
+        PlayerOptionGroup.audio -> audioOptions
+        PlayerOptionGroup.quality -> qualityOptions
+    }
+
+    fun selectedOptionId(group: PlayerOptionGroup): Long? = when (group) {
+        PlayerOptionGroup.source -> selectedSourceId
+        PlayerOptionGroup.subtitles -> selectedSubtitleId
+        PlayerOptionGroup.audio -> selectedAudioId
+        PlayerOptionGroup.quality -> selectedQualityId
+    }
 }
 
 /** Bounded truthful confirmation metric for one issued command. */
@@ -72,6 +99,17 @@ data class OutgoingPlayerCommand(
             "sessionGeneration=$sessionGeneration)"
 }
 
+data class OutgoingPlayerOptionCommand(
+    val command: PlayerOptionCommand,
+    val peerId: String,
+    val sessionToken: String,
+    val sessionGeneration: Long,
+) {
+    override fun toString(): String =
+        "OutgoingPlayerOptionCommand(command=$command, peerPresent=${peerId.isNotBlank()}, " +
+            "sessionGeneration=$sessionGeneration)"
+}
+
 /**
  * Pure phone-side player state machine: exact-session binding, latest snapshot per generation,
  * 5 s pending failure and 10 s reconnect retention. No optimistic state changes.
@@ -81,6 +119,13 @@ class PhonePlayerRemote(
     private val pendingTimeoutMs: Long = 5_000L,
     private val reconnectRetentionMs: Long = 10_000L,
 ) {
+    private data class PendingOption(
+        val commandId: String,
+        val startedAtMs: Long,
+        val group: PlayerOptionGroup,
+        val optionId: Long,
+    )
+
     private data class Pending(
         val commandId: String,
         val startedAtMs: Long,
@@ -99,6 +144,7 @@ class PhonePlayerRemote(
     private var lastSeq: Long = -1L
     private val retiredGens = LinkedHashSet<String>()
     private var pending: Pending? = null
+    private var pendingOption: PendingOption? = null
     private var latencyCandidate: Pending? = null
     private var pendingConfirmation: PlayerRemoteConfirmation? = null
     private var skippedConfirmation: PlayerAction? = null
@@ -114,6 +160,7 @@ class PhonePlayerRemote(
         lastSeq = -1L
         retiredGens.clear()
         pending = null
+        pendingOption = null
         latencyCandidate = null
         pendingConfirmation = null
         skippedConfirmation = null
@@ -122,6 +169,8 @@ class PhonePlayerRemote(
         val updated = view.copy(
             reconnecting = true,
             pendingAction = null,
+            pendingOptionGroup = null,
+            pendingOptionId = null,
             failed = false,
             tvName = next.tvName.ifBlank { view.tvName },
         )
@@ -138,6 +187,7 @@ class PhonePlayerRemote(
         lastSeq = -1L
         retiredGens.clear()
         pending = null
+        pendingOption = null
         latencyCandidate = null
         pendingConfirmation = null
         skippedConfirmation = null
@@ -149,6 +199,8 @@ class PhonePlayerRemote(
         val updated = view.copy(
             reconnecting = true,
             pendingAction = null,
+            pendingOptionGroup = null,
+            pendingOptionId = null,
             failed = false,
         )
         if (updated == view) return false
@@ -174,6 +226,7 @@ class PhonePlayerRemote(
         }
         lastSeq = snapshot.seq
         pending = null
+        pendingOption = null
         disconnectDeadlineMs = null
         val candidate = latencyCandidate
         if (candidate != null) {
@@ -227,6 +280,14 @@ class PhonePlayerRemote(
             canPlayPause = snapshot.capabilities.contains("playPause"),
             canSeek = snapshot.capabilities.contains("seek"),
             artworkBase64 = snapshot.artworkBase64,
+            sourceOptions = snapshot.sourceOptions,
+            selectedSourceId = snapshot.selectedSourceId,
+            subtitleOptions = snapshot.subtitleOptions,
+            selectedSubtitleId = snapshot.selectedSubtitleId,
+            audioOptions = snapshot.audioOptions,
+            selectedAudioId = snapshot.selectedAudioId,
+            qualityOptions = snapshot.qualityOptions,
+            selectedQualityId = snapshot.selectedQualityId,
         )
         if (next == view) return false
         view = next
@@ -239,6 +300,12 @@ class PhonePlayerRemote(
         if (activePending != null && nowMs >= activePending.startedAtMs + pendingTimeoutMs) {
             pending = null
             view = view.copy(pendingAction = null, failed = true)
+            changed = true
+        }
+        val activeOption = pendingOption
+        if (activeOption != null && nowMs >= activeOption.startedAtMs + pendingTimeoutMs) {
+            pendingOption = null
+            view = view.copy(pendingOptionGroup = null, pendingOptionId = null, failed = true)
             changed = true
         }
         val candidate = latencyCandidate
@@ -285,10 +352,42 @@ class PhonePlayerRemote(
         const val SEEK_CONFIRM_TOLERANCE_MS = 1_000L
     }
 
+    fun issueOptionCommand(
+        group: PlayerOptionGroup,
+        optionId: Long,
+        nowMs: Long,
+    ): OutgoingPlayerOptionCommand? {
+        val liveSession = session ?: return null
+        val gen = currentGen ?: return null
+        if (!view.visible || !view.active || view.reconnecting || pending != null || pendingOption != null) return null
+        val options = view.optionsFor(group)
+        val option = options.firstOrNull { it.id == optionId } ?: return null
+        if (option.disabledReason != null) return null
+        if (view.selectedOptionId(group) == optionId) return null
+        val command = PlayerOptionCommand(
+            id = newId(),
+            playerGen = gen,
+            group = group,
+            optionId = optionId,
+        )
+        pendingOption = PendingOption(command.id, nowMs, group, optionId)
+        view = view.copy(
+            pendingOptionGroup = group,
+            pendingOptionId = optionId,
+            failed = false,
+        )
+        return OutgoingPlayerOptionCommand(
+            command = command,
+            peerId = liveSession.peerId,
+            sessionToken = liveSession.sessionToken,
+            sessionGeneration = liveSession.sessionGeneration,
+        )
+    }
+
     fun issueCommand(action: PlayerAction, arg: Long?, nowMs: Long): OutgoingPlayerCommand? {
         val liveSession = session ?: return null
         val gen = currentGen ?: return null
-        if (!view.visible || !view.active || view.reconnecting || pending != null) return null
+        if (!view.visible || !view.active || view.reconnecting || pending != null || pendingOption != null) return null
         val normalizedArg: Long? = when (action) {
             PlayerAction.play, PlayerAction.pause -> {
                 if (!view.canPlayPause || arg != null) return null
@@ -329,7 +428,12 @@ class PhonePlayerRemote(
         latencyCandidate = nextPending
         pendingConfirmation = null
         skippedConfirmation = null
-        view = view.copy(pendingAction = action, failed = false)
+        view = view.copy(
+            pendingAction = action,
+            pendingOptionGroup = null,
+            pendingOptionId = null,
+            failed = false,
+        )
         return OutgoingPlayerCommand(
             command = command,
             peerId = liveSession.peerId,

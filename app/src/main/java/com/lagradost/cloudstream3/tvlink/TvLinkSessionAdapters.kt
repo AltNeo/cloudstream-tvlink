@@ -7,6 +7,7 @@ import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingRequest
 import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingResult
 import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
 import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingOffer
@@ -166,6 +167,12 @@ interface TvLinkPhoneLiveGateway {
     suspend fun sendStatus(status: HandoffStatus, expectedSessionToken: String, expectedSessionGeneration: Long): Boolean
     suspend fun sendPlayerCommand(
         command: PlayerCommand,
+        expectedPeerId: String,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean = false
+    suspend fun sendPlayerOptionCommand(
+        command: PlayerOptionCommand,
         expectedPeerId: String,
         expectedSessionToken: String,
         expectedSessionGeneration: Long,

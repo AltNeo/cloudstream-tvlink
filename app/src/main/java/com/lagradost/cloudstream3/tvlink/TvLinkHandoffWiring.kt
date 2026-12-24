@@ -1,6 +1,7 @@
 package com.lagradost.cloudstream3.tvlink
 
 import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionCommand
 import com.lagradost.cloudstream3.tvlink.handoff.HeaderCachePort
 import com.lagradost.cloudstream3.tvlink.handoff.HeaderCacheWriter
 import com.lagradost.cloudstream3.tvlink.handoff.PhoneResumePositionStore
@@ -158,6 +159,7 @@ internal fun createProductionReceiverSessionPort(
     onPlayerSessionOpened: (ReceiverSessionTransport) -> Unit = {},
     onPlayerSessionClosed: (ReceiverSessionTransport) -> Unit = {},
     onPlayerCommand: (ReceiverSessionTransport, PlayerCommand) -> Unit = { _, _ -> },
+    onPlayerOptionCommand: (ReceiverSessionTransport, PlayerOptionCommand) -> Unit = { _, _ -> },
     continueWatchingHook: ContinueWatchingTvHook? = null,
     phoneNameProvider: (String) -> String? = { null },
 ): TvLinkReceiverSessionPort = TvLinkReceiverSessionPort(
@@ -170,6 +172,7 @@ internal fun createProductionReceiverSessionPort(
     onPlayerSessionOpened = onPlayerSessionOpened,
     onPlayerSessionClosed = onPlayerSessionClosed,
     onPlayerCommand = onPlayerCommand,
+    onPlayerOptionCommand = onPlayerOptionCommand,
     continueWatchingHook = continueWatchingHook,
     phoneNameProvider = phoneNameProvider,
 )

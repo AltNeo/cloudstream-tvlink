@@ -9,6 +9,7 @@ import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.FragmentManager
 import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteLimits
 import com.lagradost.cloudstream3.tvlink.PlayerRemotePort
 import com.lagradost.cloudstream3.tvlink.ReceiverSessionTransport
@@ -124,11 +125,33 @@ internal object TvLinkPlayerBridge {
                     "player-latency stage=tv-receive-to-action action=${command.action.name} " +
                         "ms=${boundedMs(actionAtMs - receivedAtMs)} result=ok",
                 )
-                controller.forceSnapshot()?.let(broadcaster::publish)
-                mainHandler.removeCallbacks(afterActionResample)
-                mainHandler.postDelayed(afterActionResample, ACTION_RESAMPLE_MS)
+                publishAfterAction()
             }
         }
+    }
+
+    fun onOptionCommand(session: ReceiverSessionTransport, command: PlayerOptionCommand) {
+        val receivedAtMs = nowMonotonic()
+        onMain {
+            controller.refreshGeneration()?.let(broadcaster::publish)
+            val executed = controller.executeOptionCommand(command) {
+                session.isLive() && session.authorizeControl()
+            }
+            if (executed) {
+                val actionAtMs = nowMonotonic()
+                TvLinkLog.log(
+                    "player-latency stage=tv-receive-to-option group=${command.group.name} " +
+                        "ms=${boundedMs(actionAtMs - receivedAtMs)} result=ok",
+                )
+                publishAfterAction()
+            }
+        }
+    }
+
+    private fun publishAfterAction() {
+        controller.forceSnapshot()?.let(broadcaster::publish)
+        mainHandler.removeCallbacks(afterActionResample)
+        mainHandler.postDelayed(afterActionResample, ACTION_RESAMPLE_MS)
     }
 
     private fun attachPlayer(fragment: GeneratorPlayer) {
