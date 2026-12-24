@@ -16,6 +16,8 @@ import com.lagradost.cloudstream3.tvlink.player.PhonePlayerObserver
 import com.lagradost.cloudstream3.tvlink.player.PlayerRuntimeSessionSync
 import com.lagradost.cloudstream3.tvlink.player.PlayerSessionCoordinator
 import com.lagradost.cloudstream3.tvlink.player.toPlayerRemoteSession
+import com.lagradost.cloudstream3.tvlink.cw.ContinueWatchingPhoneResolver
+import com.lagradost.cloudstream3.tvlink.cw.ContinueWatchingTvHook
 import com.lagradost.cloudstream3.tvlink.handoff.TvTarget
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -58,12 +60,41 @@ internal fun createProductionPhoneHandoff(
     scope.coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { backend.close() }
     val playerSessions = PlayerSessionCoordinator(playerObserver, log = { TvLinkLog.log(it) })
     val playerSync = PlayerRuntimeSessionSync(playerSessions) { runtime.targets.value }
+    val cwResolver = ContinueWatchingPhoneResolver(
+        sendResult = { target, result ->
+            runtime.sendContinueWatchingResult(
+                result,
+                target.peerId,
+                target.sessionToken,
+                target.sessionGeneration,
+            )
+        },
+        sendHandoff = { peerId, request -> backend.send(peerId, request) },
+        currentTarget = { runtime.targets.value.firstOrNull() },
+        profileFor = { target -> contextForTarget(target)?.localProfile },
+        clockMs = { System.currentTimeMillis() },
+    )
     // All session/lifecycle/profile/target transitions are actor events; no timers outside actor.
     scope.launch {
         runtime.incoming.collect { event ->
             val message = event.message
             if (message is TvLinkPhoneInbound.PlayerSnapshot) {
                 playerSync.onSnapshot(event.target, message.snapshot)
+                return@collect
+            }
+            if (message is TvLinkPhoneInbound.ContinueWatchingRequest) {
+                val current = runtime.targets.value.firstOrNull()
+                val target = event.target
+                if (current != null && current.peerId == target.peerId &&
+                    current.sessionToken == target.sessionToken &&
+                    current.sessionGeneration == target.sessionGeneration
+                ) {
+                    cwResolver.onRequest(scope, target, message.request)
+                }
+                return@collect
+            }
+            if (message is TvLinkPhoneInbound.ContinueWatchingCancel) {
+                cwResolver.onCancel(event.target, message.cancel)
                 return@collect
             }
             val context = contextForTarget(event.target)
@@ -127,6 +158,8 @@ internal fun createProductionReceiverSessionPort(
     onPlayerSessionOpened: (ReceiverSessionTransport) -> Unit = {},
     onPlayerSessionClosed: (ReceiverSessionTransport) -> Unit = {},
     onPlayerCommand: (ReceiverSessionTransport, PlayerCommand) -> Unit = { _, _ -> },
+    continueWatchingHook: ContinueWatchingTvHook? = null,
+    phoneNameProvider: (String) -> String? = { null },
 ): TvLinkReceiverSessionPort = TvLinkReceiverSessionPort(
     store = bindingStore,
     launcher = launcher,
@@ -137,4 +170,6 @@ internal fun createProductionReceiverSessionPort(
     onPlayerSessionOpened = onPlayerSessionOpened,
     onPlayerSessionClosed = onPlayerSessionClosed,
     onPlayerCommand = onPlayerCommand,
+    continueWatchingHook = continueWatchingHook,
+    phoneNameProvider = phoneNameProvider,
 )

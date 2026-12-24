@@ -109,6 +109,18 @@ object WireCodec {
             decodeBody(PlayerCommand.serializer(), body, "PlayerCommand")
                 .also(PlayerRemoteValidation::validateCommand)
         },
+        "ContinueWatchingRequest" to { body ->
+            decodeBody(ContinueWatchingRequest.serializer(), body, "ContinueWatchingRequest")
+                .also(ContinueWatchingValidation::validateRequest)
+        },
+        "ContinueWatchingCancel" to { body ->
+            decodeBody(ContinueWatchingCancel.serializer(), body, "ContinueWatchingCancel")
+                .also(ContinueWatchingValidation::validateCancel)
+        },
+        "ContinueWatchingResult" to { body ->
+            decodeBody(ContinueWatchingResult.serializer(), body, "ContinueWatchingResult")
+                .also(ContinueWatchingValidation::validateResult)
+        },
     )
 
     fun helloEnvelope(value: Hello, sequence: Long): WireEnvelope {
@@ -159,6 +171,21 @@ object WireCodec {
     fun playerCommandEnvelope(value: PlayerCommand, sequence: Long): WireEnvelope {
         PlayerRemoteValidation.validateCommand(value)
         return envelope("PlayerCommand", sequence, PlayerCommand.serializer(), value)
+    }
+
+    fun continueWatchingRequestEnvelope(value: ContinueWatchingRequest, sequence: Long): WireEnvelope {
+        ContinueWatchingValidation.validateRequest(value)
+        return envelope("ContinueWatchingRequest", sequence, ContinueWatchingRequest.serializer(), value)
+    }
+
+    fun continueWatchingCancelEnvelope(value: ContinueWatchingCancel, sequence: Long): WireEnvelope {
+        ContinueWatchingValidation.validateCancel(value)
+        return envelope("ContinueWatchingCancel", sequence, ContinueWatchingCancel.serializer(), value)
+    }
+
+    fun continueWatchingResultEnvelope(value: ContinueWatchingResult, sequence: Long): WireEnvelope {
+        ContinueWatchingValidation.validateResult(value)
+        return envelope("ContinueWatchingResult", sequence, ContinueWatchingResult.serializer(), value)
     }
 
     fun encode(envelope: WireEnvelope): String {
@@ -235,6 +262,8 @@ object WireCodec {
             "Handoff" -> HandoffLimits.MAX_HANDOFF_BODY_UTF8_BYTES
             "PlayerSnapshot" -> PlayerRemoteLimits.MAX_SNAPSHOT_BODY_UTF8_BYTES
             "PlayerCommand" -> PlayerRemoteLimits.MAX_COMMAND_BODY_UTF8_BYTES
+            "ContinueWatchingRequest" -> ContinueWatchingLimits.MAX_REQUEST_BODY_UTF8_BYTES
+            "ContinueWatchingCancel", "ContinueWatchingResult" -> ContinueWatchingLimits.MAX_CONTROL_BODY_UTF8_BYTES
             else -> null
         }
         if (bodyLimit != null) {

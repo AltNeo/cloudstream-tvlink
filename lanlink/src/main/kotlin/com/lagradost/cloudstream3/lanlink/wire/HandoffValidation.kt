@@ -64,6 +64,7 @@ object HandoffValidation {
         if (preferredLink != null && preferredLink !in value.links.indices) {
             throw WireFormatException("Handoff.preferredLink must index a link")
         }
+        value.correlationId?.let { validateOpaqueId("Handoff.correlationId", it) }
     }
 
     fun validateDisplayName(value: DisplayName) {

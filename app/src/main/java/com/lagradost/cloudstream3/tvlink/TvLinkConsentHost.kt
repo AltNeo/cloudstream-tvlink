@@ -1,5 +1,8 @@
 package com.lagradost.cloudstream3.tvlink
 
+import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingCancel
+import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingRequest
+import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingResult
 import com.lagradost.cloudstream3.lanlink.wire.Handoff
 import com.lagradost.cloudstream3.lanlink.wire.HandoffReason
 import com.lagradost.cloudstream3.lanlink.wire.HandoffState
@@ -65,6 +68,9 @@ import com.lagradost.cloudstream3.tvlink.handoff.TvCacheWrite
 import com.lagradost.cloudstream3.tvlink.handoff.TvRevokeBinding
 import com.lagradost.cloudstream3.tvlink.handoff.TvResumePositionWriter
 import com.lagradost.cloudstream3.tvlink.handoff.TvPersistBinding
+import com.lagradost.cloudstream3.tvlink.cw.ContinueWatchingTvHook
+import com.lagradost.cloudstream3.tvlink.cw.ContinueWatchingTvPort
+import com.lagradost.cloudstream3.tvlink.cw.CwLivePhone
 import com.lagradost.cloudstream3.tvlink.tvConsentProjection
 import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
@@ -157,7 +163,9 @@ internal class TvLinkReceiverSessionPort(
     private val onPlayerSessionOpened: (ReceiverSessionTransport) -> Unit = {},
     private val onPlayerSessionClosed: (ReceiverSessionTransport) -> Unit = {},
     private val onPlayerCommand: (ReceiverSessionTransport, PlayerCommand) -> Unit = { _, _ -> },
-) : ReceiverSessionPort, AutoCloseable {
+    private val continueWatchingHook: ContinueWatchingTvHook? = null,
+    private val phoneNameProvider: (String) -> String? = { null },
+) : ReceiverSessionPort, ContinueWatchingTvPort, AutoCloseable {
     private val core = HandoffActorCore("tv")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainDispatcher: CoroutineDispatcher get() = launcher.actorMainDispatcher
@@ -254,6 +262,13 @@ internal class TvLinkReceiverSessionPort(
             return null
         }
         val old = state.ctx
+        if (old != null && old.session.localProfile != newCtx.session.localProfile) {
+            try {
+                continueWatchingHook?.onContinueWatchingProfileChanged(session, newCtx.session.localProfile)
+            } catch (error: Throwable) {
+                TvLinkFailureLog.log("cw-profile-change", error)
+            }
+        }
         if (old != newCtx) {
             reduceAndApply(TvContextChanged(
                 ctx = newCtx,
@@ -287,6 +302,11 @@ internal class TvLinkReceiverSessionPort(
         } catch (error: Throwable) {
             TvLinkFailureLog.log("player-session-close", error)
         }
+        try {
+            continueWatchingHook?.onContinueWatchingSessionEnded(session)
+        } catch (error: Throwable) {
+            TvLinkFailureLog.log("cw-session-close", error)
+        }
         submit {
             val origin = sessionOrigin(session) ?: return@submit
             core.closeSession(origin)
@@ -314,6 +334,37 @@ internal class TvLinkReceiverSessionPort(
             return true
         }
         if (payload is PlayerSnapshot) return true
+        if (payload is ContinueWatchingResult) {
+            try {
+                continueWatchingHook?.onContinueWatchingResult(session, payload)
+            } catch (error: Throwable) {
+                TvLinkFailureLog.log("cw-result", error)
+            }
+            return true
+        }
+        if (payload is ContinueWatchingRequest || payload is ContinueWatchingCancel) return true
+        if (payload is Handoff) {
+            val correlation = payload.correlationId
+            val hook = continueWatchingHook
+            if (correlation != null && hook != null) {
+                val allowed = try {
+                    hook.onHandoffReceipt(session, payload, cwProfile(session))
+                } catch (error: Throwable) {
+                    TvLinkFailureLog.log("cw-handoff-receipt", error)
+                    false
+                }
+                if (!allowed) {
+                    try {
+                        session.sendStatus(
+                            HandoffStatus(payload.id, HandoffState.REJECTED, HandoffReason.unsupported),
+                        )
+                    } catch (_: Throwable) {
+                        // Best effort; stale correlated handoff never reaches the actor.
+                    }
+                    return true
+                }
+            }
+        }
         submit {
             val origin = register(session)
             val owner = currentActiveOrigin()
@@ -347,6 +398,62 @@ internal class TvLinkReceiverSessionPort(
         }
         return true
     }
+
+    private fun cwProfile(session: ReceiverSessionTransport): ProfileSnapshot? = try {
+        contextProvider(session)?.localProfile
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun cwSession(phone: CwLivePhone): ReceiverSessionTransport? =
+        sessionById.values.firstOrNull { session ->
+            session.authenticatedPeerId == phone.peerId &&
+                session.sessionToken == phone.sessionToken &&
+                session.sessionGeneration == phone.sessionGeneration &&
+                session.isLive()
+        }
+
+    override fun livePhones(): List<CwLivePhone> {
+        val result = ArrayList<CwLivePhone>()
+        val ordered = sessionById.entries.sortedBy { it.key }
+        for ((id, session) in ordered) {
+            if (!session.isLive()) continue
+            val play = try { session.authorizePlay() } catch (_: Throwable) { false }
+            if (!play) continue
+            val name = phoneNameProvider(session.authenticatedPeerId)?.takeIf { it.isNotBlank() } ?: "Phone"
+            result += CwLivePhone(
+                peerId = session.authenticatedPeerId,
+                sessionToken = session.sessionToken,
+                sessionGeneration = session.sessionGeneration,
+                name = name,
+                connectionOrder = id,
+                playGranted = true,
+            )
+        }
+        return result
+    }
+
+    override fun profileFor(phone: CwLivePhone): ProfileSnapshot? =
+        cwSession(phone)?.let { cwProfile(it) }
+
+    override fun profileForSession(peerId: String, token: String, generation: Long): ProfileSnapshot? =
+        sessionById.values.firstOrNull {
+            it.authenticatedPeerId == peerId && it.sessionToken == token && it.sessionGeneration == generation
+        }?.let { cwProfile(it) }
+
+    override fun sendRequest(phone: CwLivePhone, request: ContinueWatchingRequest): Boolean =
+        try {
+            cwSession(phone)?.sendContinueWatchingRequest(request) == true
+        } catch (_: Throwable) {
+            false
+        }
+
+    override fun sendCancel(phone: CwLivePhone, cancel: ContinueWatchingCancel): Boolean =
+        try {
+            cwSession(phone)?.sendContinueWatchingCancel(cancel) == true
+        } catch (_: Throwable) {
+            false
+        }
 
     fun promptRendered(handle: TvLinkOperationHandle, resumed: Boolean): Boolean {
         val origin = handle.origin ?: return false
@@ -430,6 +537,13 @@ internal class TvLinkReceiverSessionPort(
         } else null
         publishedPrompt = desiredPrompt
         mutablePrompt.value = desiredPrompt
+        if (desiredPrompt != null) {
+            try {
+                continueWatchingHook?.onContinueWatchingPromptShown()
+            } catch (error: Throwable) {
+                TvLinkFailureLog.log("cw-prompt-shown", error)
+            }
+        }
     }
 
     private fun applyEffects(effects: List<TvEffect>) {
@@ -587,6 +701,12 @@ internal class TvLinkReceiverSessionPort(
                     handoff = effect.handoff,
                     accountKeyIndex = effect.handoff.profile.tvAccountKeyIndex,
                     beforeWrite = {
+                        val hook = continueWatchingHook
+                        if (effect.handoff.correlationId != null && hook != null) {
+                            check(hook.onHandoffBeforeWrite(session, effect.handoff, cwProfile(session))) {
+                                "CwCorrelation"
+                            }
+                        }
                         lease.requireValid()
                         val actorLease = core.authorize(effect.origin, effect.actorOpId) {
                             val currentSession = sessionById[effect.origin.sessionInstanceId]
@@ -618,9 +738,30 @@ internal class TvLinkReceiverSessionPort(
                         plan.token.state.get() != ActorNavToken.VALID) {
                         TvNavigationOutcome.NOT_RUN
                     } else {
-                        val generator = RemoteLinkGenerator(listOf(mapped.episode), mapped.links, mapped.subtitles, mapped.preferredLink)
-                        if (!plan.token.tryNavigate()) TvNavigationOutcome.NOT_RUN
-                        else launcher.actorHostPort.navigateOutcome(finalSnapshot, generator, session) { acceptedFact.set(true) }
+                        val hook = continueWatchingHook
+                        val correlationOk = if (effect.handoff.correlationId == null || hook == null) {
+                            true
+                        } else {
+                            try {
+                                hook.onHandoffClaimNavigation(session, effect.handoff, cwProfile(session))
+                            } catch (error: Throwable) {
+                                TvLinkFailureLog.log("cw-claim", error)
+                                false
+                            }
+                        }
+                        if (!correlationOk || !plan.token.tryNavigate()) {
+                            TvNavigationOutcome.NOT_RUN
+                        } else {
+                            val generator = RemoteLinkGenerator(listOf(mapped.episode), mapped.links, mapped.subtitles, mapped.preferredLink)
+                            launcher.actorHostPort.navigateOutcome(finalSnapshot, generator, session) {
+                                acceptedFact.set(true)
+                                try {
+                                    continueWatchingHook?.onHandoffLaunched(session, effect.handoff)
+                                } catch (error: Throwable) {
+                                    TvLinkFailureLog.log("cw-launched", error)
+                                }
+                            }
+                        }
                     }
                 }
             },

@@ -2,6 +2,9 @@ package com.lagradost.cloudstream3.tvlink
 
 import com.lagradost.cloudstream3.lanlink.wire.Handoff
 import com.lagradost.cloudstream3.lanlink.wire.HandoffState
+import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingCancel
+import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingRequest
+import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingResult
 import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
 import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
@@ -88,6 +91,12 @@ internal class ReceiverSessionTransport(
     fun sendPlayerSnapshot(snapshot: PlayerSnapshot): Boolean =
         encodeAndSend { WireCodec.playerSnapshotEnvelope(snapshot, sequence.incrementAndGet()) }
 
+    fun sendContinueWatchingRequest(request: ContinueWatchingRequest): Boolean =
+        encodeAndSend { WireCodec.continueWatchingRequestEnvelope(request, sequence.incrementAndGet()) }
+
+    fun sendContinueWatchingCancel(cancel: ContinueWatchingCancel): Boolean =
+        encodeAndSend { WireCodec.continueWatchingCancelEnvelope(cancel, sequence.incrementAndGet()) }
+
     /** Returns true only on the first close transition. */
     fun markClosed(): Boolean = synchronized(lock) {
         if (closed) false else {
@@ -131,6 +140,8 @@ sealed interface TvLinkPhoneInbound {
     data class Decision(val decision: ProfileBindingDecision) : TvLinkPhoneInbound
     data class Offer(val offer: ProfileBindingOffer) : TvLinkPhoneInbound
     data class PlayerSnapshot(val snapshot: com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot) : TvLinkPhoneInbound
+    data class ContinueWatchingRequest(val request: com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingRequest) : TvLinkPhoneInbound
+    data class ContinueWatchingCancel(val cancel: com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingCancel) : TvLinkPhoneInbound
 }
 
 /** Inbound event bound to the exact originating live session snapshot (never currentSession). */
@@ -153,6 +164,12 @@ interface TvLinkPhoneLiveGateway {
     suspend fun sendStatus(status: HandoffStatus, expectedSessionToken: String, expectedSessionGeneration: Long): Boolean
     suspend fun sendPlayerCommand(
         command: PlayerCommand,
+        expectedPeerId: String,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean = false
+    suspend fun sendContinueWatchingResult(
+        result: ContinueWatchingResult,
         expectedPeerId: String,
         expectedSessionToken: String,
         expectedSessionGeneration: Long,

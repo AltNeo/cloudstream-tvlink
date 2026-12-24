@@ -29,6 +29,7 @@ import com.lagradost.cloudstream3.tvlink.handoff.UpstreamHeaderCachePort
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingStore
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileSnapshot
 import com.lagradost.cloudstream3.tvlink.handoff.TvLauncher
+import com.lagradost.cloudstream3.tvlink.cw.ContinueWatchingTvPort
 import com.lagradost.cloudstream3.tvlink.player.TvLinkMediaBarHost
 import com.lagradost.cloudstream3.tvlink.player.TvLinkPlayerBridge
 import com.lagradost.cloudstream3.tvlink.player.TvLinkPlayerController
@@ -130,6 +131,9 @@ internal object TvLink {
     /** Real TV consent host port for the future UI host (Sonnet 7ff). */
     internal fun receiverConsentPort(): TvLinkReceiverSessionPort? =
         receiverSessionPort as? TvLinkReceiverSessionPort
+
+    internal fun continueWatchingPort(): ContinueWatchingTvPort? =
+        receiverSessionPort as? ContinueWatchingTvPort
 
     internal val receiverOwnedPrompt: StateFlow<TvLinkOwnedPrompt?> = receiverOwnedPromptFlow
 
@@ -286,6 +290,8 @@ internal object TvLink {
                         onPlayerCommand = { session, command ->
                             TvLinkPlayerBridge.onCommand(session, command)
                         },
+                        continueWatchingHook = TvLinkContinueWatching,
+                        phoneNameProvider = { peerId -> receiverState?.peer(peerId)?.name },
                     ).also { port ->
                         ioScope.launch {
                             port.prompt.collect { receiverOwnedPromptFlow.value = it }

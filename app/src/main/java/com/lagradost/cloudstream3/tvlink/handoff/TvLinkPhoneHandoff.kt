@@ -217,7 +217,7 @@ internal class TvLinkPhoneHandoff(
 
     private suspend fun prepareHandoff(request: SendToTvRequest, mappedResult: (MappedHandoff) -> Unit): MappedHandoff {
         val parentId = request.episode.parentId
-        val cached = try { headerCache.read(parentId.toString()) }
+        val cached = request.headerOverride ?: try { headerCache.read(parentId.toString()) }
         catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) { null }
             ?: throw PreflightFailure(HandoffFailure.NO_LINKS)
@@ -365,6 +365,8 @@ internal class TvLinkPhoneHandoff(
                     return@submit
                 }
                 is TvLinkPhoneInbound.PlayerSnapshot -> return@submit
+                is TvLinkPhoneInbound.ContinueWatchingRequest -> return@submit
+                is TvLinkPhoneInbound.ContinueWatchingCancel -> return@submit
             }
             reduceAndApply(event)
         }
@@ -557,6 +559,7 @@ internal class TvLinkPhoneHandoff(
                         subs = mapped.subs,
                         preferredLink = mapped.preferredLink,
                         startPositionMs = mapped.episode.position,
+                        correlationId = effect.request.correlationId,
                     )
                     WireCodec.encode(WireCodec.handoffEnvelope(handoff, sequence = 0L))
                     val binding = transportBinding(effect.origin, effect.actorOpId)
