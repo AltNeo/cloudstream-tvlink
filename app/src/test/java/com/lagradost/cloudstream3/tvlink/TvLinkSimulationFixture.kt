@@ -451,6 +451,19 @@ internal class SimTvPlayerBridge(
         throw AssertionError("missing field $name on ${type.name}")
     }
 
+    /** TV-reported player close (what the TV sends when the player screen ends). */
+    fun closePlayer() {
+        synchronized(lock) {
+            if (closed) return
+            val stale = controllerSource
+            attachedSource = null
+            controllerSource = null
+            currentPlayer?.stop()
+            val snapshot = (if (stale != null) controller.detach(stale) else null) ?: controller.idleSnapshot()
+            broadcaster.publish(snapshot)
+        }
+    }
+
     fun onSessionOpened(session: ReceiverSessionTransport) {
         broadcaster.register(session) { snapshot -> session.sendPlayerSnapshot(snapshot) }
         synchronized(lock) {
@@ -1024,6 +1037,8 @@ internal class TvLinkSimulationFixture(
         awaitPhoneTargetChangedToken(oldToken)
         waitUntil(5_000L) { phoneWiring.backend.isSendable(tvDeviceId) }
     }
+
+    fun closeTvPlayer() { tvBridge?.closePlayer() }
 
     fun setPhoneForeground(foreground: Boolean) {
         phoneRuntime.setForeground(foreground)
