@@ -327,6 +327,23 @@ private class SimPairingInvite(
  * glue. Next/previous/countdown behavior must live in production classes called by both, never
  * here.
  */
+/** Real remote source plus a fake system volume, so snapshots carry volume and commands change it. */
+internal class SimVolumeSource(
+    private val delegate: com.lagradost.cloudstream3.tvlink.player.PlayerRemoteSource,
+    private val bridge: SimTvPlayerBridge,
+) : com.lagradost.cloudstream3.tvlink.player.PlayerRemoteSource by delegate {
+    override fun buildSnapshot(playerGen: String, seq: Long, tvName: String) =
+        delegate.buildSnapshot(playerGen, seq, tvName).copy(
+            volume = com.lagradost.cloudstream3.lanlink.wire.PlayerVolume(0, bridge.tvVolumeLevel, 15),
+        )
+
+    override fun executePlayerVolumeCommand(command: PlayerVolumeCommand): Boolean {
+        bridge.volumeCommandLevels += command.level
+        bridge.tvVolumeLevel = command.level
+        return true
+    }
+}
+
 internal class SimTvPlayerBridge(
     private val clock: SimulationClock,
     private val tvName: String = "Living Room TV",
@@ -340,8 +357,12 @@ internal class SimTvPlayerBridge(
     )
     private val broadcaster = PlayerSnapshotBroadcaster(log = { TvLinkLog.log(it) })
     private val scheduler = clock.newScheduler()
-    private var attachedSource: com.lagradost.cloudstream3.tvlink.PlayerRemotePort? = null
-    private var controllerSource: com.lagradost.cloudstream3.tvlink.PlayerRemotePort? = null
+    private var attachedSource: com.lagradost.cloudstream3.tvlink.player.PlayerRemoteSource? = null
+    private var controllerSource: com.lagradost.cloudstream3.tvlink.player.PlayerRemoteSource? = null
+
+    /** Fake TV system volume (0..15) exposed through the real snapshot/command path. */
+    @Volatile var tvVolumeLevel: Int = 5
+    val volumeCommandLevels = CopyOnWriteArrayList<Int>()
     private var samplingAlarm: TransportAlarm? = null
     private var afterActionAlarm: TransportAlarm? = null
     private var samplingScheduled = false
@@ -393,7 +414,7 @@ internal class SimTvPlayerBridge(
     fun attachPlayer(episode: ResultEpisode, links: List<VideoLink>): SimTvPlayer = synchronized(lock) {
         val player = SimTvPlayer(clock, defaultDurationMs)
         val generator = buildGeneratorPlayer(episode, links, player)
-        val source = generator.remotePort
+        val source = SimVolumeSource(generator.remotePort, this)
         attachedSource = source
         controllerSource = null
         currentPlayer = player
@@ -1037,6 +1058,10 @@ internal class TvLinkSimulationFixture(
         awaitPhoneTargetChangedToken(oldToken)
         waitUntil(5_000L) { phoneWiring.backend.isSendable(tvDeviceId) }
     }
+
+    val tvVolumeLevel: Int get() = requireNotNull(tvBridge).tvVolumeLevel
+    val volumeCommandLevels: List<Int> get() = requireNotNull(tvBridge).volumeCommandLevels
+    fun setPhoneVolume(level: Int) = phoneController.setVolume(level)
 
     fun closeTvPlayer() { tvBridge?.closePlayer() }
 

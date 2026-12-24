@@ -137,6 +137,7 @@ class TvLinkPhoneService : Service() {
         if (model.waiting) return
         val view = model.view
         val clamped = PlayerRemoteSeek.clamp(target.coerceAtLeast(0L), view.durationMs) ?: return
+        gate.noteSeek()
         TvLink.sendPhonePlayerAction(PlayerAction.seekTo, clamped)
     }
 
@@ -176,7 +177,7 @@ class TvLinkPhoneService : Service() {
             title = view.title, episode = view.episodeLabel, artHash = artKey,
             durationMs = view.durationMs, state = pb.state, canSeek = pb.canSeek,
             canPlayPause = pb.canPlayPause, showPrevious = pb.showPrevious, showNext = pb.showNext,
-            waiting = model.waiting, starting = model.starting, tvName = view.tvName,
+            waiting = model.waiting, starting = model.starting, finding = model.finding, tvName = view.tvName,
             hasSession = session != null,
         )
         val decision = gate.decide(key, pb.positionMs, pb.speed, android.os.SystemClock.elapsedRealtime())

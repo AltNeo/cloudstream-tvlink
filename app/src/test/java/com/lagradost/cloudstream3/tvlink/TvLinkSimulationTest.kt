@@ -428,6 +428,29 @@ class TvLinkSimulationTest {
     }
 
     @Test
+    fun five_quick_volume_presses_end_at_ten_and_a_fast_slider_drag_ends_at_the_last_value() = runBlocking<Unit> {
+        val fixture = TvLinkSimulationFixture(folder.newFolder())
+        try {
+            fixture.start()
+            fixture.sendAndAwaitPlaying(episode(), listOf(link()), operationId = "op-vol")
+            fixture.awaitPhoneView(5_000L) { it.volume?.level == 5 }
+            for (level in 6..10) fixture.setPhoneVolume(level) // 5 presses, no waiting between them
+            fixture.advanceVirtualTime(1_000L)
+            fixture.awaitPhoneView(8_000L) { it.volume?.level == 10 && it.pendingVolumeLevel == null }
+            assertEquals("TV ends at 10", 10, fixture.tvVolumeLevel)
+            assertTrue("coalesced, not 5 round trips: ${fixture.volumeCommandLevels}", fixture.volumeCommandLevels.size < 5)
+
+            for (level in listOf(12, 3, 14, 7, 2, 9, 4)) fixture.setPhoneVolume(level) // slider drag
+            fixture.advanceVirtualTime(1_000L)
+            fixture.awaitPhoneView(8_000L) { it.volume?.level == 4 && it.pendingVolumeLevel == null }
+            assertEquals(4, fixture.tvVolumeLevel)
+            assertEquals(4, fixture.volumeCommandLevels.last())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
     fun idle_no_player_session_survives_ten_virtual_minutes_with_keepalive() = runBlocking {
         val fixture = TvLinkSimulationFixture(folder.newFolder())
         try {

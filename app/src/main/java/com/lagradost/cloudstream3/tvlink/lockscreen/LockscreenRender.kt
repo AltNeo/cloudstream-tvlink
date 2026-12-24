@@ -57,6 +57,7 @@ internal data class RenderKey(
     val showNext: Boolean,
     val waiting: Boolean,
     val starting: String?,
+    val finding: Boolean,
     val tvName: String,
     val hasSession: Boolean,
 )
@@ -72,12 +73,16 @@ internal class LockscreenRenderGate(private val driftMs: Long = 2_000L) {
     private var lastPos = 0L
     private var lastSpeed = 0f
     private var lastAt = 0L
+    private var forceNext = false
 
     fun decide(next: RenderKey, positionMs: Long, speed: Float, nowMs: Long): RenderDecision {
         val keyChanged = next != key
         val expected = lastPos + ((nowMs - lastAt) * lastSpeed).toLong()
-        val drift = abs(positionMs - expected) > driftMs
-        val update = keyChanged || drift
+        // Playing: PlaybackState extrapolates, so only drift matters. Paused/buffering (speed 0):
+        // any position change is a real seek and must show, however small.
+        val drift = if (speed == 0f) positionMs != lastPos else abs(positionMs - expected) > driftMs
+        val update = keyChanged || drift || forceNext
+        forceNext = false
         if (keyChanged) key = next
         if (update) {
             lastPos = positionMs
@@ -86,6 +91,9 @@ internal class LockscreenRenderGate(private val driftMs: Long = 2_000L) {
         }
         return RenderDecision(rebuildNotification = keyChanged, updatePlaybackState = update)
     }
+
+    /** Our own seek was just issued: refresh the PlaybackState on the next render. */
+    fun noteSeek() { forceNext = true }
 
     fun reset() { key = null }
 }

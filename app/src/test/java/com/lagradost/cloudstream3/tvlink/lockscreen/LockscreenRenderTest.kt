@@ -7,7 +7,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LockscreenRenderTest {
-    private val key = RenderKey("T", "S1 E1", 1, 60_000, 3, true, true, false, false, false, null, "TV", true)
+    private val key = RenderKey("T", "S1 E1", 1, 60_000, 3, true, true, false, false, false, null, false, "TV", true)
 
     @Test fun position_ticks_do_not_rebuild_or_update_playback_state() {
         val g = LockscreenRenderGate()
@@ -31,6 +31,22 @@ class LockscreenRenderTest {
         assertTrue(paused.rebuildNotification); assertTrue(paused.updatePlaybackState)
         assertTrue(g.decide(key.copy(state = 2, showNext = true), 40_000, 0f, 22_000).rebuildNotification)
         assertTrue(g.decide(key.copy(state = 2, showNext = true, hasSession = false), 40_000, 0f, 23_000).rebuildNotification)
+    }
+
+    @Test fun finding_to_starting_and_small_seeks_refresh() {
+        val g = LockscreenRenderGate()
+        val finding = key.copy(starting = "TV", finding = true, waiting = true)
+        g.decide(finding, 0, 0f, 0)
+        assertTrue("Finding -> Starting rebuilds", g.decide(finding.copy(finding = false), 0, 0f, 1).rebuildNotification)
+        // paused: a 1 s seek must show
+        g.decide(key.copy(state = 2), 10_000, 0f, 100)
+        assertTrue(g.decide(key.copy(state = 2), 11_000, 0f, 200).updatePlaybackState)
+        assertFalse(g.decide(key.copy(state = 2), 11_000, 0f, 300).updatePlaybackState)
+        // playing: our own small seek is forced through
+        g.decide(key, 20_000, 1f, 1_000)
+        g.noteSeek()
+        assertTrue(g.decide(key, 21_500, 1f, 1_000).updatePlaybackState)
+        assertFalse(g.decide(key, 21_750, 1f, 1_250).updatePlaybackState)
     }
 
     @Test fun five_rapid_presses_step_from_pending_not_confirmed_and_settle() {

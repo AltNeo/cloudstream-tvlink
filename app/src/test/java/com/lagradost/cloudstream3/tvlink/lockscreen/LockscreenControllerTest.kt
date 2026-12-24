@@ -128,6 +128,15 @@ class LockscreenControllerTest {
         assertEquals(3, r.asks) // settled: never again
     }
 
+    @Test fun permission_is_asked_when_the_player_goes_live_not_at_the_tap() {
+        val r = Rig(scope)
+        r.controller.onFinding("TV")
+        r.controller.onHandoffStatus(com.lagradost.cloudstream3.tvlink.handoff.TvHandoffStatus.Sending("TV"))
+        assertEquals(0, r.asks)
+        r.view.value = playing
+        assertEquals(1, r.asks)
+    }
+
     @Test fun finding_links_starts_service_at_the_tap_and_text_flips_when_links_found() {
         val r = Rig(scope)
         r.controller.onFinding("Living Room TV")

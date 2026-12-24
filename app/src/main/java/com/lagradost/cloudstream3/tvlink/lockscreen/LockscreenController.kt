@@ -66,16 +66,19 @@ internal class LockscreenController(
      * Bridges the send-then-lock gap; bounded like the next-episode window. Ended by failure,
      * decline, or the live player arriving.
      */
+    @Synchronized
     fun onFinding(tvName: String) {
         startingFinding = true
         beginStarting(tvName)
     }
 
+    @Synchronized
     fun onSending(tvName: String) {
         startingFinding = false // links found
         beginStarting(tvName)
     }
 
+    @Synchronized
     private fun beginStarting(tvName: String) {
         if (startingTv == null) startingUntilMs = nowMs() + LockscreenPolicy.MAX_GAP_MS
         startingTv = tvName
@@ -94,6 +97,7 @@ internal class LockscreenController(
     }
 
     /** The send failed or was cancelled (or the user dismissed): stop bridging. */
+    @Synchronized
     fun onSendEnded() {
         if (startingTv == null) return
         startingTv = null
@@ -101,6 +105,7 @@ internal class LockscreenController(
     }
 
     /** User dismissed the notification: stop the service for this player only. */
+    @Synchronized
     fun onDismissed() {
         startingTv = null
         policy.dismiss(view.value)
@@ -108,10 +113,12 @@ internal class LockscreenController(
     }
 
     /** Service is gone (system or user); allow a later retry. */
+    @Synchronized
     fun onServiceStopped() {
         serviceUp = false
     }
 
+    @Synchronized
     private fun apply(v: PlayerRemoteView, p: TvLinkPhoneState) {
         var d = policy.evaluate(v, p.status == TvLinkPhoneStatus.READY, nowMs(), keepUntilMs())
         var starting: String? = null
@@ -135,7 +142,8 @@ internal class LockscreenController(
         }
         if (d.wantService) {
             if (!serviceUp) serviceUp = startService()
-            if (!asked && serviceUp) asked = askNotificationPermission()
+            // Ask in context: when the TV player first goes live, not at the tap.
+            if (!asked && serviceUp && !d.waiting) asked = askNotificationPermission()
             ensureTick()
         } else {
             tick?.cancel(); tick = null
