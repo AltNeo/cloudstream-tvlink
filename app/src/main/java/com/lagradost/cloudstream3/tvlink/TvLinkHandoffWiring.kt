@@ -239,6 +239,7 @@ internal fun createProductionReceiverSessionPort(
     onPlayerOptionCommand: (ReceiverSessionTransport, PlayerOptionCommand) -> Unit = { _, _ -> },
     onPlayerVolumeCommand: (ReceiverSessionTransport, PlayerVolumeCommand) -> Unit = { _, _ -> },
     onPlayerEpisodeCommand: (ReceiverSessionTransport, PlayerEpisodeCommand) -> Unit = { _, _ -> },
+    onRemotePayload: (ReceiverSessionTransport, Any) -> Unit = { _, _ -> },
     continueWatchingHook: ContinueWatchingTvHook? = null,
     phoneNameProvider: (String) -> String? = { null },
 ): TvLinkReceiverSessionPort = TvLinkReceiverSessionPort(
@@ -254,6 +255,7 @@ internal fun createProductionReceiverSessionPort(
     onPlayerOptionCommand = onPlayerOptionCommand,
     onPlayerVolumeCommand = onPlayerVolumeCommand,
     onPlayerEpisodeCommand = onPlayerEpisodeCommand,
+    onRemotePayload = onRemotePayload,
     continueWatchingHook = continueWatchingHook,
     phoneNameProvider = phoneNameProvider,
 )

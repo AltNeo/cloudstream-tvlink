@@ -155,6 +155,18 @@ object WireCodec {
             decodeBody(PlayerEpisodeCommand.serializer(), body, "PlayerEpisodeCommand")
                 .also(PlayerRemoteValidation::validateEpisodeCommand)
         },
+        "RemoteKey" to { body ->
+            decodeBody(RemoteKey.serializer(), body, "RemoteKey").also(RemoteValidation::validateKey)
+        },
+        "RemoteText" to { body ->
+            decodeBody(RemoteText.serializer(), body, "RemoteText").also(RemoteValidation::validateText)
+        },
+        "RemoteSubmit" to { body ->
+            decodeBody(RemoteSubmit.serializer(), body, "RemoteSubmit").also(RemoteValidation::validateSubmit)
+        },
+        "RemoteStatus" to { body ->
+            decodeBody(RemoteStatus.serializer(), body, "RemoteStatus").also(RemoteValidation::validateStatus)
+        },
         "ContinueWatchingRequest" to { body ->
             decodeBody(ContinueWatchingRequest.serializer(), body, "ContinueWatchingRequest")
                 .also(ContinueWatchingValidation::validateRequest)
@@ -321,6 +333,26 @@ object WireCodec {
         return envelope("PlayerEpisodeCommand", sequence, PlayerEpisodeCommand.serializer(), value)
     }
 
+    fun remoteKeyEnvelope(value: RemoteKey, sequence: Long): WireEnvelope {
+        RemoteValidation.validateKey(value)
+        return envelope("RemoteKey", sequence, RemoteKey.serializer(), value)
+    }
+
+    fun remoteTextEnvelope(value: RemoteText, sequence: Long): WireEnvelope {
+        RemoteValidation.validateText(value)
+        return envelope("RemoteText", sequence, RemoteText.serializer(), value)
+    }
+
+    fun remoteSubmitEnvelope(value: RemoteSubmit, sequence: Long): WireEnvelope {
+        RemoteValidation.validateSubmit(value)
+        return envelope("RemoteSubmit", sequence, RemoteSubmit.serializer(), value)
+    }
+
+    fun remoteStatusEnvelope(value: RemoteStatus, sequence: Long): WireEnvelope {
+        RemoteValidation.validateStatus(value)
+        return envelope("RemoteStatus", sequence, RemoteStatus.serializer(), value)
+    }
+
     fun continueWatchingRequestEnvelope(value: ContinueWatchingRequest, sequence: Long): WireEnvelope {
         ContinueWatchingValidation.validateRequest(value)
         return envelope("ContinueWatchingRequest", sequence, ContinueWatchingRequest.serializer(), value)
@@ -411,6 +443,9 @@ object WireCodec {
             "PlayerSnapshot" -> PlayerRemoteLimits.MAX_SNAPSHOT_BODY_UTF8_BYTES
             "PlayerCommand", "PlayerOptionCommand", "PlayerVolumeCommand", "PlayerEpisodeCommand" ->
                 PlayerRemoteLimits.MAX_COMMAND_BODY_UTF8_BYTES
+            "RemoteKey", "RemoteSubmit" -> RemoteLimits.MAX_KEY_BODY_UTF8_BYTES
+            "RemoteText" -> RemoteLimits.MAX_TEXT_BODY_UTF8_BYTES
+            "RemoteStatus" -> RemoteLimits.MAX_STATUS_BODY_UTF8_BYTES
             "ContinueWatchingRequest" -> ContinueWatchingLimits.MAX_REQUEST_BODY_UTF8_BYTES
             "ContinueWatchingCancel", "ContinueWatchingResult" -> ContinueWatchingLimits.MAX_CONTROL_BODY_UTF8_BYTES
             else -> null

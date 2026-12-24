@@ -523,6 +523,33 @@ internal class TvLinkPhoneRuntime(
         }
     }
 
+    /** Remote keys/text for the exact live session; dropped (never queued) when it is not current. */
+    internal suspend fun sendRemote(
+        payload: Any,
+        expectedPeerId: String,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean = withContext(ioDispatcher) {
+        val localId = localDeviceId() ?: return@withContext false
+        sendEnvelopeBlocking(
+            expectedPeerId,
+            localId,
+            expectedSessionToken,
+            expectedSessionGeneration,
+        ) { sequence ->
+            when (payload) {
+                is com.lagradost.cloudstream3.lanlink.wire.RemoteKey -> WireCodec.remoteKeyEnvelope(payload, sequence)
+                is com.lagradost.cloudstream3.lanlink.wire.RemoteText -> WireCodec.remoteTextEnvelope(payload, sequence)
+                is com.lagradost.cloudstream3.lanlink.wire.RemoteSubmit -> WireCodec.remoteSubmitEnvelope(payload, sequence)
+                else -> throw IllegalArgumentException("unsupported remote payload")
+            }
+        }
+    }
+
+    /** TV -> phone remote state (front, volume support, focused text field). */
+    @Volatile
+    internal var remoteStatusListener: ((TvLinkPhoneTarget, com.lagradost.cloudstream3.lanlink.wire.RemoteStatus) -> Unit)? = null
+
     override suspend fun sendContinueWatchingResult(
         result: ContinueWatchingResult,
         expectedPeerId: String,
@@ -1312,6 +1339,19 @@ internal class TvLinkPhoneRuntime(
         }
 
         private fun deliverInbound(payload: Any) {
+            if (payload is com.lagradost.cloudstream3.lanlink.wire.RemoteStatus) {
+                val listener = remoteStatusListener ?: return
+                listener(
+                    TvLinkPhoneTarget(
+                        peerId = peerId,
+                        displayName = state.peer(peerId)?.name,
+                        sessionToken = sessionToken,
+                        sessionGeneration = sessionGeneration,
+                    ),
+                    payload,
+                )
+                return
+            }
             val inbound = when (payload) {
                 is HandoffStatus -> TvLinkPhoneInbound.Status(payload)
                 is ProfileBindingQuote -> TvLinkPhoneInbound.Quote(payload)

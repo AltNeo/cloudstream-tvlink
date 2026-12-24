@@ -96,6 +96,9 @@ internal class ReceiverSessionTransport(
     fun sendPlayerSnapshot(snapshot: PlayerSnapshot): Boolean =
         encodeAndSend { WireCodec.playerSnapshotEnvelope(snapshot, sequence.incrementAndGet()) }
 
+    fun sendRemoteStatus(status: com.lagradost.cloudstream3.lanlink.wire.RemoteStatus): Boolean =
+        encodeAndSend { WireCodec.remoteStatusEnvelope(status, sequence.incrementAndGet()) }
+
     fun sendContinueWatchingRequest(request: ContinueWatchingRequest): Boolean =
         encodeAndSend { WireCodec.continueWatchingRequestEnvelope(request, sequence.incrementAndGet()) }
 
