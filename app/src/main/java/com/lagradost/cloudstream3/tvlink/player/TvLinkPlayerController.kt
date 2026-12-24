@@ -102,6 +102,7 @@ internal class TvLinkPlayerController(
             confirmation = model.takeConfirmation()
             skippedAction = model.takeSkippedConfirmation()
         }
+        sendQueuedVolume()
         confirmation?.let { confirmed ->
             log(
                 "player-latency stage=phone-confirm action=${confirmed.action.name} " +
@@ -190,6 +191,21 @@ internal class TvLinkPlayerController(
             updateTickerLocked()
             next
         }
+        dispatchVolume(outgoing)
+    }
+
+    /** Latest-wins volume: the newest target goes out once the previous one is confirmed or timed out. */
+    private fun sendQueuedVolume() {
+        val outgoing = synchronized(lock) {
+            val next = model.takeQueuedVolume(nowMs()) ?: return
+            publishLocked()
+            updateTickerLocked()
+            next
+        }
+        dispatchVolume(outgoing)
+    }
+
+    private fun dispatchVolume(outgoing: OutgoingPlayerVolumeCommand) {
         scope.launch {
             val ok = try {
                 sendVolumeCommand(outgoing)
@@ -220,6 +236,7 @@ internal class TvLinkPlayerController(
                                 true
                             }
                         }
+                        sendQueuedVolume()
                         if (!keepGoing) return@launch
                     }
                 }

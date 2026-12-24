@@ -200,6 +200,9 @@ class PhonePlayerRemote(
     private var pendingOption: PendingOption? = null
     private var pendingVolume: PendingVolume? = null
     private var pendingEpisode: PendingEpisode? = null
+
+    /** Latest-wins: newest volume target waiting for the in-flight one to be confirmed or time out. */
+    private var queuedVolume: Int? = null
     private var latencyCandidate: Pending? = null
     private var pendingConfirmation: PlayerRemoteConfirmation? = null
     private var skippedConfirmation: PlayerAction? = null
@@ -220,6 +223,7 @@ class PhonePlayerRemote(
         pendingOption = null
         pendingVolume = null
         pendingEpisode = null
+        queuedVolume = null
         latencyCandidate = null
         pendingConfirmation = null
         skippedConfirmation = null
@@ -251,6 +255,7 @@ class PhonePlayerRemote(
         pendingOption = null
         pendingVolume = null
         pendingEpisode = null
+        queuedVolume = null
         latencyCandidate = null
         pendingConfirmation = null
         skippedConfirmation = null
@@ -498,9 +503,27 @@ class PhonePlayerRemote(
         )
     }
 
+    /** Newest queued volume target, once the previous command is confirmed or timed out. */
+    fun takeQueuedVolume(nowMs: Long): OutgoingPlayerVolumeCommand? {
+        val level = queuedVolume ?: return null
+        if (pendingVolume != null) return null
+        queuedVolume = null
+        return issueVolumeCommand(level, nowMs)
+    }
+
     fun issueVolumeCommand(level: Int, nowMs: Long): OutgoingPlayerVolumeCommand? {
         val liveSession = session ?: return null
         val gen = currentGen ?: return null
+        if (pendingVolume != null && pending == null && pendingOption == null &&
+            view.visible && view.active && !view.reconnecting
+        ) {
+            val inRange = view.volume?.let { level in it.min..it.max } == true
+            if (inRange) {
+                queuedVolume = level
+                view = view.copy(pendingVolumeLevel = level)
+            }
+            return null
+        }
         if (!view.visible || !view.active || view.reconnecting ||
             pending != null || pendingOption != null || pendingVolume != null || pendingEpisode != null
         ) return null

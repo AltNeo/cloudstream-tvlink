@@ -53,6 +53,9 @@ internal class TvLinkPlayChoiceCoordinator(
     private val connectedTargets: () -> List<TvTarget>,
     private val sendToPeer: (String, SendToTvRequest) -> Boolean,
     private val phoneAction: () -> Int,
+    /** Lock-screen bridge: link search started for this TV / ended without a send. */
+    private val onFinding: (String) -> Unit = {},
+    private val onFindingEnded: () -> Unit = {},
     private val log: (String, Throwable) -> Unit = { op, e ->
         TvLinkLog.log("op=$op class=${e.javaClass.simpleName}")
     },
@@ -60,6 +63,10 @@ internal class TvLinkPlayChoiceCoordinator(
         TvLinkLog.log(tvLinkPlayChoiceExitLog(reason, paired, ready, granted))
     },
 ) {
+    private inline fun safe(block: () -> Unit) {
+        try { block() } catch (error: Throwable) { log("play-choice-lockscreen", error) }
+    }
+
     fun intercept(
         episode: ResultEpisode,
         dispatch: (Int) -> Unit,
@@ -99,6 +106,7 @@ internal class TvLinkPlayChoiceCoordinator(
         }
         val completed = AtomicBoolean(false)
         fun fallbackPhone() {
+            safe { onFindingEnded() }
             try { dispatch(phoneAction()) } catch (error: Throwable) { log("play-choice-fallback", error) }
         }
         fun finish(outcome: TvLinkPlayOutcome) {
@@ -107,6 +115,7 @@ internal class TvLinkPlayChoiceCoordinator(
                 when (outcome) {
                     is TvLinkPlayOutcome.Tv -> {
                         val selectedPeer = outcome.peerId
+                        safe { onFinding(outcome.name) }
                         val resolved = AtomicBoolean(false)
                         try {
                             resolve(selectedPeer) { returnedPeer, links ->
@@ -130,7 +139,7 @@ internal class TvLinkPlayChoiceCoordinator(
                         }
                     }
                     TvLinkPlayOutcome.Phone -> fallbackPhone()
-                    TvLinkPlayOutcome.Cancelled -> Unit
+                    TvLinkPlayOutcome.Cancelled -> safe { onFindingEnded() }
                 }
             } catch (error: Throwable) {
                 log("play-choice-outcome", error)
@@ -197,6 +206,8 @@ internal object TvLinkPlayChoice {
             connectedTargets = { TvLink.currentHandoffBackend()?.targets?.value.orEmpty() },
             sendToPeer = { peerId, request -> TvLinkHandoffHost.startPlayChoice(peerId, request) },
             phoneAction = { EpisodeAdapter.getPlayerAction(context) },
+            onFinding = { TvLink.lockscreenFinding(it) },
+            onFindingEnded = { TvLink.lockscreenFindingEnded() },
         )
         return coordinator.intercept(episode, dispatch, resolve) { targets, finish ->
             val labels = tvLinkPlayChoiceLabels(targets)

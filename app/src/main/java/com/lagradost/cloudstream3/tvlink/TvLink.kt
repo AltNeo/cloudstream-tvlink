@@ -122,6 +122,58 @@ internal object TvLink {
         phonePlayerController?.sendEpisode(action)
     }
 
+    /* ---- lock screen player (1C) ---- */
+    private var lockscreen: com.lagradost.cloudstream3.tvlink.lockscreen.LockscreenController? = null
+
+    internal fun lockscreenFinding(tvName: String) { mainScope.launch { lockscreen?.onFinding(tvName) } }
+    internal fun lockscreenFindingEnded() { mainScope.launch { lockscreen?.onSendEnded() } }
+    internal fun onLockscreenDismissed() { lockscreen?.onDismissed() }
+    internal fun onLockscreenServiceStopped() { lockscreen?.onServiceStopped() }
+    internal fun onLockscreenNetworkChanged(replaceLive: Boolean) { phoneRuntime?.onNetworkChanged(replaceLive) }
+    private val emptyLockscreenModel = MutableStateFlow(com.lagradost.cloudstream3.tvlink.lockscreen.LockscreenModel())
+    internal fun lockscreenModel(): StateFlow<com.lagradost.cloudstream3.tvlink.lockscreen.LockscreenModel> =
+        lockscreen?.model ?: emptyLockscreenModel
+    internal fun castActive(): Boolean = activities.keys.any {
+        (it as? MainActivity)?.mSessionManager?.currentCastSession?.isConnected == true
+    }
+
+    private fun mountLockscreen(appContext: Context, phone: TvLinkPhoneRuntime) {
+        lockscreen = com.lagradost.cloudstream3.tvlink.lockscreen.LockscreenController(
+            scope = mainScope,
+            view = phonePlayerStateFlow,
+            phone = phoneStateFlow,
+            nowMs = { System.nanoTime() / 1_000_000L },
+            setHold = { phone.setBackgroundHold(it) },
+            startService = { com.lagradost.cloudstream3.tvlink.lockscreen.LockscreenPlatform.startService(appContext) },
+            stopService = { com.lagradost.cloudstream3.tvlink.lockscreen.LockscreenPlatform.stopService(appContext) },
+            askNotificationPermission = { askNotificationPermissionOnce(appContext) },
+        ).also { it.start() }
+    }
+
+    private fun askNotificationPermissionOnce(appContext: Context): Boolean {
+        val prefs = appContext.getSharedPreferences("tvlink_lockscreen", Context.MODE_PRIVATE)
+        val granted = Build.VERSION.SDK_INT < 33 ||
+            appContext.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        return com.lagradost.cloudstream3.tvlink.lockscreen.askNotificationOnce(
+            sdk = Build.VERSION.SDK_INT,
+            granted = granted,
+            alreadyAsked = prefs.getBoolean("asked", false),
+            request = {
+                val host = activities.keys.firstOrNull { it.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) }
+                if (host == null) false else try {
+                    androidx.core.app.ActivityCompat.requestPermissions(
+                        host, arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 46912,
+                    )
+                    true
+                } catch (_: Throwable) {
+                    false
+                }
+            },
+            markAsked = { prefs.edit().putBoolean("asked", true).apply() },
+        )
+    }
+
     internal fun isTvRole(): Boolean = runtimeRole == TvLinkUiRole.TV
 
     /** Phone state/actions, ready once an eligible phone activity has attached. */
@@ -400,6 +452,7 @@ internal object TvLink {
         )
         playerController.start()
         phonePlayerController = playerController
+        mountLockscreen(appContext, phone)
         if (bindingStore == null) {
             handoffBackendDeferred.completeExceptionally(
                 IllegalStateException("TV Link handoff store unavailable"),
@@ -418,6 +471,7 @@ internal object TvLink {
             )
             phoneHandoffBackend = wiring.backend
             handoffBackendDeferred.complete(wiring.backend)
+            mainScope.launch { wiring.backend.status.collect { lockscreen?.onHandoffStatus(it.status) } }
         }
         val activeController = PhoneHostActiveController(
             phone = phone,

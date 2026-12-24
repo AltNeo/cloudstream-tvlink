@@ -13,7 +13,10 @@ import com.lagradost.cloudstream3.tvlink.cw.CwResolvedPlayback
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import java.io.File
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -191,34 +194,263 @@ class TvLinkSimulationTest {
         }
     }
 
+    /** The real lock-screen controller wired to the fixture's real runtime and real remote state. */
+    private class Lock(fixture: TvLinkSimulationFixture) {
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+        val holds = java.util.concurrent.CopyOnWriteArrayList<Boolean>()
+        val starts = java.util.concurrent.atomic.AtomicInteger()
+        val stops = java.util.concurrent.atomic.AtomicInteger()
+        val controller = com.lagradost.cloudstream3.tvlink.lockscreen.LockscreenController(
+            scope = scope,
+            view = fixture.phonePlayerState,
+            phone = fixture.phoneRuntime.phoneState,
+            nowMs = { fixture.clock.nowMs },
+            setHold = { holds += it; fixture.phoneRuntime.setBackgroundHold(it) },
+            startService = { starts.incrementAndGet(); true },
+            stopService = { stops.incrementAndGet() },
+            askNotificationPermission = { true },
+            keepUntilMs = { 0L },
+            recheckMs = 20L,
+        ).also { it.start() }
+        init {
+            scope.launch { fixture.phoneWiring.backend.status.collect { controller.onHandoffStatus(it.status) } }
+        }
+        val holding: Boolean get() = holds.lastOrNull() == true
+        fun close() = scope.cancel()
+    }
+
+    private suspend fun until(timeoutMs: Long = 5_000L, what: String, cond: () -> Boolean) {
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        while (!cond()) {
+            if (System.nanoTime() >= deadline) throw AssertionError("timeout: $what")
+            delay(10)
+        }
+    }
+
     @Test
-    fun phone_in_background_keeps_tv_playing_and_controls_resume_after_foreground() = runBlocking<Unit> {
+    fun locked_during_playback_keeps_same_session_and_commands_work() = runBlocking<Unit> {
         val fixture = TvLinkSimulationFixture(folder.newFolder())
+        var lockRef: Lock? = null
         try {
             fixture.start()
+            val lock = Lock(fixture).also { lockRef = it }
             fixture.sendAndAwaitPlaying(episode(), listOf(link()), operationId = "op-bg")
             val oldToken = requireNotNull(fixture.phoneTarget).sessionToken
             val playerGen = fixture.phoneView.playerGen
-            advancePlayback(fixture, 10_000L)
-            fixture.awaitPhoneView(5_000L) { it.positionMs >= 5_000L }
+            until(what = "service+hold up") { lock.holding && lock.starts.get() == 1 }
 
-            fixture.setPhoneForeground(false)
-            val deadline = System.nanoTime() + 3_000_000_000L
-            while (fixture.phoneRuntime.targets.value.isNotEmpty() && System.nanoTime() < deadline) delay(10)
-            assertTrue("backgrounded phone drops current runtime session (1C extends this)", fixture.phoneRuntime.targets.value.isEmpty())
-            advancePlayback(fixture, 20_000L)
-            assertTrue("TV playback keeps playing while phone is backgrounded", fixture.tvPlayer?.playing == true)
-
-            fixture.setPhoneForeground(true)
-            val resumed = fixture.awaitPhoneView(6_000L) {
-                it.visible && it.active && it.playing &&
-                    it.positionMs >= 25_000L
-            }
-            assertNotEquals(oldToken, fixture.phoneTarget?.sessionToken)
-            assertEquals(playerGen, resumed.playerGen)
+            fixture.setPhoneForeground(false) // screen locked / app in background
+            advancePlayback(fixture, 60_000L)
+            assertEquals("same session while locked", oldToken, fixture.phoneTarget?.sessionToken)
             assertTrue(fixture.tvPlayer?.playing == true)
+            assertEquals(0, lock.stops.get())
+
+            fixture.sendPhoneAction(PlayerAction.pause) // lock-screen pause button path
+            fixture.awaitPhoneView(5_000L) { !it.playing && it.active }
+            assertFalse("command reached the TV while locked", fixture.tvPlayer?.playing == true)
             fixture.sendPhoneAction(PlayerAction.seekTo, 5_000L)
             fixture.awaitPhoneView(5_000L) { it.positionMs in 4_000L..8_000L && it.pendingAction == null }
+
+            fixture.setPhoneForeground(true)
+            assertEquals("unlock does not reconnect", oldToken, fixture.phoneTarget?.sessionToken)
+            assertEquals(playerGen, fixture.phoneView.playerGen)
+        } finally {
+            lockRef?.close(); fixture.close()
+        }
+    }
+
+    @Test
+    fun background_without_playback_still_disconnects() = runBlocking<Unit> {
+        val fixture = TvLinkSimulationFixture(folder.newFolder())
+        var lockRef: Lock? = null
+        try {
+            fixture.start()
+            val lock = Lock(fixture).also { lockRef = it }
+            val oldToken = requireNotNull(fixture.phoneTarget).sessionToken
+            fixture.setPhoneForeground(false)
+            until(what = "session dropped") { fixture.phoneRuntime.targets.value.isEmpty() }
+            assertEquals(0, lock.starts.get())
+            assertFalse(lock.holding)
+            fixture.setPhoneForeground(true)
+            until(6_000L, "reconnect on foreground") {
+                fixture.phoneTarget != null && fixture.phoneTarget?.sessionToken != oldToken
+            }
+        } finally {
+            lockRef?.close(); fixture.close()
+        }
+    }
+
+    @Test
+    fun episode_gap_keeps_service_and_link_then_next_player_resumes_same_session() = runBlocking<Unit> {
+        val fixture = TvLinkSimulationFixture(folder.newFolder())
+        var lockRef: Lock? = null
+        try {
+            fixture.start()
+            val lock = Lock(fixture).also { lockRef = it }
+            fixture.sendAndAwaitPlaying(episode(id = -1001, episodeNumber = 4), listOf(link()), operationId = "op-e4")
+            val token = requireNotNull(fixture.phoneTarget).sessionToken
+            until(what = "up") { lock.holding }
+            fixture.setPhoneForeground(false)
+
+            fixture.closeTvPlayer()
+            fixture.awaitPhoneView(5_000L) { !it.visible }
+            until(what = "waiting model") { lock.controller.model.value.waiting }
+            advancePlayback(fixture, 60_000L)
+            assertTrue("held through the TV-closed gap", lock.holding)
+            assertEquals(0, lock.stops.get())
+            assertEquals(token, fixture.phoneTarget?.sessionToken)
+
+            // The next-episode request needs the phone link during the gap.
+            fixture.sendAndAwaitPlaying(episode(id = -1002, episodeNumber = 5), listOf(link()), operationId = "op-e5")
+            until(what = "live again") { !lock.controller.model.value.waiting }
+            assertEquals(token, fixture.phoneTarget?.sessionToken)
+            assertEquals(1, lock.starts.get())
+            assertEquals(0, lock.stops.get())
+        } finally {
+            lockRef?.close(); fixture.close()
+        }
+    }
+
+    @Test
+    fun tv_closed_and_nothing_follows_stops_the_service_after_90_seconds() = runBlocking<Unit> {
+        val fixture = TvLinkSimulationFixture(folder.newFolder())
+        var lockRef: Lock? = null
+        try {
+            fixture.start()
+            val lock = Lock(fixture).also { lockRef = it }
+            fixture.sendAndAwaitPlaying(episode(), listOf(link()), operationId = "op-close")
+            until(what = "up") { lock.holding }
+            fixture.setPhoneForeground(false)
+            fixture.closeTvPlayer()
+            fixture.awaitPhoneView(5_000L) { !it.visible }
+            advancePlayback(fixture, 100_000L)
+            until(what = "service stopped") { lock.stops.get() == 1 }
+            assertFalse(lock.holding)
+            until(what = "backgrounded link released") { fixture.phoneRuntime.targets.value.isEmpty() }
+        } finally {
+            lockRef?.close(); fixture.close()
+        }
+    }
+
+    @Test
+    fun link_loss_two_minutes_recovers_with_service_kept() = runBlocking<Unit> {
+        val fixture = TvLinkSimulationFixture(folder.newFolder())
+        var lockRef: Lock? = null
+        try {
+            fixture.start()
+            val lock = Lock(fixture).also { lockRef = it }
+            fixture.sendAndAwaitPlaying(episode(), listOf(link()), operationId = "op-loss2")
+            until(what = "up") { lock.holding }
+            fixture.setPhoneForeground(false)
+            val gen = fixture.phoneView.playerGen
+            fixture.takeLinkDown()
+            advancePlayback(fixture, 120_000L)
+            assertTrue("service+hold kept although the shared view hid", lock.holding)
+            assertEquals(0, lock.stops.get())
+            fixture.restoreLink() // backgrounded phone reconnects by itself
+            val back = fixture.awaitPhoneView(8_000L) { it.visible && it.active && it.pendingAction == null }
+            assertEquals(gen, back.playerGen)
+            until(what = "live model") { !lock.controller.model.value.waiting }
+            assertEquals(0, lock.stops.get())
+            fixture.sendPhoneAction(PlayerAction.pause)
+            fixture.awaitPhoneView(5_000L) { !it.playing && it.active }
+        } finally {
+            lockRef?.close(); fixture.close()
+        }
+    }
+
+    @Test
+    fun link_loss_over_five_minutes_stops_service_and_releases_link() = runBlocking<Unit> {
+        val fixture = TvLinkSimulationFixture(folder.newFolder())
+        var lockRef: Lock? = null
+        try {
+            fixture.start()
+            val lock = Lock(fixture).also { lockRef = it }
+            fixture.sendAndAwaitPlaying(episode(), listOf(link()), operationId = "op-loss6")
+            until(what = "up") { lock.holding }
+            fixture.setPhoneForeground(false)
+            fixture.takeLinkDown()
+            advancePlayback(fixture, 4L * 60_000L)
+            assertTrue(lock.holding)
+            advancePlayback(fixture, 2L * 60_000L)
+            until(what = "service stopped after >5 min") { lock.stops.get() == 1 }
+            assertFalse(lock.holding)
+        } finally {
+            lockRef?.close(); fixture.close()
+        }
+    }
+
+    @Test
+    fun tap_lock_at_once_links_arrive_25_seconds_later_plays_on_the_same_session() = runBlocking<Unit> {
+        val fixture = TvLinkSimulationFixture(folder.newFolder())
+        var lockRef: Lock? = null
+        try {
+            fixture.start()
+            val lock = Lock(fixture).also { lockRef = it }
+            val token = requireNotNull(fixture.phoneTarget).sessionToken
+            lock.controller.onFinding("Living Room TV") // tap on "Play on <TV>"; upstream starts resolving links
+            until(what = "service+hold at the tap") { lock.starts.get() == 1 && lock.holding }
+            fixture.setPhoneForeground(false) // locked at once
+            advancePlayback(fixture, 25_000L) // provider search
+            assertEquals("link stays up during the search", token, fixture.phoneTarget?.sessionToken)
+            assertTrue(lock.controller.model.value.finding)
+            assertEquals(0, lock.stops.get())
+
+            fixture.sendAndAwaitPlaying(episode(), listOf(link()), operationId = "op-find") // links arrived
+            until(what = "live") { lock.controller.model.value.starting == null }
+            assertEquals(token, fixture.phoneTarget?.sessionToken)
+            fixture.sendPhoneAction(PlayerAction.pause)
+            fixture.awaitPhoneView(5_000L) { !it.playing && it.active }
+            assertEquals(1, lock.starts.get()); assertEquals(0, lock.stops.get())
+        } finally {
+            lockRef?.close(); fixture.close()
+        }
+    }
+
+    @Test
+    fun send_then_lock_at_once_keeps_session_and_ends_in_a_controllable_player() = runBlocking<Unit> {
+        val fixture = TvLinkSimulationFixture(folder.newFolder())
+        var lockRef: Lock? = null
+        try {
+            fixture.start()
+            val lock = Lock(fixture).also { lockRef = it }
+            val token = requireNotNull(fixture.phoneTarget).sessionToken
+            val send = kotlinx.coroutines.GlobalScope.async {
+                fixture.sendToTv(episode(), listOf(link()), operationId = "op-lock")
+            }
+            until(what = "service started on Sending") { lock.starts.get() == 1 && lock.holding }
+            fixture.setPhoneForeground(false) // user locks the phone right after confirming
+            send.await()
+            fixture.awaitPhoneView(6_000L) { it.visible && it.active && it.playing && it.title != null }
+            assertEquals("same session through send+lock", token, fixture.phoneTarget?.sessionToken)
+            until(what = "live model") { lock.controller.model.value.starting == null }
+            fixture.sendPhoneAction(PlayerAction.pause)
+            fixture.awaitPhoneView(5_000L) { !it.playing && it.active }
+            assertEquals(1, lock.starts.get())
+            assertEquals(0, lock.stops.get())
+        } finally {
+            lockRef?.close(); fixture.close()
+        }
+    }
+
+    @Test
+    fun five_quick_volume_presses_end_at_ten_and_a_fast_slider_drag_ends_at_the_last_value() = runBlocking<Unit> {
+        val fixture = TvLinkSimulationFixture(folder.newFolder())
+        try {
+            fixture.start()
+            fixture.sendAndAwaitPlaying(episode(), listOf(link()), operationId = "op-vol")
+            fixture.awaitPhoneView(5_000L) { it.volume?.level == 5 }
+            for (level in 6..10) fixture.setPhoneVolume(level) // 5 presses, no waiting between them
+            fixture.advanceVirtualTime(1_000L)
+            fixture.awaitPhoneView(8_000L) { it.volume?.level == 10 && it.pendingVolumeLevel == null }
+            assertEquals("TV ends at 10", 10, fixture.tvVolumeLevel)
+            assertTrue("coalesced, not 5 round trips: ${fixture.volumeCommandLevels}", fixture.volumeCommandLevels.size < 5)
+
+            for (level in listOf(12, 3, 14, 7, 2, 9, 4)) fixture.setPhoneVolume(level) // slider drag
+            fixture.advanceVirtualTime(1_000L)
+            fixture.awaitPhoneView(8_000L) { it.volume?.level == 4 && it.pendingVolumeLevel == null }
+            assertEquals(4, fixture.tvVolumeLevel)
+            assertEquals(4, fixture.volumeCommandLevels.last())
         } finally {
             fixture.close()
         }
