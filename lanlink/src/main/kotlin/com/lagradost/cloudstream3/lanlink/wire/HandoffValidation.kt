@@ -26,13 +26,6 @@ object HandoffLimits {
  * only fields and bounds; input values and causes are never included.
  */
 object HandoffValidation {
-    private val CREDENTIAL_HEADER_NAMES = setOf(
-        "cookie",
-        "set-cookie",
-        "authorization",
-        "proxy-authorization",
-    )
-
     fun utf8Size(value: String): Int = value.toByteArray(Charsets.UTF_8).size
 
     fun validateHandoff(value: Handoff) {
@@ -190,9 +183,6 @@ object HandoffValidation {
             val normalizedName = name.lowercase(Locale.ROOT)
             if (!seenNames.add(normalizedName)) {
                 throw WireFormatException("$field contains duplicate header names")
-            }
-            if (normalizedName in CREDENTIAL_HEADER_NAMES) {
-                throw WireFormatException("$field contains a credential header")
             }
             if (name.isEmpty() ||
                 utf8Size(name) > HandoffLimits.MAX_HEADER_NAME_UTF8_BYTES ||

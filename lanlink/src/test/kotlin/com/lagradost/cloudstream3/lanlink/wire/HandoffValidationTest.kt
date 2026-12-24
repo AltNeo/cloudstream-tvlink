@@ -18,7 +18,7 @@ class HandoffValidationTest {
     }
 
     @Test
-    fun handoff_rejects_unplayable_urls_and_credentials() {
+    fun handoff_rejects_unplayable_urls_and_accepts_headers() {
         val sample = sampleHandoff()
         val link = sample.links[0] as WireLink.Direct
         val badUrls = listOf(
@@ -99,7 +99,7 @@ class HandoffValidationTest {
         )
 
         // Referer is materialised as a header: ASCII http(s) URL only (same policy as every URL);
-        // empty means absent. Credentials, local and non-http metadata are rejected.
+        // empty means absent. Invalid referer values are rejected; header values are bounded ASCII.
         val referers = listOf(
             "",
             "https://media.example/page",
@@ -151,7 +151,8 @@ class HandoffValidationTest {
         val decodeError = assertThrowsWireFormat { WireCodec.decode(badDecoded.toString()) }
         assertNoValue(decodeError, "header-secret")
 
-        // Credential header names fail closed case-insensitively on every header map.
+        // Credential headers (Cookie/Set-Cookie/Authorization/Proxy-Authorization) are allowed
+        // over the paired encrypted session on links, subtitles and audio; values are preserved.
         val credentialNames = listOf(
             "Cookie", "cookie", "COOKIE",
             "Set-Cookie", "set-cookie", "SET-COOKIE",
@@ -160,45 +161,34 @@ class HandoffValidationTest {
         )
         for (name in credentialNames) {
             val secretValue = "secret-cookie-value"
-            assertRejected(
-                sample.copy(
-                    links = listOf(link.copy(headers = link.headers + (name to secretValue))) +
-                        sample.links.drop(1),
-                ),
+            val accepted = sample.copy(
+                links = listOf(
+                    link.copy(
+                        headers = mapOf(name to secretValue),
+                        audio = listOf(WireAudio("https://media.example/audio/1", mapOf(name to secretValue))),
+                    ),
+                ) + sample.links.drop(1),
+                subs = listOf(sample.subs[0].copy(headers = mapOf(name to secretValue))),
             )
-            assertRejected(
-                sample.copy(subs = listOf(sample.subs[0].copy(headers = mapOf(name to secretValue)))),
-            )
-            assertRejected(
-                sample.copy(
-                    links = listOf(
-                        link.copy(
-                            audio = listOf(
-                                WireAudio("https://media.example/audio/1", mapOf(name to secretValue)),
-                            ),
-                        ),
-                    ) + sample.links.drop(1),
-                ),
-            )
+            val decoded = WireCodec.decode(
+                WireCodec.encode(WireCodec.handoffEnvelope(accepted, 58)),
+            ) as WireMessage.Known
+            val payload = decoded.payload as Handoff
+            val decodedLink = payload.links[0] as WireLink.Direct
+            assertEquals(mapOf(name to secretValue), decodedLink.headers)
+            assertEquals(mapOf(name to secretValue), decodedLink.audio.single().headers)
+            assertEquals(mapOf(name to secretValue), payload.subs[0].headers)
+            assertFalse(decodedLink.toString().contains(secretValue))
+            assertFalse(decodedLink.audio.single().toString().contains(secretValue))
+            assertFalse(payload.subs[0].toString().contains(secretValue))
         }
-        val linksArray = body["links"] as JsonArray
-        val firstLink = linksArray[0] as JsonObject
-        val credentialLink = JsonObject(
-            firstLink + ("headers" to JsonObject(mapOf("cOoKiE" to JsonPrimitive("secret-cookie-value")))),
-        )
-        val credentialEnvelope = JsonObject(
-            root + ("body" to JsonObject(
-                body + ("links" to JsonArray(listOf<JsonElement>(credentialLink) + linksArray.drop(1))),
-            )),
-        )
-        val credentialError = assertThrowsWireFormat { WireCodec.decode(credentialEnvelope.toString()) }
-        assertNoValue(credentialError, "secret-cookie-value")
-        assertNoValue(credentialError, "cOoKiE")
 
-        // Non-credential headers, Referer and User-Agent remain valid and unchanged.
+        // Header values remain valid and unchanged across round-trip (including credentials).
         val keptHeaders = mapOf(
             "Referer" to "https://media.example/page",
             "User-Agent" to "TVLinkTest/1.0",
+            "Cookie" to "session=placeholder-cookie-value",
+            "Authorization" to "Bearer placeholder-auth-value",
             "X-Cookie" to "not-a-credential",
             "Cookie2" to "also-not-a-credential",
             "X-Authorization" to "still-not-a-credential",
@@ -577,44 +567,26 @@ class HandoffValidationTest {
         )
         for (name in credentialNames) {
             val value = "secret-header-value"
-            val linkError = assertRejected(
-                sample.copy(
-                    links = listOf(link.copy(headers = mapOf(name to value))) + sample.links.drop(1),
-                ),
-            )
-            assertNoValue(linkError, value)
-            val subError = assertRejected(
-                sample.copy(subs = listOf(sample.subs[0].copy(headers = mapOf(name to value)))),
-            )
-            assertNoValue(subError, value)
-            val audioError = assertRejected(
-                sample.copy(
-                    links = listOf(
-                        link.copy(audio = listOf(WireAudio("https://media.example/audio/1", mapOf(name to value)))),
-                    ) + sample.links.drop(1),
-                ),
-            )
-            assertNoValue(audioError, value)
-            assertThrowsWireFormat {
-                WireCodec.handoffEnvelope(
-                    sample.copy(
-                        links = listOf(
-                            link.copy(
-                                audio = listOf(
-                                    WireAudio(
-                                        "https://media.example/audio/1",
-                                        mapOf(name to value),
-                                    ),
-                                ),
-                            ),
-                        ) + sample.links.drop(1),
+            val accepted = sample.copy(
+                links = listOf(
+                    link.copy(
+                        headers = mapOf(name to value),
+                        audio = listOf(WireAudio("https://media.example/audio/1", mapOf(name to value))),
                     ),
-                    70,
-                )
-            }
+                ) + sample.links.drop(1),
+                subs = listOf(sample.subs[0].copy(headers = mapOf(name to value))),
+            )
+            val decoded = WireCodec.decode(
+                WireCodec.encode(WireCodec.handoffEnvelope(accepted, 70)),
+            ) as WireMessage.Known
+            val payload = decoded.payload as Handoff
+            assertEquals(mapOf(name to value), (payload.links[0] as WireLink.Direct).headers)
+            assertEquals(mapOf(name to value), (payload.links[0] as WireLink.Direct).audio.single().headers)
+            assertEquals(mapOf(name to value), payload.subs[0].headers)
+            assertFalse(payload.toString().contains(value))
         }
 
-        // Whitespace tricks do not create credential bypasses.
+        // Whitespace tricks are invalid header names, not credential bypasses; they fail closed.
         for (name in listOf(" Cookie", "Cookie ", "\tCookie", "Set-Cookie\t")) {
             assertRejected(
                 sample.copy(
@@ -623,7 +595,7 @@ class HandoffValidationTest {
             )
         }
 
-        // Case-variant duplicates fail closed instead of dropping or overriding a value.
+        // Case-variant duplicates fail closed at TV validation; sender sanitizes to one winner.
         assertRejected(
             sample.copy(
                 links = listOf(
@@ -655,11 +627,15 @@ class HandoffValidationTest {
             ),
         )
 
-        // Non-credential names remain accepted and preserve original casing/value.
+        // All valid header names/values preserve original casing/value (credentials included).
         val allowed = mapOf(
             "Referer" to "https://media.example/page",
             "Referer-Info" to "https://media.example/other",
             "User-Agent" to "TVLinkTest/1.0",
+            "Cookie" to "session=placeholder-cookie-value",
+            "Set-Cookie" to "placeholder-set-cookie-value",
+            "Authorization" to "Bearer placeholder-auth-value",
+            "Proxy-Authorization" to "Basic placeholder-proxy-value",
             "X-Cookie" to "value-1",
             "X-Authorization" to "value-2",
             "Cookie2" to "value-3",
@@ -667,14 +643,21 @@ class HandoffValidationTest {
             "X-Metadata" to "value-5",
         )
         val accepted = sample.copy(
-            links = listOf(link.copy(headers = allowed)) + sample.links.drop(1),
+            links = listOf(
+                link.copy(
+                    headers = allowed,
+                    audio = listOf(WireAudio("https://media.example/audio/1", allowed)),
+                ),
+            ) + sample.links.drop(1),
             subs = listOf(sample.subs[0].copy(headers = allowed)),
         )
         val decoded = WireCodec.decode(
             WireCodec.encode(WireCodec.handoffEnvelope(accepted, 71)),
         ) as WireMessage.Known
-        assertEquals(allowed, ((decoded.payload as Handoff).links[0]).headers)
-        assertEquals(allowed, (decoded.payload as Handoff).subs[0].headers)
+        val payload = decoded.payload as Handoff
+        assertEquals(allowed, (payload.links[0] as WireLink.Direct).headers)
+        assertEquals(allowed, (payload.links[0] as WireLink.Direct).audio.single().headers)
+        assertEquals(allowed, payload.subs[0].headers)
     }
 
     @Test
@@ -860,12 +843,13 @@ class HandoffValidationTest {
             sample.copy(
                 links = listOf(
                     (sample.links[0] as WireLink.Direct).copy(
-                        headers = mapOf("Cookie" to secretHeaderValue),
+                        headers = mapOf("Cookie" to secretHeaderValue + "\r\nInjected: yes"),
                     ),
                 ) + sample.links.drop(1),
             ),
         )
         assertNoValue(headerError, secretHeaderValue)
+        assertNoValue(headerError, "Injected")
         val envelope = WireEnvelope(
             v = 1,
             seq = 1,

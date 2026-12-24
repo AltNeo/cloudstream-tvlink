@@ -46,11 +46,11 @@ internal class SendToTvRequest(
 
 internal enum class HandoffFailure {
     NOT_READY, PROFILE_LOCKED, PROFILE_MISMATCH, UNSUPPORTED, BUSY,
-    REQUIRES_PHONE, DISCONNECTED, TIMEOUT, CONSENT_TIMEOUT, PHONE_PROFILE_LOCKED, NO_LINKS,
+    DISCONNECTED, TIMEOUT, CONSENT_TIMEOUT, PHONE_PROFILE_LOCKED, NO_LINKS,
     CONNECT_FAILED,
 }
 
-/** Source name and how many of its resources only play on the phone. No URLs or secrets. */
+/** Source name and how many of its resources were dropped. No URLs or secrets. */
 internal data class DroppedSource(val name: String, val count: Int)
 
 /** Redacted phone-side status. Holds names, reasons and counts only. */
@@ -124,20 +124,12 @@ internal object HandoffText {
             val profile = detail?.let { BindingConsentText.clean(it, "") }.orEmpty()
             if (profile.isEmpty()) "Switch the TV profile" else "Switch TV profile to $profile"
         }
-        HandoffFailure.UNSUPPORTED -> "This link can't play on TV"
+        HandoffFailure.UNSUPPORTED -> "The TV cannot play this type of source yet"
         HandoffFailure.BUSY -> "TV is busy"
-        HandoffFailure.REQUIRES_PHONE -> "This source only plays on phone"
         HandoffFailure.DISCONNECTED -> "TV disconnected \u2014 play here?"
         HandoffFailure.TIMEOUT -> "TV didn't answer"
         HandoffFailure.CONSENT_TIMEOUT -> BindingConsentText.TIMED_OUT
-        HandoffFailure.NO_LINKS -> "No playable links found"
-    }
-
-    /** `Only plays on phone: {source} ({count})`, source names and counts only; null when none. */
-    fun dropNote(drops: List<DroppedSource>): String? {
-        val parts = drops.filter { it.count > 0 }
-            .map { "${BindingConsentText.clean(it.name, "Source")} (${it.count})" }
-        return if (parts.isEmpty()) null else "Only plays on phone: " + parts.joinToString(", ")
+        HandoffFailure.NO_LINKS -> "No streams found for this title"
     }
 
     /** Per-source counts from the mapper's drop report, in a stable order. */

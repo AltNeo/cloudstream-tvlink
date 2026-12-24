@@ -1,6 +1,7 @@
 package com.lagradost.cloudstream3.tvlink.handoff
 
 import com.lagradost.cloudstream3.AudioFile
+import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.lanlink.wire.Handoff
 import com.lagradost.cloudstream3.lanlink.wire.HandoffLimits
@@ -250,7 +251,7 @@ class WireMapperTest {
     }
 
     @Test
-    fun mapper_drops_only_credential_subtitles_and_sets_preferred_index() {
+    fun mapper_keeps_credential_resources_and_sets_preferred_index() {
         val healthyFirst = directLink(
             name = "Healthy First",
             url = "https://media.example/first.mp4",
@@ -258,9 +259,11 @@ class WireMapperTest {
         )
         val credentialLink = directLink(
             source = "CredentialSource",
+            name = "Credential Link",
             url = "https://media.example/credential.mp4",
             headers = mapOf(
                 "User-Agent" to "PlaceholderUA/1.0",
+                "Cookie" to "session=placeholder-cookie-secret",
                 "Authorization" to "Bearer placeholder-auth-secret",
             ),
         )
@@ -276,6 +279,7 @@ class WireMapperTest {
             headers = mapOf(
                 "User-Agent" to "PlaceholderUA/1.0",
                 "Cookie" to "session=placeholder-sub-cookie",
+                "Authorization" to "Bearer placeholder-sub-auth",
             ),
         )
 
@@ -289,30 +293,50 @@ class WireMapperTest {
         )
 
         assertEquals(
-            listOf("https://media.example/preferred.m3u8", "https://media.example/first.mp4"),
+            listOf(
+                "https://media.example/preferred.m3u8",
+                "https://media.example/first.mp4",
+                "https://media.example/credential.mp4",
+            ),
             mapped.links.map { it.url },
         )
-        assertEquals(listOf("Healthy Preferred", "Healthy First"), mapped.links.map { it.name })
         assertEquals(0, mapped.preferredLink)
-        assertEquals(1, mapped.subs.size)
-        assertEquals("https://media.example/subs/healthy.vtt", mapped.subs.single().url)
-        assertEquals(1, mapped.droppedSubs)
-        assertEquals(1, mapped.droppedResourceCount)
-        assertEquals(
-            mapOf("CredentialSource" to WireMapperDropCounts(credential = 1)),
-            mapped.droppedBySource,
-        )
+        assertEquals(mapOf(
+            "User-Agent" to "PlaceholderUA/1.0",
+            "Cookie" to "session=placeholder-cookie-secret",
+            "Authorization" to "Bearer placeholder-auth-secret",
+        ), mapped.links[2].headers)
+        assertEquals(2, mapped.subs.size)
+        assertEquals(mapOf(
+            "User-Agent" to "PlaceholderUA/1.0",
+            "Cookie" to "session=placeholder-sub-cookie",
+            "Authorization" to "Bearer placeholder-sub-auth",
+        ), mapped.subs[1].headers)
+        assertEquals(0, mapped.droppedSubs)
+        assertEquals(0, mapped.droppedResourceCount)
+        assertTrue(mapped.droppedBySource.isEmpty())
+        assertTrue(mapped.droppedRules.isEmpty())
         assertFalse(mapped.hasOverflow)
 
-        // Selecting the dropped link falls back to the first surviving link.
+        // Selecting the refused link falls back to the first surviving link.
+        val refused = directLink(
+            url = "http://localhost/refused.mp4",
+            headers = mapOf("User-Agent" to "PlaceholderUA/1.0"),
+        )
         val fallback = WireMapper.map(
             header = header(),
             episode = episode(),
-            links = listOf(healthyFirst, credentialLink, healthyPreferred),
+            links = listOf(healthyFirst, refused, healthyPreferred),
             capabilities = lookup(),
             preferredLink = 1,
         )
         assertEquals(0, fallback.preferredLink)
+        assertEquals(2, fallback.links.size)
+        // The only dropped source in this fixture keeps its real source name.
+        assertEquals(
+            mapOf(refused.source to WireMapperDropCounts.of(HandoffDropRule.URL_LOCAL)),
+            fallback.droppedBySource,
+        )
     }
 
     @Test
@@ -395,7 +419,7 @@ class WireMapperTest {
     }
 
     @Test
-    fun mapper_mixed_credentials_keep_healthy_and_report_source_counts() {
+    fun mapper_mixed_headers_keep_healthy_and_report_rule_counts() {
         val healthyWithMixedAudio = directLink(
             source = "MixedSource",
             name = "Mixed Healthy",
@@ -412,17 +436,21 @@ class WireMapperTest {
                 ),
             ),
         )
-        val credentialLink = directLink(
+        val cookieLink = directLink(
             source = "CookieSource",
+            name = "Cookie Link",
             url = "https://media.example/cookie.mp4",
             headers = mapOf(
                 "User-Agent" to "PlaceholderUA/1.0",
                 "Cookie" to "session=placeholder-cookie-secret",
+                "Authorization" to "Bearer placeholder-auth-secret",
             ),
         )
         val interceptorLink = directLink(
             source = "InterceptorSource",
+            name = "Interceptor",
             url = "https://media.example/interceptor.mp4",
+            headers = mapOf("User-Agent" to "PlaceholderUA/1.0"),
         )
         val localLink = directLink(
             source = "LocalSource",
@@ -436,6 +464,7 @@ class WireMapperTest {
             headers = mapOf(
                 "User-Agent" to "PlaceholderUA/1.0",
                 "Referer" to "https://media.example/watch/header",
+                "Origin" to "https://media.example",
             ),
         )
         val headerRefererOnly = directLink(
@@ -449,6 +478,8 @@ class WireMapperTest {
                 "X-Keep" to "keep-value",
             ),
         )
+        val nonHttp = directLink(source = "FtpSource", url = "ftp://media.example/video.mp4")
+        val invalidUrl = directLink(source = "InvalidSource", url = "not a url")
         val drm = drmLink("DrmSource")
         val playlist = playlistLink("PlaylistSource")
         val torrent = directLink(
@@ -456,6 +487,11 @@ class WireMapperTest {
             url = "https://media.example/archive.torrent",
             type = ExtractorLinkType.TORRENT,
             headers = mapOf("User-Agent" to "PlaceholderUA/1.0"),
+        )
+        val magnet = directLink(
+            source = "MagnetSource",
+            url = "magnet:?xt=urn:btih:placeholder",
+            type = ExtractorLinkType.MAGNET,
         )
         val capabilityLookup = lookup(
             "InterceptorSource" to ProviderCapabilities(overridesVideoInterceptor = true),
@@ -467,14 +503,17 @@ class WireMapperTest {
                 episode = episode(),
                 links = listOf(
                     healthyWithMixedAudio,
-                    credentialLink,
+                    cookieLink,
                     interceptorLink,
                     localLink,
                     conflictRefererLink,
                     headerRefererOnly,
+                    nonHttp,
+                    invalidUrl,
                     drm,
                     playlist,
                     torrent,
+                    magnet,
                 ),
                 capabilities = capabilityLookup,
                 subtitles = listOf(
@@ -496,54 +535,79 @@ class WireMapperTest {
             listOf(
                 "https://media.example/header-referer.mp4",
                 "https://media.example/mixed.mp4",
+                "https://media.example/cookie.mp4",
                 "https://media.example/interceptor.mp4",
+                "https://media.example/conflict.mp4",
             ),
             mapped.links.map { it.url },
         )
         assertEquals(
-            listOf("Header Referer", "Mixed Healthy", "Placeholder Direct"),
+            listOf("Header Referer", "Mixed Healthy", "Cookie Link", "Interceptor", "Placeholder Direct"),
             mapped.links.map { it.name },
         )
         val mixed = mapped.links[1]
-        assertEquals(1, mixed.audio.size)
-        assertEquals("https://media.example/audio-ok.m4a", mixed.audio.single().url)
+        assertEquals(2, mixed.audio.size)
+        assertEquals("https://media.example/audio-ok.m4a", mixed.audio[0].url)
         assertEquals(
             mapOf("User-Agent" to "PlaceholderAudioUA/1.0", "X-Audio" to "keep"),
-            mixed.audio.single().headers,
+            mixed.audio[0].headers,
         )
-        val headerRef = mapped.links[0]
-        assertEquals("https://media.example/watch/header-only", headerRef.referer)
+        assertEquals("https://media.example/audio-cookie.m4a", mixed.audio[1].url)
+        assertEquals(
+            mapOf("Cookie" to "session=placeholder-audio-cookie", "User-Agent" to USER_AGENT),
+            mixed.audio[1].headers,
+        )
         assertEquals(
             mapOf(
                 "User-Agent" to "PlaceholderUA/1.0",
-                "Referer" to "https://media.example/watch/header-only",
-                "X-Keep" to "keep-value",
+                "Cookie" to "session=placeholder-cookie-secret",
+                "Authorization" to "Bearer placeholder-auth-secret",
             ),
-            headerRef.headers,
+            mapped.links[2].headers,
+        )
+        val headerRef = mapped.links[0]
+        assertEquals("https://media.example/watch/header-only", headerRef.referer)
+        assertEquals(mapOf("User-Agent" to "PlaceholderUA/1.0", "X-Keep" to "keep-value"), headerRef.headers)
+        val conflict = mapped.links[4]
+        assertEquals("https://media.example/watch/header", conflict.referer)
+        assertEquals(
+            mapOf("User-Agent" to "PlaceholderUA/1.0", "Origin" to "https://media.example"),
+            conflict.headers,
         )
         assertEquals(0, mapped.preferredLink)
-
-        assertEquals(1, mapped.droppedSubs)
-        assertEquals(1, mapped.subs.size)
-        assertEquals(1, mapped.droppedAudio)
+        assertEquals(2, mapped.subs.size)
+        assertEquals(0, mapped.droppedSubs)
+        assertEquals(0, mapped.droppedAudio)
         assertFalse(mapped.hasOverflow)
         assertEquals(
             mapOf(
-                "MixedSource" to WireMapperDropCounts(credential = 1),
-                "CookieSource" to WireMapperDropCounts(credential = 1),
-                "LocalSource" to WireMapperDropCounts(requiresPhone = 1),
-                "ConflictSource" to WireMapperDropCounts(requiresPhone = 1),
-                "DrmSource" to WireMapperDropCounts(unsupported = 1),
-                "PlaylistSource" to WireMapperDropCounts(unsupported = 1),
-                "TorrentSource" to WireMapperDropCounts(unsupported = 1),
+                "LocalSource" to WireMapperDropCounts.of(HandoffDropRule.URL_LOCAL),
+                "FtpSource" to WireMapperDropCounts.of(HandoffDropRule.URL_NON_HTTP),
+                "InvalidSource" to WireMapperDropCounts.of(HandoffDropRule.URL_INVALID),
+                "DrmSource" to WireMapperDropCounts.of(HandoffDropRule.DRM),
+                "PlaylistSource" to WireMapperDropCounts.of(HandoffDropRule.PLAYLIST),
+                "TorrentSource" to WireMapperDropCounts.of(HandoffDropRule.TORRENT),
+                "MagnetSource" to WireMapperDropCounts.of(HandoffDropRule.MAGNET),
             ),
             mapped.droppedBySource,
         )
         assertEquals(7, mapped.droppedResourceCount)
+        assertEquals(
+            mapOf(
+                HandoffDropRule.DRM to 1,
+                HandoffDropRule.PLAYLIST to 1,
+                HandoffDropRule.TORRENT to 1,
+                HandoffDropRule.MAGNET to 1,
+                HandoffDropRule.URL_NON_HTTP to 1,
+                HandoffDropRule.URL_INVALID to 1,
+                HandoffDropRule.URL_LOCAL to 1,
+            ),
+            mapped.droppedRules,
+        )
     }
 
     @Test
-    fun mapper_clamps_negative_metadata_and_drops_duplicate_headers() {
+    fun mapper_clamps_negative_metadata_and_sanitizes_duplicate_headers() {
         val negativeEpisode = episode().copy(
             name = "",
             episode = -3,
@@ -601,14 +665,22 @@ class WireMapperTest {
         assertNull(mapped.episode.runTime)
         assertFalse(mapped.hasOverflow)
 
-        assertEquals(listOf("https://media.example/healthy.mp4"), mapped.links.map { it.url })
-        assertEquals(1, mapped.subs.size)
-        assertEquals("https://media.example/subs/ok.vtt", mapped.subs.single().url)
-        assertEquals(1, mapped.droppedSubs)
         assertEquals(
-            mapOf("DuplicateSource" to WireMapperDropCounts(requiresPhone = 1)),
-            mapped.droppedBySource,
+            listOf("https://media.example/duplicate.mp4", "https://media.example/healthy.mp4"),
+            mapped.links.map { it.url },
         )
+        assertEquals(
+            mapOf("User-Agent" to "PlaceholderUA/1.0", "x-test" to "two"),
+            mapped.links[0].headers,
+        )
+        assertEquals(2, mapped.subs.size)
+        assertEquals(
+            mapOf("User-Agent" to "PlaceholderUA/1.0", "x-dup" to "two"),
+            mapped.subs[0].headers,
+        )
+        assertEquals(0, mapped.droppedSubs)
+        assertTrue(mapped.droppedBySource.isEmpty())
+        assertTrue(mapped.droppedRules.isEmpty())
     }
 
     @Test
@@ -667,11 +739,15 @@ class WireMapperTest {
         assertEquals(3, mapped.droppedResourceCount)
         assertEquals(
             mapOf(
-                "AudioSource" to WireMapperDropCounts(requiresPhone = 1),
-                "SourceA" to WireMapperDropCounts(requiresPhone = 1),
-                "SourceB" to WireMapperDropCounts(requiresPhone = 1),
+                "AudioSource" to WireMapperDropCounts.of(HandoffDropRule.CANNOT_FIT),
+                "SourceA" to WireMapperDropCounts.of(HandoffDropRule.CANNOT_FIT),
+                "SourceB" to WireMapperDropCounts.of(HandoffDropRule.CANNOT_FIT),
             ),
             mapped.droppedBySource,
+        )
+        assertEquals(
+            mapOf(HandoffDropRule.CANNOT_FIT to 5),
+            mapped.droppedRules,
         )
 
         val rendered = listOf(

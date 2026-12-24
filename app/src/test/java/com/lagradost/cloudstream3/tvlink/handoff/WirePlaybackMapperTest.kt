@@ -20,6 +20,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WirePlaybackMapperTest {
@@ -117,6 +118,82 @@ class WirePlaybackMapperTest {
         assertEquals(0, mapped.preferredLink)
         assertFalse(mapped.toString().contains("media.example"))
         assertFalse(mapped.toString().contains("X-Keep"))
+    }
+
+    @Test
+    fun playback_mapper_rebuilds_tv_objects_with_redacted_headers_and_tostring() = runBlocking<Unit> {
+        val original = sample()
+        val wireLink = original.links.single() as WireLink.Direct
+        val sensitive = original.copy(
+            links = listOf(
+                wireLink.copy(
+                    headers = mapOf(
+                        "Cookie" to "session=placeholder-cookie-secret",
+                        "Authorization" to "Bearer placeholder-auth-secret",
+                        "User-Agent" to "TestUA/1",
+                    ),
+                    referer = "https://media.example/private-referer",
+                    audio = listOf(
+                        WireAudio(
+                            "https://media.example/private-audio.mp3",
+                            mapOf("Cookie" to "audio=placeholder-audio-secret"),
+                        ),
+                    ),
+                ),
+            ),
+            subs = listOf(
+                original.subs.single().copy(
+                    headers = mapOf(
+                        "Authorization" to "Bearer placeholder-sub-secret",
+                        "Referer" to "https://media.example/private-sub-referer",
+                    ),
+                ),
+            ),
+        )
+        val mapped = WirePlaybackMapper.map(sensitive)
+        val link = mapped.links.single()
+        val audio = link.audioTracks.single()
+        val sub = mapped.subtitles.single()
+        // Map behavior and equality still work through the redacted wrapper.
+        assertEquals(sensitive.links.single().let { (it as WireLink.Direct).headers }, link.headers)
+        assertEquals(mapOf("Cookie" to "audio=placeholder-audio-secret"), audio.headers)
+        assertEquals(sensitive.subs.single().headers, sub.headers)
+        assertEquals("Headers(count=3)", link.headers.toString())
+        assertEquals("Headers(count=1)", audio.headers.toString())
+        assertEquals("Headers(count=2)", sub.headers.toString())
+
+        // Link toString is fully redacted (no URL/referer/headers); audio/sub data-class URL fields
+        // remain upstream fields, but their header maps never print names or values.
+        val linkDiagnostics = link.toString()
+        listOf(
+            "media.example", "private-referer", "Cookie", "Authorization", "User-Agent",
+            "placeholder-cookie-secret", "placeholder-auth-secret",
+        ).forEach { secret ->
+            assertFalse("TV link toString leaked $secret", linkDiagnostics.contains(secret))
+        }
+        val headerDiagnostics = listOf(
+            link.headers.toString(),
+            audio.headers.toString(),
+            sub.headers.toString(),
+            mapped.toString(),
+        ).joinToString("\n")
+        listOf(
+            "media.example", "private-referer", "private-sub-referer", "Cookie", "Authorization",
+            "User-Agent", "Referer", "placeholder-cookie-secret", "placeholder-auth-secret",
+            "placeholder-audio-secret", "placeholder-sub-secret",
+        ).forEach { secret ->
+            assertFalse("TV reconstructed header diagnostics leaked $secret", headerDiagnostics.contains(secret))
+        }
+        val subDiagnostics = listOf(audio.toString(), sub.toString()).joinToString("\n")
+        listOf(
+            "private-sub-referer", "Cookie", "Authorization", "User-Agent", "Referer",
+            "placeholder-cookie-secret", "placeholder-auth-secret", "placeholder-audio-secret",
+            "placeholder-sub-secret",
+        ).forEach { secret ->
+            assertFalse("TV audio/subtitle toString leaked $secret", subDiagnostics.contains(secret))
+        }
+        assertTrue(link.toString().startsWith("ExtractorLink("))
+        assertTrue(link is RedactedPlayerLink)
     }
 
     @Test

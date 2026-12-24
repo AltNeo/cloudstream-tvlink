@@ -72,22 +72,21 @@ class HandoffUiTextTest {
         assertEquals("Switch TV profile to Family", HandoffText.reason(HandoffFailure.PROFILE_MISMATCH, "Family"))
         assertEquals("Switch the TV profile", HandoffText.reason(HandoffFailure.PROFILE_MISMATCH, null))
         assertEquals("Switch the TV profile", HandoffText.reason(HandoffFailure.PROFILE_MISMATCH, "  "))
-        assertEquals("This link can't play on TV", HandoffText.reason(HandoffFailure.UNSUPPORTED))
+        assertEquals("The TV cannot play this type of source yet", HandoffText.reason(HandoffFailure.UNSUPPORTED))
         assertEquals("TV is busy", HandoffText.reason(HandoffFailure.BUSY))
-        assertEquals("This source only plays on phone", HandoffText.reason(HandoffFailure.REQUIRES_PHONE))
         assertEquals("TV disconnected \u2014 play here?", HandoffText.reason(HandoffFailure.DISCONNECTED))
         assertEquals("TV didn't answer", HandoffText.reason(HandoffFailure.TIMEOUT))
         assertEquals("Profile consent timed out", HandoffText.reason(HandoffFailure.CONSENT_TIMEOUT))
-        assertEquals("No playable links found", HandoffText.reason(HandoffFailure.NO_LINKS))
+        assertEquals("No streams found for this title", HandoffText.reason(HandoffFailure.NO_LINKS))
 
-        // Card lines: headline then exactly one reason; drop note only for Sending/Playing.
+        // Card lines: headline then exactly one reason; no per-source drop note.
         val drops = listOf(DroppedSource("SourceA", 2))
         assertEquals(
-            listOf("Playing on Living Room TV", "Only plays on phone: SourceA (2)"),
+            listOf("Playing on Living Room TV"),
             handoffCardText(TvHandoffStatus.Playing("Living Room TV", drops))!!.lines,
         )
         assertEquals(
-            listOf("Sending to Living Room TV...", "Only plays on phone: SourceA (2)"),
+            listOf("Sending to Living Room TV..."),
             handoffCardText(TvHandoffStatus.Sending("Living Room TV", drops))!!.lines,
         )
         val cant = handoffCardText(

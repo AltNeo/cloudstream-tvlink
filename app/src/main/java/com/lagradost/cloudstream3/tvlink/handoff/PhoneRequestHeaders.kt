@@ -1,100 +1,136 @@
 package com.lagradost.cloudstream3.tvlink.handoff
 
 import com.lagradost.cloudstream3.USER_AGENT
+import com.lagradost.cloudstream3.lanlink.wire.HandoffLimits
+import com.lagradost.cloudstream3.lanlink.wire.HandoffValidation
 import com.lagradost.cloudstream3.lanlink.wire.SharedMediaUrlPolicy
 import java.util.Collections
 import java.util.Locale
 
-enum class PhoneHeaderRejectionReason {
-    RequiresPhone,
-}
+/**
+ * Phone-side header sanitation + effective referer. Headers are forwarded as upstream requests
+ * would use them (including Cookie/Authorization over the paired encrypted session); only an
+ * individually illegal header (bad name/value, CR/LF/control/non-ASCII, too long, invalid
+ * Referer/Origin) is dropped. No CookieManager, WebView or account lookup is used.
+ */
+object PhoneRequestHeaders {
+    private const val MAX_HEADERS = HandoffLimits.MAX_HEADERS
+    private const val MAX_HEADER_NAME_ASCII = HandoffLimits.MAX_HEADER_NAME_UTF8_BYTES
+    private const val MAX_HEADER_VALUE_ASCII = HandoffLimits.MAX_HEADER_VALUE_UTF8_BYTES
+    private const val USER_AGENT_HEADER = "User-Agent"
 
-sealed interface PhoneHeaderResult {
     data class Prepared(
         val headers: Map<String, String>,
         val referer: String?,
-    ) : PhoneHeaderResult {
+        val droppedHeaders: Int = 0,
+    ) {
         override fun toString(): String =
-            "PhoneHeaderResult.Prepared(headerCount=${headers.size}, hasReferer=${referer != null})"
+            "PhoneHeadersPrepared(headerCount=${headers.size}, hasReferer=${referer != null}, droppedHeaders=$droppedHeaders)"
     }
 
-    data class Rejected(
-        val reason: PhoneHeaderRejectionReason,
-    ) : PhoneHeaderResult {
-        override fun toString(): String = "PhoneHeaderResult.Rejected(reason=$reason)"
-    }
-}
+    private data class Entry(val name: String, val value: String)
 
-/**
- * Phone-side header policy for one sendable link. Credential headers reject the affected link
- * instead of being stripped; the caller drops it. No CookieManager or WebView lookup is used.
- */
-object PhoneRequestHeaders {
-    private const val MAX_HEADERS = 64
-    private const val MAX_HEADER_NAME_ASCII = 32
-    private const val MAX_HEADER_VALUE_ASCII = 4096
-    private const val USER_AGENT_HEADER = "User-Agent"
-    private const val HEADER_NAME_TOKENS = "!#$%&'*+-.^_`|~"
-
-    private val credentialHeaderNames = setOf(
-        "cookie",
-        "set-cookie",
-        "setcookie",
-        "authorization",
-        "proxy-authorization",
-        "proxyauthorization",
-    )
-
+    /**
+     * Resolve effective headers for one direct link. A valid Referer header wins the link's
+     * referer field; without one, a valid field is used. The effective value is carried once in
+     * [Prepared.referer] (Referer headers are not duplicated in [Prepared.headers]).
+     */
     fun prepare(
         headers: Map<String, String>,
         referer: String? = null,
         defaultUserAgent: String = USER_AGENT,
-    ): PhoneHeaderResult {
-        if (headers.size > MAX_HEADERS) return rejected()
+    ): Prepared = sanitize(headers, referer, defaultUserAgent, extractReferer = true)
 
-        val seenNames = HashSet<String>(headers.size)
-        var hasUserAgent = false
-        for ((name, value) in headers) {
-            val normalizedName = name.lowercase(Locale.ROOT)
-            if (!seenNames.add(normalizedName)) return rejected()
-            if (normalizedName in credentialHeaderNames) return rejected()
-            if (!isHeaderNameToken(name)) return rejected()
-            if (value.length > MAX_HEADER_VALUE_ASCII) return rejected()
-            if (normalizedName == "user-agent") hasUserAgent = true
-        }
+    /** Audio/subtitle headers have no referer field, so a valid Referer header stays in headers. */
+    fun prepareSubresource(
+        headers: Map<String, String>,
+        defaultUserAgent: String = USER_AGENT,
+    ): Prepared = sanitize(headers, null, defaultUserAgent, extractReferer = false)
 
-        val preparedReferer = referer?.takeUnless { it.isEmpty() }
-        if (preparedReferer != null && !SharedMediaUrlPolicy.isValidReferer(preparedReferer)) {
-            return rejected()
-        }
-
-        val prepared = LinkedHashMap<String, String>(headers.size + 1)
-        prepared.putAll(headers)
-        if (!hasUserAgent) {
-            if (headers.size >= MAX_HEADERS ||
-                defaultUserAgent.length > MAX_HEADER_VALUE_ASCII
-            ) {
-                return rejected()
+    private fun sanitize(
+        headers: Map<String, String>,
+        referer: String?,
+        defaultUserAgent: String,
+        extractReferer: Boolean,
+    ): Prepared {
+        var dropped = 0
+        val ordered = LinkedHashMap<String, Entry>()
+        for ((rawName, rawValue) in headers) {
+            val normalized = rawName.lowercase(Locale.ROOT)
+            if (!isHeaderNameToken(rawName) || !isValidHeaderValue(rawValue)) {
+                dropped += 1
+                continue
             }
-            prepared[USER_AGENT_HEADER] = defaultUserAgent
-        }
-        if (SharedMediaUrlPolicy.checkHeaders(prepared) != null) {
-            return rejected()
+            when (normalized) {
+                "referer" -> {
+                    if (rawValue.isBlank() || !SharedMediaUrlPolicy.isValidReferer(rawValue)) {
+                        dropped += 1
+                        continue
+                    }
+                    ordered[normalized] = Entry(rawName, rawValue)
+                }
+                "origin" -> {
+                    if (rawValue.isBlank() ||
+                        SharedMediaUrlPolicy.checkHeaders(mapOf(rawName to rawValue)) != null
+                    ) {
+                        dropped += 1
+                        continue
+                    }
+                    ordered[normalized] = Entry(rawName, rawValue)
+                }
+                else -> ordered[normalized] = Entry(rawName, rawValue)
+            }
         }
 
-        return PhoneHeaderResult.Prepared(
+        val headerReferer = if (extractReferer) {
+            ordered.remove("referer")?.value
+        } else {
+            null
+        }
+        val fieldReferer = referer?.takeIf {
+            it.isNotEmpty() && SharedMediaUrlPolicy.isValidReferer(it)
+        }
+        val effectiveReferer = headerReferer ?: fieldReferer
+
+        if (!ordered.containsKey("user-agent")) {
+            if (isHeaderNameToken(USER_AGENT_HEADER) && isValidHeaderValue(defaultUserAgent)) {
+                // Upstream CS3IPlayer's default User-Agent when the link has none.
+                ordered["user-agent"] = Entry(USER_AGENT_HEADER, defaultUserAgent)
+            } else {
+                dropped += 1
+            }
+        }
+
+        val entries = ordered.entries.toList()
+        val kept = if (entries.size <= MAX_HEADERS) {
+            entries
+        } else {
+            val uaIndex = entries.indexOfFirst { it.key == "user-agent" }
+            if (uaIndex >= MAX_HEADERS) {
+                entries.take(MAX_HEADERS - 1) + entries[uaIndex]
+            } else {
+                entries.take(MAX_HEADERS)
+            }
+        }
+        dropped += entries.size - kept.size
+        val prepared = LinkedHashMap<String, String>(kept.size)
+        for ((_, entry) in kept) prepared[entry.name] = entry.value
+        return Prepared(
             headers = Collections.unmodifiableMap(prepared),
-            referer = preparedReferer,
+            referer = effectiveReferer?.takeIf { it.isNotBlank() },
+            droppedHeaders = dropped,
         )
     }
 
-    private fun rejected(): PhoneHeaderResult.Rejected =
-        PhoneHeaderResult.Rejected(PhoneHeaderRejectionReason.RequiresPhone)
+    private fun isValidHeaderValue(value: String): Boolean =
+        value.length <= MAX_HEADER_VALUE_ASCII &&
+            SharedMediaUrlPolicy.isAsciiHeaderValue(value) &&
+            HandoffValidation.utf8Size(value) <= MAX_HEADER_VALUE_ASCII
 
     private fun isHeaderNameToken(name: String): Boolean {
         if (name.isEmpty() || name.length > MAX_HEADER_NAME_ASCII) return false
         return name.all { ch ->
-            ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch in HEADER_NAME_TOKENS
+            ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch in "!#\$%&'*+-.^_`|~"
         }
     }
 }

@@ -24,16 +24,24 @@ import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import java.util.Collections
 import java.util.Locale
 
-/** Per-source dropped resource counts for one wire mapping. No values or names in toString. */
+/** Per-source drops by exact [HandoffDropRule] enum; stable enum codes only, never values. */
 data class WireMapperDropCounts(
-    val credential: Int = 0,
-    val requiresPhone: Int = 0,
-    val unsupported: Int = 0,
+    val counts: Map<HandoffDropRule, Int> = emptyMap(),
 ) {
-    val dropped: Int get() = credential + requiresPhone + unsupported
+    val dropped: Int get() = counts.values.sum()
+
+    operator fun get(rule: HandoffDropRule): Int = counts[rule] ?: 0
 
     override fun toString(): String =
-        "WireMapperDropCounts(credential=$credential, requiresPhone=$requiresPhone, unsupported=$unsupported)"
+        "WireMapperDropCounts(" + HandoffDropRule.entries.joinToString(", ") { "${it.name}=${get(it)}" } + ")"
+
+    companion object {
+        fun of(rule: HandoffDropRule, count: Int = 1): WireMapperDropCounts =
+            WireMapperDropCounts(mapOf(rule to count))
+
+        fun of(vararg rules: Pair<HandoffDropRule, Int>): WireMapperDropCounts =
+            WireMapperDropCounts(linkedMapOf(*rules))
+    }
 }
 
 /** Bound/limit failures seen while mapping. Non-zero means callers must not build a Handoff. */
@@ -61,6 +69,7 @@ data class MappedHandoff(
     val subs: List<WireSub>,
     val preferredLink: Int?,
     val droppedBySource: Map<String, WireMapperDropCounts>,
+    val droppedRules: Map<HandoffDropRule, Int>,
     val droppedSubs: Int,
     val droppedAudio: Int,
     val overflow: WireMapperOverflow,
@@ -72,24 +81,18 @@ data class MappedHandoff(
     override fun toString(): String =
         "MappedHandoff(linkCount=${links.size}, subCount=${subs.size}, " +
             "preferredLink=$preferredLink, droppedResources=$droppedResourceCount, " +
-            "droppedSubs=$droppedSubs, droppedAudio=$droppedAudio, overflow=${overflow.total})"
+            "droppedSubs=$droppedSubs, droppedAudio=$droppedAudio, overflow=${overflow.total}, " +
+            "droppedRules=" + HandoffDropRule.entries.joinToString(",") { "${it.name}=${droppedRules[it] ?: 0}" } + ")"
 }
 
 /**
  * P1.3b phone-side mapper from actual upstream metadata/links/subtitles to wire DTOs.
- * Only Direct VIDEO/M3U8/DASH links and URL subtitles are mapped. DRM/playlist/torrent/magnet,
- * credential-bearing resources, invalid URLs/headers and oversize resources are dropped
- * individually; healthy siblings survive. No CookieManager/WebView/network/log calls.
+ * Only Direct VIDEO/M3U8/DASH links and URL subtitles are mapped. DRM/playlist/torrent/magnet
+ * and invalid/local/non-http media URLs are refused; illegal individual headers are dropped and
+ * all valid upstream headers (including credentials) are forwarded. No CookieManager/WebView/
+ * network/log calls.
  */
 object WireMapper {
-    private val credentialHeaderNames = setOf(
-        "cookie",
-        "set-cookie",
-        "setcookie",
-        "authorization",
-        "proxy-authorization",
-        "proxyauthorization",
-    )
 
     fun map(
         header: DownloadObjects.DownloadHeaderCached,
@@ -123,7 +126,7 @@ object WireMapper {
             val mapped = mapLink(link, capabilities, state) ?: return@forEach
             if (mappedLinks.size >= HandoffLimits.MAX_LINKS) {
                 state.overflowLinks += 1
-                state.addDrop(link.source, DropCategory.RequiresPhone)
+                state.addDrop(link.source, HandoffDropRule.CANNOT_FIT)
             } else {
                 originalToMapped[index] = mappedLinks.size
                 mappedLinks += mapped
@@ -136,6 +139,7 @@ object WireMapper {
             if (mappedSubs.size >= HandoffLimits.MAX_SUBS) {
                 state.droppedSubs += 1
                 state.overflowSubs += 1
+                state.addRule(HandoffDropRule.CANNOT_FIT)
             } else {
                 mappedSubs += mapped
             }
@@ -151,6 +155,7 @@ object WireMapper {
             subs = Collections.unmodifiableList(mappedSubs),
             preferredLink = mappedPreferred,
             droppedBySource = state.frozenDrops(),
+            droppedRules = state.frozenRules(),
             droppedSubs = state.droppedSubs,
             droppedAudio = state.droppedAudio,
             overflow = state.frozenOverflow(),
@@ -179,19 +184,41 @@ object WireMapper {
                 // Only the body budget is recoverable by dropping optional tail resources.
                 if (error.message != "Handoff body exceeds 60000 bytes") throw error
                 result = when {
-                    result.subs.isNotEmpty() -> result.copy(subs = result.subs.dropLast(1))
+                    result.subs.isNotEmpty() -> result.copy(
+                        subs = result.subs.dropLast(1),
+                        droppedSubs = result.droppedSubs + 1,
+                        droppedRules = result.incrementRule(HandoffDropRule.CANNOT_FIT),
+                    )
                     result.links.size > 1 -> {
                         val keep = result.preferredLink ?: 0
                         val remove = result.links.indices.last { it != keep }
+                        val dropped = result.links[remove] as WireLink.Direct
                         result.copy(
                             links = result.links.filterIndexed { i, _ -> i != remove },
                             preferredLink = if (remove < keep) keep - 1 else keep,
+                            droppedBySource = result.incrementSource(dropped.source, HandoffDropRule.CANNOT_FIT),
+                            droppedRules = result.incrementRule(HandoffDropRule.CANNOT_FIT),
                         )
                     }
                     else -> throw error
                 }
             }
         }
+    }
+
+    private fun MappedHandoff.incrementRule(rule: HandoffDropRule): Map<HandoffDropRule, Int> {
+        val out = LinkedHashMap<HandoffDropRule, Int>(droppedRules)
+        out[rule] = (out[rule] ?: 0) + 1
+        return Collections.unmodifiableMap(out)
+    }
+
+    private fun MappedHandoff.incrementSource(source: String, rule: HandoffDropRule): Map<String, WireMapperDropCounts> {
+        val out = LinkedHashMap<String, WireMapperDropCounts>(droppedBySource)
+        val old = out[source]?.counts.orEmpty()
+        val counts = LinkedHashMap<HandoffDropRule, Int>(old)
+        counts[rule] = (counts[rule] ?: 0) + 1
+        out[source] = WireMapperDropCounts(Collections.unmodifiableMap(counts))
+        return Collections.unmodifiableMap(out)
     }
 
     private fun mapHeader(
@@ -270,59 +297,17 @@ object WireMapper {
         state: MapperState,
     ): WireLink.Direct? {
         val source = link.source
-        if (link is DrmExtractorLink || link is ExtractorLinkPlayList || !isDirectLinkType(link.type)) {
-            state.addDrop(source, DropCategory.Unsupported)
+        val encodedUrl = encodeMediaSpaces(link.url)
+        val rule = PortabilityCheck.refusalRule(link, encodedUrl)
+        if (rule != null) {
+            state.addDrop(source, rule)
             return null
         }
-
-        val boundIssue = linkExceedsBounds(link)
-        val category = if (hasCredentialHeader(link.headers)) {
-            DropCategory.Credential
-        } else {
-            DropCategory.RequiresPhone
-        }
-
-        val decision = PortabilityCheck.classify(withoutAudio(link), capabilities)
-        when (decision) {
-            PortabilityDecision.Unsupported -> {
-                state.addDrop(source, DropCategory.Unsupported)
-                return null
-            }
-            PortabilityDecision.RequiresPhone -> {
-                if (boundIssue) state.overflowLinks += 1
-                state.addDrop(source, category)
-                return null
-            }
-            PortabilityDecision.Sendable -> Unit
-        }
-
-        val headerReferers = link.headers.entries.filter { it.key.equals("referer", ignoreCase = true) }
-        if (headerReferers.size > 1) {
-            state.addDrop(source, category)
-            return null
-        }
-        val headerReferer = headerReferers.firstOrNull()?.value
-        if (headerReferer != null && link.referer.isNotEmpty() && headerReferer != link.referer) {
-            // Header Referer and field disagree: never misforward either value.
-            state.addDrop(source, category)
-            return null
-        }
-        val resolvedReferer = headerReferer ?: link.referer
-
 
         val prepared = PhoneRequestHeaders.prepare(
             headers = link.headers,
-            referer = resolvedReferer,
+            referer = link.referer,
         )
-        if (prepared !is PhoneHeaderResult.Prepared) {
-            if (headersExceedBounds(link.headers) ||
-                (link.headers.size >= HandoffLimits.MAX_HEADERS && !hasUserAgent(link.headers))
-            ) {
-                state.overflowLinks += 1
-            }
-            state.addDrop(source, category)
-            return null
-        }
 
         val audio = mapAudio(link, state)
         return WireLink.Direct(
@@ -331,7 +316,7 @@ object WireMapper {
             quality = link.quality,
             headers = prepared.headers,
             referer = prepared.referer ?: "",
-            url = encodeMediaSpaces(link.url),
+            url = encodedUrl,
             type = mapLinkType(link.type),
             audio = audio,
         )
@@ -341,66 +326,38 @@ object WireMapper {
         val mapped = ArrayList<WireAudio>()
         val source = link.source
         for (track in link.audioTracks) {
-            val headers = track.headers.orEmpty()
-            val boundIssue = HandoffValidation.utf8Size(track.url) > HandoffLimits.MAX_URL_UTF8_BYTES ||
-                headersExceedBounds(headers) ||
-                (headers.size >= HandoffLimits.MAX_HEADERS && !hasUserAgent(headers))
-            val category = if (hasCredentialHeader(headers)) {
-                DropCategory.Credential
-            } else {
-                DropCategory.RequiresPhone
-            }
-            if (!PortabilityCheck.isSendableSubtitle(encodeMediaSpaces(track.url), track.headers)) {
+            val encodedUrl = encodeMediaSpaces(track.url)
+            val rule = PortabilityCheck.refusalRuleForUrl(encodedUrl)
+            if (rule != null) {
                 state.droppedAudio += 1
-                if (boundIssue) state.overflowAudio += 1
-                state.addDrop(source, category)
+                state.addDrop(source, rule)
                 continue
             }
-            val prepared = PhoneRequestHeaders.prepare(headers = headers, referer = null)
-            if (prepared !is PhoneHeaderResult.Prepared) {
-                state.droppedAudio += 1
-                if (boundIssue) state.overflowAudio += 1
-                state.addDrop(source, category)
-                continue
-            }
+            val prepared = PhoneRequestHeaders.prepareSubresource(track.headers.orEmpty())
             if (mapped.size >= HandoffLimits.MAX_AUDIO) {
                 state.droppedAudio += 1
                 state.overflowAudio += 1
-                state.addDrop(source, DropCategory.RequiresPhone)
+                state.addDrop(source, HandoffDropRule.CANNOT_FIT)
                 continue
             }
-            mapped += WireAudio(url = encodeMediaSpaces(track.url), headers = prepared.headers)
+            mapped += WireAudio(url = encodedUrl, headers = prepared.headers)
         }
         return Collections.unmodifiableList(mapped)
     }
 
     private fun mapSubtitle(subtitle: SubtitleData, state: MapperState): WireSub? {
         if (subtitle.origin != SubtitleOrigin.URL) return null
-        val boundIssue = HandoffValidation.utf8Size(subtitle.url) > HandoffLimits.MAX_URL_UTF8_BYTES ||
-            headersExceedBounds(subtitle.headers) ||
-            (subtitle.headers.size >= HandoffLimits.MAX_HEADERS && !hasUserAgent(subtitle.headers)) ||
-            HandoffValidation.utf8Size(subtitle.originalName) > HandoffLimits.MAX_NAME_UTF8_BYTES ||
-            HandoffValidation.utf8Size(subtitle.nameSuffix) > HandoffLimits.MAX_NAME_UTF8_BYTES ||
-            HandoffValidation.utf8Size(subtitle.mimeType) > HandoffLimits.MAX_NAME_UTF8_BYTES ||
-            subtitle.languageCode?.let {
-                HandoffValidation.utf8Size(it) > HandoffLimits.MAX_NAME_UTF8_BYTES
-            } == true
-
-        if (!PortabilityCheck.isSendableSubtitle(encodeMediaSpaces(subtitle.url), subtitle.headers)) {
+        val encodedUrl = encodeMediaSpaces(subtitle.url)
+        val rule = PortabilityCheck.refusalRuleForUrl(encodedUrl)
+        if (rule != null) {
             state.droppedSubs += 1
-            if (boundIssue) state.overflowSubs += 1
+            state.addRule(rule)
             return null
         }
-        val prepared = PhoneRequestHeaders.prepare(headers = subtitle.headers, referer = null)
-        if (prepared !is PhoneHeaderResult.Prepared) {
-            state.droppedSubs += 1
-            if (boundIssue) state.overflowSubs += 1
-            return null
-        }
-
+        val prepared = PhoneRequestHeaders.prepareSubresource(subtitle.headers)
         val languageCode = subtitle.languageCode?.takeIf { it.isNotBlank() }
         return WireSub(
-            url = encodeMediaSpaces(subtitle.url),
+            url = encodedUrl,
             originalName = cleanText(subtitle.originalName),
             nameSuffix = if (subtitle.nameSuffix.isEmpty()) "" else cleanText(subtitle.nameSuffix),
             mimeType = cleanText(subtitle.mimeType),
@@ -408,29 +365,6 @@ object WireMapper {
             headers = prepared.headers,
         )
     }
-
-    private fun linkExceedsBounds(link: ExtractorLink): Boolean =
-        HandoffValidation.utf8Size(link.name) > HandoffLimits.MAX_NAME_UTF8_BYTES ||
-            HandoffValidation.utf8Size(link.source) > HandoffLimits.MAX_NAME_UTF8_BYTES ||
-            HandoffValidation.utf8Size(link.url) > HandoffLimits.MAX_URL_UTF8_BYTES ||
-            HandoffValidation.utf8Size(link.referer) > HandoffLimits.MAX_URL_UTF8_BYTES ||
-            headersExceedBounds(link.headers) ||
-            (link.headers.size >= HandoffLimits.MAX_HEADERS && !hasUserAgent(link.headers))
-
-    private fun headersExceedBounds(headers: Map<String, String>): Boolean {
-        if (headers.size > HandoffLimits.MAX_HEADERS) return true
-        for ((name, value) in headers) {
-            if (HandoffValidation.utf8Size(name) > HandoffLimits.MAX_HEADER_NAME_UTF8_BYTES) return true
-            if (HandoffValidation.utf8Size(value) > HandoffLimits.MAX_HEADER_VALUE_UTF8_BYTES) return true
-        }
-        return false
-    }
-
-    private fun hasCredentialHeader(headers: Map<String, String>): Boolean =
-        headers.keys.any { it.trim().lowercase(Locale.ROOT) in credentialHeaderNames }
-
-    private fun hasUserAgent(headers: Map<String, String>): Boolean =
-        headers.keys.any { it.equals("User-Agent", ignoreCase = true) }
 
     private fun isNameOk(value: String): Boolean =
         isMetadataTextOk(value, maxBytes = HandoffLimits.MAX_NAME_UTF8_BYTES)
@@ -482,19 +416,6 @@ object WireMapper {
         VideoWatchState.Watched -> WireWatchState.Watched
     }
 
-    @Suppress("DEPRECATION")
-    private fun withoutAudio(link: ExtractorLink): ExtractorLink = ExtractorLink(
-        source = cleanText(link.source),
-        name = cleanText(link.name),
-        url = encodeMediaSpaces(link.url),
-        referer = link.referer,
-        quality = link.quality,
-        headers = link.headers,
-        extractorData = link.extractorData,
-        type = link.type,
-        audioTracks = emptyList(),
-    )
-
     internal fun encodeMediaSpaces(value: String): String = value.replace(" ", "%20")
 
     /** Strip forbidden code points and truncate on UTF-8 code point boundaries. */
@@ -515,12 +436,8 @@ object WireMapper {
         return out.toString().takeIf { it.isNotBlank() } ?: "Unknown"
     }
 
-    private enum class DropCategory { Credential, RequiresPhone, Unsupported }
-
     private class MutableDrop {
-        var credential: Int = 0
-        var requiresPhone: Int = 0
-        var unsupported: Int = 0
+        val counts = java.util.EnumMap<HandoffDropRule, Int>(HandoffDropRule::class.java)
     }
 
     private class MapperState {
@@ -531,25 +448,31 @@ object WireMapper {
         var overflowAudio: Int = 0
         var overflowMetadata: Int = 0
         private val drops = LinkedHashMap<String, MutableDrop>()
+        private val rules = java.util.EnumMap<HandoffDropRule, Int>(HandoffDropRule::class.java)
 
-        fun addDrop(source: String, category: DropCategory) {
+        fun addRule(rule: HandoffDropRule) {
+            rules[rule] = (rules[rule] ?: 0) + 1
+        }
+
+        fun addDrop(source: String, rule: HandoffDropRule) {
             val entry = drops.getOrPut(source) { MutableDrop() }
-            when (category) {
-                DropCategory.Credential -> entry.credential += 1
-                DropCategory.RequiresPhone -> entry.requiresPhone += 1
-                DropCategory.Unsupported -> entry.unsupported += 1
-            }
+            entry.counts[rule] = (entry.counts[rule] ?: 0) + 1
+            addRule(rule)
         }
 
         fun frozenDrops(): Map<String, WireMapperDropCounts> {
             val result = LinkedHashMap<String, WireMapperDropCounts>(drops.size)
             for ((source, value) in drops) {
-                result[source] = WireMapperDropCounts(
-                    credential = value.credential,
-                    requiresPhone = value.requiresPhone,
-                    unsupported = value.unsupported,
-                )
+                val counts = LinkedHashMap<HandoffDropRule, Int>(value.counts.size)
+                for ((rule, count) in value.counts) counts[rule] = count
+                result[source] = WireMapperDropCounts(Collections.unmodifiableMap(counts))
             }
+            return Collections.unmodifiableMap(result)
+        }
+
+        fun frozenRules(): Map<HandoffDropRule, Int> {
+            val result = LinkedHashMap<HandoffDropRule, Int>(rules.size)
+            for ((rule, count) in rules) result[rule] = count
             return Collections.unmodifiableMap(result)
         }
 

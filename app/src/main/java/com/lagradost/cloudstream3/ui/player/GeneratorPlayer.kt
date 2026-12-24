@@ -1598,12 +1598,13 @@ class GeneratorPlayer : FullScreenPlayer() {
         val referer = currentSelectedLink?.first?.referer ?: "none"
         Log.e(
             TAG,
+            if (currentSelectedLink?.first is com.lagradost.cloudstream3.tvlink.handoff.RedactedPlayerLink) "playerError: TVLink media" else
             "playerError: $currentSelectedLink, " +
                     "type=${exception::class.qualifiedName}, " +
                     "message=${exception.message}, url=$currentUrl, headers=$headers, " +
                     "referer=$referer, position=${player.getPosition() ?: "unknown"}, " +
                     "duration=${player.getDuration() ?: "unknown"}, " +
-                    "isPlaying=${player.getIsPlaying()}", exception
+                    "isPlaying=${player.getIsPlaying()}", if (currentSelectedLink?.first is com.lagradost.cloudstream3.tvlink.handoff.RedactedPlayerLink) null else exception
         )
 
         if (!hasNextMirror()) {

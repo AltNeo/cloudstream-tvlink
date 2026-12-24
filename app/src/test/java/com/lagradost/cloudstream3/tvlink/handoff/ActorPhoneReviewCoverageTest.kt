@@ -9,7 +9,9 @@ import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingOffer
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingQuote
 import com.lagradost.cloudstream3.lanlink.wire.WireCodec
 import com.lagradost.cloudstream3.lanlink.wire.WireHeader
+import com.lagradost.cloudstream3.lanlink.wire.WireLink
 import com.lagradost.cloudstream3.lanlink.wire.WireMediaType
+import com.lagradost.cloudstream3.tvlink.TvLinkLog
 import com.lagradost.cloudstream3.tvlink.TvLinkPhoneInbound
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.ui.result.VideoWatchState
@@ -460,6 +462,76 @@ class ActorPhoneReviewCoverageTest {
     }
 
     @Test
+    fun preflight_log_counts_exact_drop_rules_without_values_or_urls() = runBlocking<Unit> {
+        val h = Harness()
+        val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val oldSink = TvLinkLog.sink
+        TvLinkLog.sink = { logs += it }
+        try {
+            val cookie = "session=placeholder-log-cookie-secret"
+            val auth = "Bearer placeholder-log-auth-secret"
+            val secretHeader = "placeholder-log-header-secret"
+            val drm = newDrmExtractorLink(
+                source = "DrmSource",
+                name = "Placeholder DRM",
+                url = "https://media.example/drm-private.mp4",
+                type = ExtractorLinkType.DASH,
+                uuid = UUID.fromString("00000000-0000-0000-0000-000000000000"),
+            ) { headers = mapOf("Cookie" to cookie) }
+            val links = listOf(
+                drm,
+                link(
+                    source = "LocalSource",
+                    url = "http://localhost/private-local.mp4",
+                    headers = mapOf("Cookie" to cookie),
+                ),
+                link(
+                    source = "NonHttpSource",
+                    url = "ftp://media.example/private-ftp.mp4",
+                    headers = mapOf("Authorization" to auth),
+                ),
+                link(
+                    source = "InvalidSource",
+                    url = "https://media.example/private-bad.mp4\r\nX: y",
+                    headers = mapOf("X-Secret" to secretHeader),
+                ),
+                link(
+                    source = "TooLongSource",
+                    url = "https://media.example/" + "x".repeat(9_000),
+                    headers = mapOf("Authorization" to auth),
+                ),
+            )
+            val job = h.launchSend(request("op-preflight-log", links))
+            awaitUpdate(h.backend, "op-preflight-log") {
+                it is TvHandoffStatus.CantPlay && it.failure == HandoffFailure.UNSUPPORTED
+            }
+            job.join()
+            val preflight = logs.single { it.startsWith("preflight ") }
+            assertTrue(preflight, preflight.contains("DRM=1"))
+            assertTrue(preflight, preflight.contains("PLAYLIST=0"))
+            assertTrue(preflight, preflight.contains("TORRENT=0"))
+            assertTrue(preflight, preflight.contains("MAGNET=0"))
+            assertTrue(preflight, preflight.contains("URL_NON_HTTP=1"))
+            assertTrue(preflight, preflight.contains("URL_INVALID=1"))
+            assertTrue(preflight, preflight.contains("URL_LOCAL=1"))
+            assertTrue(preflight, preflight.contains("URL_TOO_LONG=1"))
+            assertTrue(preflight, preflight.contains("CANNOT_FIT=0"))
+            assertTrue(preflight, preflight.contains("reason=UNSUPPORTED"))
+            val allLogs = logs.joinToString("\n")
+            listOf(
+                cookie, auth, secretHeader, "private-", "media.example", "X-Secret", "Cookie",
+                "Authorization", "DrmSource", "LocalSource", "NonHttpSource", "InvalidSource",
+                "TooLongSource", "credential=", "requiresPhone=", "unsupported=",
+            ).forEach { forbidden ->
+                assertFalse("preflight log leaked $forbidden", allLogs.contains(forbidden))
+            }
+        } finally {
+            TvLinkLog.sink = oldSink
+            h.stop()
+        }
+    }
+
+    @Test
     fun actor_preflight_cache_drops_drm_and_budget_reject_before_consent() = runBlocking<Unit> {
         // Missing cache header: NO_LINKS, never ask consent.
         val missing = Harness()
@@ -474,22 +546,19 @@ class ActorPhoneReviewCoverageTest {
             assertTrue(missing.store.bindingFor(peerId) == null)
         } finally { missing.stop() }
 
-        // All links phone-only: REQUIRES_PHONE, no offer/store.
-        val allPhone = Harness()
+        // All links refused by exact rules: UNSUPPORTED, no offer/store.
+        val allRefused = Harness()
         try {
-            val credential = link(
-                source = "CredSource",
-                headers = mapOf("User-Agent" to "PlaceholderUA/1.0", "Authorization" to "Bearer secret-token"),
-            )
-            val phoneOnly = link(source = "LocalSource", url = "http://localhost/video.mp4")
-            val job = allPhone.launchSend(request("op-all-phone", listOf(credential, phoneOnly)))
-            awaitUpdate(allPhone.backend, "op-all-phone") {
-                it is TvHandoffStatus.CantPlay && it.failure == HandoffFailure.REQUIRES_PHONE
+            val local = link(source = "LocalSource", url = "http://localhost/video.mp4")
+            val ftp = link(source = "FtpSource", url = "ftp://media.example/video.mp4")
+            val job = allRefused.launchSend(request("op-all-refused", listOf(local, ftp)))
+            awaitUpdate(allRefused.backend, "op-all-refused") {
+                it is TvHandoffStatus.CantPlay && it.failure == HandoffFailure.UNSUPPORTED
             }
             job.join()
-            assertTrue(allPhone.transport.offers.isEmpty())
-            assertTrue(allPhone.store.bindingFor(peerId) == null)
-        } finally { allPhone.stop() }
+            assertTrue(allRefused.transport.offers.isEmpty())
+            assertTrue(allRefused.store.bindingFor(peerId) == null)
+        } finally { allRefused.stop() }
 
         // DRM link: UNSUPPORTED, no offer.
         val drm = Harness()
@@ -509,24 +578,32 @@ class ActorPhoneReviewCoverageTest {
             assertTrue(drm.transport.offers.isEmpty())
         } finally { drm.stop() }
 
-        // Partial drop: exact source count on Sending; healthy link survives.
+        // Partial drop: exact source count on Sending; healthy link with credentials survives.
         val partial = Harness()
         try {
             seed(partial.store)
             partial.transport.handoffOk = true
-            val healthy = link(source = "HealthySource", url = "https://media.example/healthy.mp4")
-            val credential = link(
-                source = "CredSource",
-                url = "https://media.example/credential.mp4",
-                headers = mapOf("User-Agent" to "PlaceholderUA/1.0", "Authorization" to "Bearer secret-token"),
+            val healthy = link(
+                source = "HealthySource",
+                url = "https://media.example/healthy.mp4",
+                headers = mapOf(
+                    "User-Agent" to "PlaceholderUA/1.0",
+                    "Cookie" to "session=placeholder-cookie",
+                    "Authorization" to "Bearer placeholder-token",
+                ),
             )
-            val job = partial.launchSend(request("op-partial", listOf(healthy, credential)))
+            val local = link(source = "LocalSource", url = "http://localhost/refused.mp4")
+            val job = partial.launchSend(request("op-partial", listOf(healthy, local)))
             val deadline = System.nanoTime() + 3_000_000_000L
             while (partial.transport.handoffs.isEmpty() && System.nanoTime() < deadline) delay(10)
             val handoff = partial.transport.handoffs.single()
             val sending = awaitUpdate(partial.backend, "op-partial") { it is TvHandoffStatus.Sending }
-            assertEquals(listOf(DroppedSource("CredSource", 1)), (sending.status as TvHandoffStatus.Sending).drops)
+            assertEquals(listOf(DroppedSource("LocalSource", 1)), (sending.status as TvHandoffStatus.Sending).drops)
             assertEquals(1, handoff.links.size)
+            val kept = handoff.links.single() as WireLink.Direct
+            assertEquals("session=placeholder-cookie", kept.headers["Cookie"])
+            assertEquals("Bearer placeholder-token", kept.headers["Authorization"])
+            assertTrue(WireCodec.encode(WireCodec.handoffEnvelope(handoff, 1L)).isNotEmpty())
             partial.backend.onHandoffStatus(HandoffStatus(handoff.id, HandoffState.STARTED), partial.sessionPort.session!!)
             awaitUpdate(partial.backend, "op-partial") { it is TvHandoffStatus.Playing }
             job.join()

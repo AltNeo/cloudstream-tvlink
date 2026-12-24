@@ -43,7 +43,7 @@ object WirePlaybackMapper {
                 is WireLink.Direct -> {
                     val audio = link.audio.map { track ->
                         newAudioFile(track.url) {
-                            headers = track.headers
+                            headers = track.headers.redactedHeaders()
                         }
                     }
                     links += buildExtractorLink(link, audio)
@@ -57,7 +57,7 @@ object WirePlaybackMapper {
                 url = sub.url,
                 origin = SubtitleOrigin.URL,
                 mimeType = sub.mimeType,
-                headers = sub.headers,
+                headers = sub.headers.redactedHeaders(),
                 languageCode = sub.languageCode,
             )
         }
@@ -76,14 +76,13 @@ object WirePlaybackMapper {
     private fun buildExtractorLink(
         link: WireLink.Direct,
         audio: List<com.lagradost.cloudstream3.AudioFile>,
-    ): ExtractorLink = ExtractorLink(
+    ): ExtractorLink = RedactedExtractorLink(
         source = link.source,
         name = link.name,
         url = link.url,
         referer = link.referer,
         quality = link.quality,
-        headers = link.headers,
-        extractorData = null,
+        headers = link.headers.redactedHeaders(),
         type = when (link.type) {
             WireLinkType.VIDEO -> ExtractorLinkType.VIDEO
             WireLinkType.M3U8 -> ExtractorLinkType.M3U8
@@ -91,6 +90,34 @@ object WirePlaybackMapper {
         },
         audioTracks = audio,
     )
+
+    /** TV-reconstructed link whose diagnostics never print URL/referer/header/audio values. */
+    @Suppress("DEPRECATION")
+    private class RedactedExtractorLink(
+        source: String,
+        name: String,
+        url: String,
+        referer: String,
+        quality: Int,
+        headers: Map<String, String>,
+        type: ExtractorLinkType,
+        audioTracks: List<com.lagradost.cloudstream3.AudioFile>,
+    ) : ExtractorLink(
+        source = source,
+        name = name,
+        url = url,
+        referer = referer,
+        quality = quality,
+        headers = headers,
+        extractorData = null,
+        type = type,
+        audioTracks = audioTracks,
+    ), RedactedPlayerLink {
+        override fun toString(): String =
+            "ExtractorLink(sourcePresent=${source.isNotBlank()}, namePresent=${name.isNotBlank()}, " +
+                "urlPresent=${url.isNotBlank()}, refererPresent=${referer.isNotBlank()}, " +
+                "type=$type, headerCount=${headers.size}, audioCount=${audioTracks.size})"
+    }
 
     private fun toEpisode(episode: WireEpisode): ResultEpisode = ResultEpisode(
         headerName = episode.headerName,

@@ -1,16 +1,28 @@
 package com.lagradost.cloudstream3.tvlink.handoff
 
 import com.lagradost.cloudstream3.lanlink.wire.SharedMediaUrlPolicy
+import com.lagradost.cloudstream3.lanlink.wire.UrlViolation
 import com.lagradost.cloudstream3.utils.DrmExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkPlayList
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
-import java.util.Collections
 import java.util.Locale
+
+/** Exact wire refusal drop-rule codes. Stable enum names/counts only; never input values. */
+enum class HandoffDropRule {
+    DRM,
+    PLAYLIST,
+    TORRENT,
+    MAGNET,
+    URL_NON_HTTP,
+    URL_INVALID,
+    URL_LOCAL,
+    URL_TOO_LONG,
+    CANNOT_FIT,
+}
 
 enum class PortabilityDecision {
     Sendable,
-    RequiresPhone,
     Unsupported,
 }
 
@@ -23,156 +35,41 @@ fun interface ProviderCapabilityLookup {
     fun capabilitiesFor(source: String): ProviderCapabilities
 }
 
-data class PortabilityCounts(
-    val sendable: Int,
-    val requiresPhone: Int,
-    val unsupported: Int,
-) {
-    val total: Int get() = sendable + requiresPhone + unsupported
-
-    override fun toString(): String =
-        "PortabilityCounts(sendable=$sendable, requiresPhone=$requiresPhone, unsupported=$unsupported)"
-}
-
-data class SourceDropCounts(
-    val requiresPhone: Int,
-    val unsupported: Int,
-) {
-    val dropped: Int get() = requiresPhone + unsupported
-
-    override fun toString(): String =
-        "SourceDropCounts(requiresPhone=$requiresPhone, unsupported=$unsupported, dropped=$dropped)"
-}
-
-class PortabilityResult internal constructor(
-    val links: List<ExtractorLink>,
-    val counts: PortabilityCounts,
-    /** Explicit source-name-only dropped summary; no URLs, headers or secrets. */
-    val droppedBySource: Map<String, SourceDropCounts>,
-) {
-    val sendableCount: Int get() = counts.sendable
-    val requiresPhoneCount: Int get() = counts.requiresPhone
-    val unsupportedCount: Int get() = counts.unsupported
-    val totalCount: Int get() = counts.total
-
-    /** Aggregate counts only: never dump links, source names, URLs or headers implicitly. */
-    override fun toString(): String =
-        "PortabilityResult(sendable=${counts.sendable}, requiresPhone=${counts.requiresPhone}, unsupported=${counts.unsupported})"
-}
-
 object PortabilityCheck {
+    private val schemePattern = Regex("^([A-Za-z][A-Za-z0-9+.-]*):")
+
+    /** Refuse only unsupported media kinds/URLs; headers/referer are sanitized, never a refusal. */
+    fun refusalRule(link: ExtractorLink, mediaUrl: String = link.url): HandoffDropRule? {
+        if (link is DrmExtractorLink) return HandoffDropRule.DRM
+        if (link is ExtractorLinkPlayList) return HandoffDropRule.PLAYLIST
+        if (link.type == ExtractorLinkType.TORRENT) return HandoffDropRule.TORRENT
+        if (link.type == ExtractorLinkType.MAGNET ||
+            mediaUrl.trim().startsWith("magnet:", ignoreCase = true)
+        ) {
+            return HandoffDropRule.MAGNET
+        }
+        return refusalRuleForUrl(mediaUrl)
+    }
+
+    fun refusalRuleForUrl(url: String): HandoffDropRule? {
+        val violation = SharedMediaUrlPolicy.checkMediaUrl(url) ?: return null
+        return when (violation) {
+            UrlViolation.TOO_LONG -> HandoffDropRule.URL_TOO_LONG
+            UrlViolation.LOCAL_HOST -> HandoffDropRule.URL_LOCAL
+            else -> {
+                val scheme = schemePattern.find(url)?.groupValues?.get(1)?.lowercase(Locale.ROOT)
+                if (scheme != null && scheme != "http" && scheme != "https") {
+                    HandoffDropRule.URL_NON_HTTP
+                } else {
+                    HandoffDropRule.URL_INVALID
+                }
+            }
+        }
+    }
+
     fun classify(
         link: ExtractorLink,
         capabilities: ProviderCapabilityLookup,
-    ): PortabilityDecision {
-        if (link is DrmExtractorLink || link is ExtractorLinkPlayList) {
-            return PortabilityDecision.Unsupported
-        }
-        if (link.type == ExtractorLinkType.TORRENT || link.type == ExtractorLinkType.MAGNET) {
-            return PortabilityDecision.Unsupported
-        }
-        if (link.url.trim().startsWith("magnet:", ignoreCase = true)) {
-            return PortabilityDecision.Unsupported
-        }
-
-        // Interceptors/verifiers run on the TV when its extension is installed.
-        // Unknown extractor names and capability lookup errors do not prevent a direct send.
-        if (!isSendableUrl(link.url)) {
-            return PortabilityDecision.RequiresPhone
-        }
-        if (hasCredentialHeader(link.headers)) {
-            return PortabilityDecision.RequiresPhone
-        }
-        if (hasUnsafeUrlMetadata(link)) {
-            return PortabilityDecision.RequiresPhone
-        }
-        return PortabilityDecision.Sendable
-    }
-
-    fun evaluate(
-        links: Iterable<ExtractorLink>,
-        capabilities: ProviderCapabilityLookup,
-    ): PortabilityResult {
-        val kept = ArrayList<ExtractorLink>()
-        val droppedBySource = LinkedHashMap<String, MutableSourceDropCounts>()
-        var sendable = 0
-        var requiresPhone = 0
-        var unsupported = 0
-        for (link in links) {
-            when (classify(link, capabilities)) {
-                PortabilityDecision.Sendable -> {
-                    kept += link
-                    sendable += 1
-                }
-                PortabilityDecision.RequiresPhone -> {
-                    requiresPhone += 1
-                    droppedBySource.getOrPut(link.source) { MutableSourceDropCounts() }
-                        .requiresPhone += 1
-                }
-                PortabilityDecision.Unsupported -> {
-                    unsupported += 1
-                    droppedBySource.getOrPut(link.source) { MutableSourceDropCounts() }
-                        .unsupported += 1
-                }
-            }
-        }
-        val sourceCounts = LinkedHashMap<String, SourceDropCounts>()
-        for ((source, value) in droppedBySource) {
-            if (value.requiresPhone > 0 || value.unsupported > 0) {
-                sourceCounts[source] = SourceDropCounts(
-                    requiresPhone = value.requiresPhone,
-                    unsupported = value.unsupported,
-                )
-            }
-        }
-        return PortabilityResult(
-            links = Collections.unmodifiableList(kept),
-            counts = PortabilityCounts(sendable, requiresPhone, unsupported),
-            droppedBySource = Collections.unmodifiableMap(sourceCounts),
-        )
-    }
-
-    private class MutableSourceDropCounts {
-        var requiresPhone: Int = 0
-        var unsupported: Int = 0
-    }
-
-    private val credentialHeaders = setOf(
-        "cookie",
-        "set-cookie",
-        "setcookie",
-        "authorization",
-        "proxy-authorization",
-        "proxyauthorization",
-    )
-
-    private fun hasCredentialHeader(headers: Map<String, String>): Boolean =
-        headers.keys.any { key ->
-            key.trim().lowercase(Locale.ROOT) in credentialHeaders
-        }
-
-    /** Same shared policy the TV applies on receipt; one rule set for every URL-bearing value. */
-    private fun isSendableUrl(url: String): Boolean = SharedMediaUrlPolicy.isValidMediaUrl(url)
-
-    private fun hasUnsafeUrlMetadata(link: ExtractorLink): Boolean {
-        if (!SharedMediaUrlPolicy.isValidReferer(link.referer)) return true
-        if (SharedMediaUrlPolicy.checkHeaders(link.headers) != null) return true
-        return link.audioTracks.any { audio ->
-            val headers = audio.headers.orEmpty()
-            !isSendableUrl(audio.url) ||
-                hasCredentialHeader(headers) ||
-                SharedMediaUrlPolicy.checkHeaders(headers) != null
-        }
-    }
-
-    /**
-     * Subtitle URL + headers under the same policy; a failing subtitle is dropped on its own
-     * without affecting other subtitles or links.
-     */
-    fun isSendableSubtitle(url: String, headers: Map<String, String>?): Boolean {
-        val map = headers.orEmpty()
-        return isSendableUrl(url) &&
-            !hasCredentialHeader(map) &&
-            SharedMediaUrlPolicy.checkHeaders(map) == null
-    }
+    ): PortabilityDecision =
+        if (refusalRule(link) == null) PortabilityDecision.Sendable else PortabilityDecision.Unsupported
 }

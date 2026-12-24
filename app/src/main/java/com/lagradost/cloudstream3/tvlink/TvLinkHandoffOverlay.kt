@@ -33,10 +33,10 @@ internal fun handoffCardText(status: TvHandoffStatus, connecting: String? = null
     else when (status) {
     TvHandoffStatus.Idle -> null
     is TvHandoffStatus.Sending -> HandoffCardText(
-        listOfNotNull(HandoffText.sending(status.tvName), HandoffText.dropNote(status.drops)), false,
+        listOf(HandoffText.sending(status.tvName)), false,
     )
     is TvHandoffStatus.Playing -> HandoffCardText(
-        listOfNotNull(HandoffText.playing(status.tvName), HandoffText.dropNote(status.drops)), false,
+        listOf(HandoffText.playing(status.tvName)), false,
     )
     is TvHandoffStatus.CantPlay -> HandoffCardText(
         listOf(HandoffText.headline(status.tvName), HandoffText.reason(status.failure, status.detail)),

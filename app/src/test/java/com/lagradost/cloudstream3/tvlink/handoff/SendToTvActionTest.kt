@@ -275,21 +275,25 @@ class SendToTvActionTest {
     }
 
     @Test
-    fun partial_drop_note_uses_source_names_counts_only() {
+    fun partial_drop_report_uses_source_names_counts_only_without_note_copy() {
         val drops = HandoffText.dropsOf(
             mapOf(
-                "SourceB" to WireMapperDropCounts(credential = 1, requiresPhone = 1),
-                "SourceA" to WireMapperDropCounts(unsupported = 3),
+                "SourceB" to WireMapperDropCounts.of(
+                    HandoffDropRule.URL_LOCAL to 1,
+                    HandoffDropRule.URL_INVALID to 1,
+                ),
+                "SourceA" to WireMapperDropCounts.of(HandoffDropRule.DRM to 2, HandoffDropRule.TORRENT to 1),
                 "Healthy" to WireMapperDropCounts(),
             ),
         )
         assertEquals(listOf(DroppedSource("SourceA", 3), DroppedSource("SourceB", 2)), drops)
-        assertEquals("Only plays on phone: SourceA (3), SourceB (2)", HandoffText.dropNote(drops))
-        assertNull(HandoffText.dropNote(emptyList()))
-        assertNull(HandoffText.dropNote(listOf(DroppedSource("SourceA", 0))))
-        val note = HandoffText.dropNote(listOf(DroppedSource("Src\u202E", 1)))!!
-        assertFalse(note.contains("http"))
-        assertFalse(note.contains("\u202E"))
+        assertTrue(HandoffText.dropsOf(emptyMap()).isEmpty())
+        assertTrue(HandoffText.dropsOf(mapOf("SourceA" to WireMapperDropCounts())).isEmpty())
+        val unsafeDrops = HandoffText.dropsOf(
+            mapOf("Src\u202E" to WireMapperDropCounts.of(HandoffDropRule.DRM to 1)),
+        )
+        assertEquals(listOf(DroppedSource("Src\u202E", 1)), unsafeDrops)
+        assertFalse(unsafeDrops.toString().contains("http"))
     }
 
     @Test

@@ -14,3 +14,4 @@
 - **P1.2 URL policy: resolved.** Allowlist merged at `1de28066b` after both reviewers PASS. The earlier escalation notes are superseded.
 - **P1.4 profile binding: resolved.** Random 128-bit `bindingId` merged at `e0156538e`. Earlier generation, tombstone and repair failures are superseded. Device checks not run.
 - **P1 host-scoped credentials.** Allowlist policy is merged. Cookie and Authorization forwarding stays fail-closed per link and subtitle until an approved H1–H6 hook exists.
+- **HTTP-cache credential metadata (headers audit).** Possible Cronet HTTP-cache/ExoPlayer disk-cache footprint for remote links remains follow-up, non-blocking; no values are claimed absent.

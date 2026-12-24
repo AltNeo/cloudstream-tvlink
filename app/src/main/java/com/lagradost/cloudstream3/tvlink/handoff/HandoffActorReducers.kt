@@ -378,7 +378,7 @@ private class PhoneRun(initial: PhoneActorState) {
                 if (can && f == HandoffFailure.DISCONNECTED) req else null), status = stt, inFlight = emptyMap())
         }
         if (req.links.isEmpty()) {
-            reject(if (event.drops.isNotEmpty()) HandoffFailure.REQUIRES_PHONE else HandoffFailure.NO_LINKS); return
+            reject(if (event.drops.isNotEmpty()) HandoffFailure.UNSUPPORTED else HandoffFailure.NO_LINKS); return
         }
         if (!event.targetReady) {
             if (!event.targetPaired) { reject(HandoffFailure.DISCONNECTED, can = true); return }
