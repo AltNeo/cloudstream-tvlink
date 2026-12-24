@@ -29,7 +29,9 @@ import kotlinx.coroutines.flow.StateFlow
 internal object TvLinkFailureLog {
     fun log(operation: String, error: Throwable) {
         val cls = error::class.java.simpleName.takeIf { it.isNotBlank() } ?: "Throwable"
-        TvLinkLog.log("op=$operation class=$cls")
+        val field = (error as? com.lagradost.cloudstream3.lanlink.wire.WireFormatException)?.field?.name
+        val suffix = if (field != null) " field=$field" else ""
+        TvLinkLog.log("op=$operation class=$cls$suffix")
     }
 }
 /**

@@ -6,10 +6,8 @@ import android.content.DialogInterface
 import android.os.Handler
 import android.os.Looper
 import com.lagradost.cloudstream3.APIHolder
-import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingRequest
 import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingResult
 import com.lagradost.cloudstream3.lanlink.wire.Handoff
-import com.lagradost.cloudstream3.lanlink.wire.WireMediaType
 import com.lagradost.cloudstream3.tvlink.cw.ContinueWatchingCore
 import com.lagradost.cloudstream3.tvlink.cw.ContinueWatchingText
 import com.lagradost.cloudstream3.tvlink.cw.ContinueWatchingTvHook
@@ -18,8 +16,8 @@ import com.lagradost.cloudstream3.tvlink.cw.CwPhoneResult
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileSnapshot
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.cloudstream3.tvlink.cw.ContinueWatchingOutboundLane
+import com.lagradost.cloudstream3.tvlink.cw.buildContinueWatchingRequest
 import java.lang.ref.WeakReference
-import java.util.UUID
 
 /**
  * TV Continue Watching missing-extension entry (H9). One pending request; exact correlation and
@@ -64,29 +62,14 @@ internal object TvLinkContinueWatching : ContinueWatchingTvHook {
             TvLinkLog.log("cw-tv port=none")
             return true
         }
-        val parentId = card.parentId ?: return false
-        val episodeId = card.id ?: return false
-        val type = card.type?.toWireMediaType() ?: return false
-        val phone = core.selectPhone(parentId, port.livePhones())
+        val request = buildContinueWatchingRequest(card) ?: return false
+        val phone = core.selectPhone(request.parentId, port.livePhones())
         if (phone == null) {
             showMessageNow(host, ContinueWatchingText.NO_PHONE)
             TvLinkLog.log("cw-tv select=none")
             return true
         }
-        val requestId = UUID.randomUUID().toString()
-        val request = ContinueWatchingRequest(
-            requestId = requestId,
-            apiName = card.apiName,
-            url = card.url,
-            name = card.name,
-            type = type,
-            parentId = parentId,
-            episodeId = episodeId,
-            episode = card.episode ?: 0,
-            season = card.season,
-            positionMs = card.watchPos?.position ?: 0L,
-            durationMs = card.watchPos?.duration ?: 0L,
-        )
+        val requestId = request.requestId
         activityRef = WeakReference(host)
         val profile = port.profileFor(phone)
         val start = core.begin(request, phone, profile, System.currentTimeMillis())
@@ -347,27 +330,6 @@ internal object TvLinkContinueWatching : ContinueWatchingTvHook {
 
     private fun sendCancelAsync(pending: CwPending) {
         outbound.sendCancel(pending)
-    }
-
-    private fun com.lagradost.cloudstream3.TvType.toWireMediaType(): WireMediaType? = when (this) {
-        com.lagradost.cloudstream3.TvType.Movie -> WireMediaType.Movie
-        com.lagradost.cloudstream3.TvType.AnimeMovie -> WireMediaType.AnimeMovie
-        com.lagradost.cloudstream3.TvType.TvSeries -> WireMediaType.TvSeries
-        com.lagradost.cloudstream3.TvType.Cartoon -> WireMediaType.Cartoon
-        com.lagradost.cloudstream3.TvType.Anime -> WireMediaType.Anime
-        com.lagradost.cloudstream3.TvType.OVA -> WireMediaType.OVA
-        com.lagradost.cloudstream3.TvType.Torrent -> WireMediaType.Torrent
-        com.lagradost.cloudstream3.TvType.Documentary -> WireMediaType.Documentary
-        com.lagradost.cloudstream3.TvType.AsianDrama -> WireMediaType.AsianDrama
-        com.lagradost.cloudstream3.TvType.Live -> WireMediaType.Live
-        com.lagradost.cloudstream3.TvType.NSFW -> WireMediaType.NSFW
-        com.lagradost.cloudstream3.TvType.Others -> WireMediaType.Others
-        com.lagradost.cloudstream3.TvType.Music -> WireMediaType.Music
-        com.lagradost.cloudstream3.TvType.AudioBook -> WireMediaType.AudioBook
-        com.lagradost.cloudstream3.TvType.CustomMedia -> WireMediaType.CustomMedia
-        com.lagradost.cloudstream3.TvType.Audio -> WireMediaType.Audio
-        com.lagradost.cloudstream3.TvType.Podcast -> WireMediaType.Podcast
-        com.lagradost.cloudstream3.TvType.Video -> WireMediaType.Video
     }
 
     private const val TIMEOUT_MS = 60_000L

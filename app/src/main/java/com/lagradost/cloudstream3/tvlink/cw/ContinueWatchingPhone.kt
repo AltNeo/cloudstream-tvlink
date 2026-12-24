@@ -43,8 +43,9 @@ internal data class CwResolvedPlayback(
 /** Exact episode selection for a phone-resolved card; never falls back to episode 1. */
 internal fun selectExactContinueWatchingEpisode(
     response: LoadResponse,
-    request: ContinueWatchingRequest,
+    rawRequest: ContinueWatchingRequest,
 ): ResultEpisode? {
+    val request = rawRequest.normalized()
     val mainId = try { response.getId() } catch (_: Throwable) { request.parentId }
     if (request.parentId != mainId) return null
     fun build(
@@ -293,7 +294,8 @@ internal class ContinueWatchingPhoneResolver(
         }
     }
 
-    private suspend fun handle(target: TvLinkPhoneTarget, request: ContinueWatchingRequest) {
+    private suspend fun handle(target: TvLinkPhoneTarget, rawRequest: ContinueWatchingRequest) {
+        val request = rawRequest.normalized()
         try {
             if (isClosed(request.requestId)) return
             if (!hasExtension(request.apiName)) {

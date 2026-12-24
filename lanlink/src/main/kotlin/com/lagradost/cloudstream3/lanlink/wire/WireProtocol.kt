@@ -44,8 +44,37 @@ sealed interface WireMessage {
 }
 
 /** Cause is intentionally dropped so messages/stack text never echo wire values. */
-class WireFormatException(message: String, @Suppress("UNUSED_PARAMETER") cause: Throwable? = null) :
-    IllegalArgumentException(message, null)
+class WireFormatException(
+    message: String,
+    @Suppress("UNUSED_PARAMETER") cause: Throwable? = null,
+    val field: WireField? = null,
+) : IllegalArgumentException(message, null)
+
+/** Fixed schema field names for refusal logs; never wire values. */
+enum class WireField {
+    requestId,
+    url,
+    apiName,
+    displayName,
+    parentId,
+    episodeId,
+    episode,
+    season,
+    positionMs,
+    durationMs,
+    playerGen,
+    seq,
+    title,
+    episodeLabel,
+    tvName,
+    capabilities,
+    artworkBase64,
+    id,
+    action,
+    arg,
+    envelope,
+    body,
+}
 
 object WireCodec {
     const val ENVELOPE_VERSION = 1
@@ -196,26 +225,26 @@ object WireCodec {
         val encoded = try {
             json.encodeToString(WireEnvelope.serializer(), envelope)
         } catch (error: SerializationException) {
-            throw WireFormatException("invalid envelope")
+            throw WireFormatException("invalid envelope", field = WireField.envelope)
         } catch (error: IllegalArgumentException) {
-            throw WireFormatException("invalid envelope")
+            throw WireFormatException("invalid envelope", field = WireField.envelope)
         }
         if (utf8Size(encoded) > MAX_ENVELOPE_PLAINTEXT_UTF8_BYTES) {
-            throw WireFormatException("envelope plaintext exceeds 65519 bytes")
+            throw WireFormatException("envelope plaintext exceeds 65519 bytes", field = WireField.envelope)
         }
         return encoded
     }
 
     fun decode(encoded: String): WireMessage {
         if (utf8Size(encoded) > MAX_ENVELOPE_PLAINTEXT_UTF8_BYTES) {
-            throw WireFormatException("envelope plaintext exceeds 65519 bytes")
+            throw WireFormatException("envelope plaintext exceeds 65519 bytes", field = WireField.envelope)
         }
         val envelope = try {
             json.decodeFromString(WireEnvelope.serializer(), encoded)
         } catch (error: SerializationException) {
-            throw WireFormatException("invalid envelope")
+            throw WireFormatException("invalid envelope", field = WireField.envelope)
         } catch (error: IllegalArgumentException) {
-            throw WireFormatException("invalid envelope")
+            throw WireFormatException("invalid envelope", field = WireField.envelope)
         }
         validateEnvelope(envelope)
         if (envelope.v != ENVELOPE_VERSION) {
@@ -238,9 +267,9 @@ object WireCodec {
         val body = try {
             json.encodeToJsonElement(serializer, value)
         } catch (error: SerializationException) {
-            throw WireFormatException("invalid $type body")
+            throw WireFormatException("invalid $type body", field = WireField.body)
         } catch (error: IllegalArgumentException) {
-            throw WireFormatException("invalid $type body")
+            throw WireFormatException("invalid $type body", field = WireField.body)
         }
         return WireEnvelope(
             v = ENVELOPE_VERSION,
@@ -253,7 +282,7 @@ object WireCodec {
     private fun validateEnvelope(envelope: WireEnvelope) {
         if (envelope.v < 1 || envelope.seq < 0 || envelope.t.isBlank()
             || (envelope.gen != null && envelope.gen < 0) || envelope.body !is JsonObject) {
-            throw WireFormatException("invalid envelope fields")
+            throw WireFormatException("invalid envelope fields", field = WireField.envelope)
         }
         if (envelope.t in STRICT_RE_TYPES) {
             envelope.re?.let { HandoffValidation.validateOpaqueId("WireEnvelope.re", it) }
@@ -270,13 +299,13 @@ object WireCodec {
             val bodySize = try {
                 utf8Size(json.encodeToString(JsonElement.serializer(), envelope.body))
             } catch (error: SerializationException) {
-                throw WireFormatException("invalid ${envelope.t} body")
+                throw WireFormatException("invalid ${envelope.t} body", field = WireField.body)
             } catch (error: IllegalArgumentException) {
-                throw WireFormatException("invalid ${envelope.t} body")
+                throw WireFormatException("invalid ${envelope.t} body", field = WireField.body)
             }
             if (bodySize > bodyLimit) {
                 val limitText = if (envelope.t == "Handoff") "60000" else bodyLimit.toString()
-                throw WireFormatException("${envelope.t} body exceeds $limitText bytes")
+                throw WireFormatException("${envelope.t} body exceeds $limitText bytes", field = WireField.body)
             }
         }
     }
@@ -296,9 +325,9 @@ object WireCodec {
         try {
             json.decodeFromJsonElement(serializer, body)
         } catch (error: SerializationException) {
-            throw WireFormatException("invalid $type body")
+            throw WireFormatException("invalid $type body", field = WireField.body)
         } catch (error: IllegalArgumentException) {
-            throw WireFormatException("invalid $type body")
+            throw WireFormatException("invalid $type body", field = WireField.body)
         }
 
     private fun utf8Size(value: String): Int = HandoffValidation.utf8Size(value)

@@ -60,21 +60,49 @@ class ContinueWatchingWireTest {
     }
 
     @Test
-    fun cw_requests_reject_urls_bounds_and_unknown_future_types_ignored() {
-        for (bad in listOf(
-            request.copy(requestId = "bad id"),
-            request.copy(url = "not-a-url"),
-            request.copy(name = "   "),
-            request.copy(apiName = "https://media.example/api"),
-            request.copy(parentId = -1),
-            request.copy(episodeId = -1),
-            request.copy(episode = -1),
-            request.copy(season = -1),
-            request.copy(positionMs = -1L),
-            request.copy(durationMs = PlayerRemoteLimits.MAX_POSITION_MS + 1L),
-            request.copy(name = "x".repeat(257)),
+    fun cw_signed_ids_and_opaque_title_url_round_trip_without_refusal() {
+        val opaque = request.copy(
+            parentId = -1348255609,
+            episodeId = -1348255607,
+            episode = 0,
+            season = null,
+            url = """{"id":1,"type":"tv"}""",
+            name = "Movies.com: X",
+            apiName = "www.media.example/provider",
+            positionMs = PlayerRemoteLimits.MAX_POSITION_MS + 500L,
+            durationMs = Long.MAX_VALUE,
+        )
+        for (candidate in listOf(
+            opaque,
+            opaque.copy(url = "/qa/series"),
+            opaque.copy(url = "https://media.example/watch with spaces"),
+            opaque.copy(name = "影".repeat(400)),
+            opaque.copy(positionMs = -1L, durationMs = 0L),
         )) {
-            assertThrowsWireFormat { WireCodec.continueWatchingRequestEnvelope(bad, 1L) }
+            val decoded = WireCodec.decode(
+                WireCodec.encode(WireCodec.continueWatchingRequestEnvelope(candidate, 1L)),
+            ) as WireMessage.Known
+            assertEquals(candidate, decoded.payload)
+        }
+        assertTrue(opaque.toString().contains("hasParentId=true"))
+        assertTrue(opaque.toString().contains("hasEpisodeId=true"))
+        assertFalse(opaque.toString().contains("-1348255609"))
+    }
+
+    @Test
+    fun cw_requests_refuse_only_impossible_request_id_or_unsafe_url_text() {
+        for ((bad, field) in listOf(
+            request.copy(requestId = "bad id") to WireField.requestId,
+            request.copy(requestId = "") to WireField.requestId,
+            request.copy(url = "") to WireField.url,
+            request.copy(url = "   ") to WireField.url,
+            request.copy(url = "https://media.example/\u0000bad") to WireField.url,
+            request.copy(url = "x".repeat(HandoffLimits.MAX_URL_UTF8_BYTES + 1)) to WireField.url,
+        )) {
+            val error = assertThrowsWireFormat { WireCodec.continueWatchingRequestEnvelope(bad, 1L) }
+            assertEquals(field, error.field)
+            assertFalse(error.message.orEmpty().contains("bad id"))
+            assertFalse(error.message.orEmpty().contains("media.example"))
         }
         assertThrowsWireFormat {
             WireCodec.handoffEnvelope(
@@ -95,12 +123,12 @@ class ContinueWatchingWireTest {
         assertEquals(WireMessage.Ignore, WireCodec.decode(WireCodec.encode(future)))
     }
 
-    private fun assertThrowsWireFormat(block: () -> Unit) {
+    private fun assertThrowsWireFormat(block: () -> Unit): WireFormatException {
         try {
             block()
             throw AssertionError("expected malformed CW wire data to be rejected")
-        } catch (_: IllegalArgumentException) {
-            assertTrue(true)
+        } catch (error: WireFormatException) {
+            return error
         }
     }
 }

@@ -78,8 +78,9 @@ internal class PlayerRemotePort(
         } catch (_: Throwable) {
             false
         }
-        val position = clampMedia(positionOf { player.getPosition() })
+        val rawPosition = clampMedia(positionOf { player.getPosition() })
         val duration = clampMedia(positionOf { player.getDuration() })
+        val position = if (duration > 0L) rawPosition.coerceAtMost(duration) else rawPosition
         val (rawTitle, rawEpisode, itemId) = f.remoteDisplay()
         val title = PlayerRemoteText.cleanLabel(rawTitle, PlayerRemoteLimits.MAX_TITLE_UTF8_BYTES)
         val episode = PlayerRemoteText.cleanLabel(rawEpisode, PlayerRemoteLimits.MAX_EPISODE_UTF8_BYTES)
@@ -97,7 +98,7 @@ internal class PlayerRemotePort(
             tvName = PlayerRemoteText.cleanLabel(tvName, PlayerRemoteLimits.MAX_TV_NAME_UTF8_BYTES),
             capabilities = listOf("playPause", "seek"),
             artworkBase64 = artworkFor(artworkKey),
-        )
+        ).normalized()
     }
 
     override fun executePlayerCommand(command: PlayerCommand): Boolean {

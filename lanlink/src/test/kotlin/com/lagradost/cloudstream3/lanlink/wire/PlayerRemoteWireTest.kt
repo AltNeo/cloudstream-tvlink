@@ -41,23 +41,38 @@ class PlayerRemoteWireTest {
     }
 
     @Test
-    fun snapshots_reject_urls_controls_and_oversized_or_duplicate_fields() {
+    fun snapshots_accept_normalized_labels_timing_and_negative_sequence() {
+        val messy = snapshot.copy(
+            seq = -1L,
+            positionMs = PlayerRemoteLimits.MAX_POSITION_MS + 50L,
+            durationMs = Long.MIN_VALUE,
+            title = "Movies.com: X",
+            episodeLabel = "影".repeat(400),
+            tvName = "Living Room TV",
+        )
+        val decoded = WireCodec.decode(
+            WireCodec.encode(WireCodec.playerSnapshotEnvelope(messy, 1L)),
+        ) as WireMessage.Known
+        assertEquals(messy, decoded.payload)
+        val normalized = messy.normalized()
+        assertEquals(0L, normalized.seq)
+        assertEquals(0L, normalized.durationMs)
+        assertEquals(PlayerRemoteLimits.MAX_POSITION_MS, normalized.positionMs)
+        assertEquals("Movies.com: X", normalized.title)
+        assertTrue(HandoffValidation.utf8Size(normalized.episodeLabel.orEmpty()) <= PlayerRemoteLimits.MAX_EPISODE_UTF8_BYTES)
+        assertTrue(normalized.tvName.orEmpty().isNotBlank())
+    }
+
+    @Test
+    fun snapshots_refuse_only_impossible_player_gen_or_invalid_capabilities_artwork() {
         for (bad in listOf(
-            snapshot.copy(title = "https://media.example/secret"),
-            snapshot.copy(title = "www.example.com/show"),
-            snapshot.copy(title = "https://media.example/x\nnext"),
-            snapshot.copy(episodeLabel = "a\u0000b"),
-            snapshot.copy(episodeLabel = "x".repeat(257)),
-            snapshot.copy(tvName = "https://tv.example/room"),
             snapshot.copy(capabilities = List(9) { "cap$it" }),
             snapshot.copy(capabilities = listOf("playPause", "playPause")),
             snapshot.copy(capabilities = listOf("bad capability")),
             snapshot.copy(playerGen = "gen 1"),
-            snapshot.copy(seq = -1L),
-            snapshot.copy(positionMs = -1L),
-            snapshot.copy(durationMs = PlayerRemoteLimits.MAX_POSITION_MS + 1L),
         )) {
-            assertThrowsWireFormat { WireCodec.playerSnapshotEnvelope(bad, 1L) }
+            val error = assertThrowsWireFormat { WireCodec.playerSnapshotEnvelope(bad, 1L) }
+            assertTrue(error.field == WireField.playerGen || error.field == WireField.capabilities)
         }
     }
 
@@ -82,21 +97,24 @@ class PlayerRemoteWireTest {
     }
 
     @Test
-    fun commands_require_explicit_action_and_seek_argument() {
-        val validSeek = PlayerCommand("cmd-seek", "gen-1", PlayerAction.seekTo, 300_000L)
-        val decoded = WireCodec.decode(WireCodec.encode(WireCodec.playerCommandEnvelope(validSeek, 1L)))
-        assertEquals(validSeek, (decoded as WireMessage.Known).payload)
-
-        for (bad in listOf(
+    fun commands_accept_missing_or_out_of_range_args_and_refuse_only_bad_opaque_ids() {
+        for (accepted in listOf(
+            PlayerCommand("cmd-seek", "gen-1", PlayerAction.seekTo, 300_000L),
             PlayerCommand("cmd-1", "gen-1", PlayerAction.play, 0L),
             PlayerCommand("cmd-1", "gen-1", PlayerAction.pause, 1L),
             PlayerCommand("cmd-1", "gen-1", PlayerAction.seekTo, null),
             PlayerCommand("cmd-1", "gen-1", PlayerAction.seekTo, -1L),
+        )) {
+            val decoded = WireCodec.decode(WireCodec.encode(WireCodec.playerCommandEnvelope(accepted, 1L)))
+            assertEquals(accepted, (decoded as WireMessage.Known).payload)
+        }
+        for (bad in listOf(
             PlayerCommand("", "gen-1", PlayerAction.pause),
             PlayerCommand("cmd 1", "gen-1", PlayerAction.pause),
             PlayerCommand("cmd-1", "gen 1", PlayerAction.pause),
         )) {
-            assertThrowsWireFormat { WireCodec.playerCommandEnvelope(bad, 1L) }
+            val error = assertThrowsWireFormat { WireCodec.playerCommandEnvelope(bad, 1L) }
+            assertTrue(error.field == WireField.id || error.field == WireField.playerGen)
         }
     }
 
@@ -121,12 +139,12 @@ class PlayerRemoteWireTest {
         assertEquals(null, PlayerRemoteSeek.clamp(PlayerRemoteLimits.MAX_POSITION_MS + 1L, 250_000L))
     }
 
-    private fun assertThrowsWireFormat(block: () -> Unit) {
+    private fun assertThrowsWireFormat(block: () -> Unit): WireFormatException {
         try {
             block()
             throw AssertionError("expected malformed player wire data to be rejected")
-        } catch (_: IllegalArgumentException) {
-            assertTrue(true)
+        } catch (error: WireFormatException) {
+            return error
         }
     }
 }

@@ -497,6 +497,10 @@ internal class TvLinkReceiverRuntime(
             }
             val message = try {
                 WireCodec.decode(plaintext.decodeToString())
+            } catch (error: com.lagradost.cloudstream3.lanlink.wire.WireFormatException) {
+                val field = error.field?.name ?: "envelope"
+                TvLinkLog.log("wire-decode drop field=$field")
+                return
             } catch (_: Exception) {
                 return
             }

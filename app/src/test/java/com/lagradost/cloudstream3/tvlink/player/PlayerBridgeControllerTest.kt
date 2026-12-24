@@ -123,7 +123,7 @@ class PlayerBridgeControllerTest {
         assertFalse(controller.executeCommand(pause) { true })
         assertEquals(1, source.executed.size)
         assertFalse(
-            controller.executeCommand(PlayerCommand("cmd-bad", "gen-1", PlayerAction.play, 5L)) { true },
+            controller.executeCommand(PlayerCommand("cmd bad", "gen-1", PlayerAction.play)) { true },
         )
         assertFalse(
             controller.executeCommand(PlayerCommand("cmd-old", "gen-0", PlayerAction.play)) { true },

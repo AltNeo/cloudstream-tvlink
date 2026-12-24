@@ -35,6 +35,22 @@ data class PlayerSnapshot(
             "playing=$playing, buffering=$buffering, hasTitle=${title != null}, " +
             "hasEpisode=${episodeLabel != null}, hasTvName=${tvName != null}, " +
             "capabilityCount=${capabilities.size}, hasArtwork=${artworkBase64 != null})"
+
+    /** Clamps media values and cleans optional display labels before use/validation. */
+    fun normalized(): PlayerSnapshot {
+        val safeDuration = durationMs.coerceIn(0L, PlayerRemoteLimits.MAX_POSITION_MS)
+        val maxPosition = if (safeDuration > 0L) safeDuration else PlayerRemoteLimits.MAX_POSITION_MS
+        return copy(
+            seq = seq.coerceAtLeast(0L),
+            positionMs = positionMs.coerceIn(0L, maxPosition),
+            durationMs = safeDuration,
+            title = title?.let { PlayerRemoteText.cleanLabel(it, PlayerRemoteLimits.MAX_TITLE_UTF8_BYTES) },
+            episodeLabel = episodeLabel?.let {
+                PlayerRemoteText.cleanLabel(it, PlayerRemoteLimits.MAX_EPISODE_UTF8_BYTES)
+            },
+            tvName = tvName?.let { PlayerRemoteText.cleanLabel(it, PlayerRemoteLimits.MAX_TV_NAME_UTF8_BYTES) },
+        )
+    }
 }
 
 /** Explicit phone command; no toggle and no lease. Dropped when stale or repeated. */
@@ -71,26 +87,26 @@ object PlayerRemoteLimits {
 /** Fail-closed validation: names only fields and bounds, never echoes input values. */
 object PlayerRemoteValidation {
     fun validateSnapshot(value: PlayerSnapshot) {
-        HandoffValidation.validateOpaqueId("PlayerSnapshot.playerGen", value.playerGen)
-        if (value.seq < 0L) throw WireFormatException("PlayerSnapshot.seq must be non-negative")
-        validateMediaMs("PlayerSnapshot.positionMs", value.positionMs)
-        validateMediaMs("PlayerSnapshot.durationMs", value.durationMs)
-        value.title?.let {
-            validateLabel("PlayerSnapshot.title", it, PlayerRemoteLimits.MAX_TITLE_UTF8_BYTES)
-        }
-        value.episodeLabel?.let {
-            validateLabel("PlayerSnapshot.episodeLabel", it, PlayerRemoteLimits.MAX_EPISODE_UTF8_BYTES)
-        }
-        value.tvName?.let {
-            validateLabel("PlayerSnapshot.tvName", it, PlayerRemoteLimits.MAX_TV_NAME_UTF8_BYTES)
-        }
+        // Display labels and media timing are cleaned/clamped on send and receive; never refuse
+        // normal titles, unknown durations, out-of-range positions or negative sequence numbers.
+        HandoffValidation.validateOpaqueId(
+            "PlayerSnapshot.playerGen",
+            value.playerGen,
+            errorField = WireField.playerGen,
+        )
         if (value.capabilities.size > PlayerRemoteLimits.MAX_CAPABILITIES) {
-            throw WireFormatException("PlayerSnapshot.capabilities exceeds 8 entries")
+            throw WireFormatException(
+                "PlayerSnapshot.capabilities exceeds 8 entries",
+                field = WireField.capabilities,
+            )
         }
         val seen = HashSet<String>(value.capabilities.size)
         value.capabilities.forEach { capability ->
             if (!seen.add(capability)) {
-                throw WireFormatException("PlayerSnapshot.capabilities contains a duplicate")
+                throw WireFormatException(
+                    "PlayerSnapshot.capabilities contains a duplicate",
+                    field = WireField.capabilities,
+                )
             }
             validateCapability("PlayerSnapshot.capabilities", capability)
         }
@@ -99,68 +115,43 @@ object PlayerRemoteValidation {
 
     private fun validateArtwork(value: String) {
         if (value.isEmpty() || value.length > PlayerRemoteLimits.MAX_ARTWORK_BASE64_CHARS) {
-            throw WireFormatException("PlayerSnapshot.artworkBase64 is out of bounds")
+            throw WireFormatException("PlayerSnapshot.artworkBase64 is out of bounds", field = WireField.artworkBase64)
         }
         if (value.length % 4 != 0 || !value.startsWith("/9j/")) {
-            throw WireFormatException("PlayerSnapshot.artworkBase64 must be bounded JPEG base64")
+            throw WireFormatException("PlayerSnapshot.artworkBase64 must be bounded JPEG base64", field = WireField.artworkBase64)
         }
         for (ch in value) {
             val allowed = ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' ||
                 ch == '+' || ch == '/' || ch == '='
             if (!allowed) {
-                throw WireFormatException("PlayerSnapshot.artworkBase64 contains disallowed characters")
+                throw WireFormatException("PlayerSnapshot.artworkBase64 contains disallowed characters", field = WireField.artworkBase64)
             }
         }
     }
 
     fun validateCommand(value: PlayerCommand) {
+        // Missing/extra/out-of-range args are safely ignored or clamped by the TV executor.
         if (value.id.isEmpty() ||
             HandoffValidation.utf8Size(value.id) > PlayerRemoteLimits.MAX_COMMAND_ID_UTF8_BYTES
         ) {
-            throw WireFormatException("PlayerCommand.id exceeds 128 bytes")
+            throw WireFormatException("PlayerCommand.id exceeds 128 bytes", field = WireField.id)
         }
-        HandoffValidation.validateOpaqueId("PlayerCommand.id", value.id)
-        HandoffValidation.validateOpaqueId("PlayerCommand.playerGen", value.playerGen)
-        when (value.action) {
-            PlayerAction.play, PlayerAction.pause -> {
-                if (value.arg != null) {
-                    throw WireFormatException("PlayerCommand.arg must be absent for this action")
-                }
-            }
-            PlayerAction.seekTo -> {
-                val arg = value.arg ?: throw WireFormatException("PlayerCommand.arg is required for seekTo")
-                validateMediaMs("PlayerCommand.arg", arg)
-            }
-        }
-    }
-
-    private fun validateMediaMs(field: String, value: Long) {
-        if (value < 0L || value > PlayerRemoteLimits.MAX_POSITION_MS) {
-            throw WireFormatException("$field must be within the media duration bounds")
-        }
-    }
-
-    private fun validateLabel(field: String, value: String, maxBytes: Int) {
-        if (value.isBlank()) throw WireFormatException("$field must not be blank")
-        if (HandoffValidation.utf8Size(value) > maxBytes) {
-            throw WireFormatException("$field exceeds $maxBytes bytes")
-        }
-        if (SharedMediaUrlPolicy.containsForbiddenText(value)) {
-            throw WireFormatException("$field contains disallowed characters")
-        }
-        if (PlayerRemoteText.looksLikeUrl(value)) {
-            throw WireFormatException("$field must not contain a URL")
-        }
+        HandoffValidation.validateOpaqueId("PlayerCommand.id", value.id, errorField = WireField.id)
+        HandoffValidation.validateOpaqueId(
+            "PlayerCommand.playerGen",
+            value.playerGen,
+            errorField = WireField.playerGen,
+        )
     }
 
     private fun validateCapability(field: String, value: String) {
         if (value.isEmpty() ||
             HandoffValidation.utf8Size(value) > PlayerRemoteLimits.MAX_CAPABILITY_UTF8_BYTES
         ) {
-            throw WireFormatException("$field entry is out of bounds")
+            throw WireFormatException("$field entry is out of bounds", field = WireField.capabilities)
         }
         if (!value.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '_' || it == '-' || it == '.' }) {
-            throw WireFormatException("$field entry contains disallowed characters")
+            throw WireFormatException("$field entry contains disallowed characters", field = WireField.capabilities)
         }
     }
 }

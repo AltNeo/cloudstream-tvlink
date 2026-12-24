@@ -156,7 +156,8 @@ class PhonePlayerRemote(
         return true
     }
 
-    fun onSnapshot(target: PlayerRemoteSession, snapshot: PlayerSnapshot, nowMs: Long): Boolean {
+    fun onSnapshot(target: PlayerRemoteSession, rawSnapshot: PlayerSnapshot, nowMs: Long): Boolean {
+        val snapshot = rawSnapshot.normalized()
         val current = session
         if (current == null || !current.sameSession(target)) return false
         if (snapshot.playerGen in retiredGens) return false

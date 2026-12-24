@@ -53,7 +53,7 @@ internal class PlayerBridgeController(
         seq = 0L
         lastDisplayKey = newSource.displayKey()
         commandGate.observeGeneration(nextGen)
-        val snapshot = newSource.buildSnapshot(nextGen, seq, cleanedTvName)
+        val snapshot = newSource.buildSnapshot(nextGen, seq, cleanedTvName).normalized()
         lastSnapshot = snapshot
         return snapshot
     }
@@ -100,7 +100,7 @@ internal class PlayerBridgeController(
             return rotateGeneration(src, key)
         }
         val previous = lastSnapshot
-        val candidate = src.buildSnapshot(gen, seq, tvName)
+        val candidate = src.buildSnapshot(gen, seq, tvName).normalized()
         val changed = previous == null || !sameState(previous, candidate)
         if (!changed && !candidate.playing) return null
         seq += 1L
@@ -118,7 +118,7 @@ internal class PlayerBridgeController(
             return rotateGeneration(src, key)
         }
         seq += 1L
-        val next = src.buildSnapshot(gen, seq, tvName)
+        val next = src.buildSnapshot(gen, seq, tvName).normalized()
         lastSnapshot = next
         return next
     }
@@ -183,7 +183,7 @@ internal class PlayerBridgeController(
         seq = 0L
         lastDisplayKey = key
         commandGate.observeGeneration(nextGen)
-        val snapshot = src.buildSnapshot(nextGen, seq, tvName)
+        val snapshot = src.buildSnapshot(nextGen, seq, tvName).normalized()
         lastSnapshot = snapshot
         return snapshot
     }

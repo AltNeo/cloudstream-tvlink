@@ -23,10 +23,22 @@ data class ContinueWatchingRequest(
     override fun toString(): String =
         "ContinueWatchingRequest(requestIdPresent=${requestId.isNotBlank()}, " +
             "apiNamePresent=${apiName.isNotBlank()}, hasUrl=${url.isNotBlank()}, " +
-            "hasName=${name.isNotBlank()}, type=$type, hasParentId=${parentId > 0}, " +
-            "hasEpisodeId=${episodeId > 0}, hasEpisode=${episode > 0}, " +
+            "hasName=${name.isNotBlank()}, type=$type, hasParentId=${parentId != 0}, " +
+            "hasEpisodeId=${episodeId != 0}, hasEpisode=${episode != 0}, " +
             "hasSeason=${season != null}, " +
-            "hasPosition=${positionMs > 0L || durationMs > 0L})"
+            "hasPosition=${positionMs != 0L || durationMs != 0L})"
+
+    /** Clamps receiver-side numeric input to usable bounds; opaque signed IDs stay untouched. */
+    fun normalized(): ContinueWatchingRequest {
+        val safeDuration = durationMs.coerceIn(0L, PlayerRemoteLimits.MAX_POSITION_MS)
+        val maxPosition = if (safeDuration > 0L) safeDuration else PlayerRemoteLimits.MAX_POSITION_MS
+        return copy(
+            episode = episode.coerceAtLeast(0),
+            season = season?.coerceAtLeast(0),
+            positionMs = positionMs.coerceIn(0L, maxPosition),
+            durationMs = safeDuration,
+        )
+    }
 }
 
 @Serializable
@@ -48,42 +60,35 @@ object ContinueWatchingLimits {
 
 object ContinueWatchingValidation {
     fun validateRequest(value: ContinueWatchingRequest) {
-        HandoffValidation.validateOpaqueId("ContinueWatchingRequest.requestId", value.requestId)
-        validateName("ContinueWatchingRequest.apiName", value.apiName)
-        HandoffValidation.validateUrl("ContinueWatchingRequest.url", value.url)
-        validateName("ContinueWatchingRequest.name", value.name)
-        if (value.parentId < 0) throw WireFormatException("ContinueWatchingRequest.parentId must be non-negative")
-        if (value.episodeId < 0) throw WireFormatException("ContinueWatchingRequest.episodeId must be non-negative")
-        if (value.episode < 0) throw WireFormatException("ContinueWatchingRequest.episode must be non-negative")
-        if (value.season != null && value.season < 0) {
-            throw WireFormatException("ContinueWatchingRequest.season must be non-negative")
-        }
-        if (value.positionMs < 0L || value.positionMs > PlayerRemoteLimits.MAX_POSITION_MS) {
-            throw WireFormatException("ContinueWatchingRequest.positionMs is out of bounds")
-        }
-        if (value.durationMs < 0L || value.durationMs > PlayerRemoteLimits.MAX_POSITION_MS) {
-            throw WireFormatException("ContinueWatchingRequest.durationMs is out of bounds")
-        }
+        // Opaque signed hash IDs and display labels are cleaned/clamped by the sender or consumer,
+        // never refused here. Only impossible correlation and unsafe metadata text are refused.
+        HandoffValidation.validateOpaqueId(
+            "ContinueWatchingRequest.requestId",
+            value.requestId,
+            errorField = WireField.requestId,
+        )
+        HandoffValidation.validateText(
+            "ContinueWatchingRequest.url",
+            value.url,
+            allowBlank = false,
+            maxBytes = HandoffLimits.MAX_URL_UTF8_BYTES,
+            errorField = WireField.url,
+        )
     }
 
     fun validateCancel(value: ContinueWatchingCancel) {
-        HandoffValidation.validateOpaqueId("ContinueWatchingCancel.requestId", value.requestId)
+        HandoffValidation.validateOpaqueId(
+            "ContinueWatchingCancel.requestId",
+            value.requestId,
+            errorField = WireField.requestId,
+        )
     }
 
     fun validateResult(value: ContinueWatchingResult) {
-        HandoffValidation.validateOpaqueId("ContinueWatchingResult.requestId", value.requestId)
-    }
-
-    private fun validateName(field: String, value: String) {
-        if (value.isBlank()) throw WireFormatException("$field must not be blank")
-        if (HandoffValidation.utf8Size(value) > ContinueWatchingLimits.MAX_NAME_UTF8_BYTES) {
-            throw WireFormatException("$field exceeds ${ContinueWatchingLimits.MAX_NAME_UTF8_BYTES} bytes")
-        }
-        if (SharedMediaUrlPolicy.containsForbiddenText(value)) {
-            throw WireFormatException("$field contains disallowed characters")
-        }
-        if (PlayerRemoteText.looksLikeUrl(value)) {
-            throw WireFormatException("$field must not contain a URL")
-        }
+        HandoffValidation.validateOpaqueId(
+            "ContinueWatchingResult.requestId",
+            value.requestId,
+            errorField = WireField.requestId,
+        )
     }
 }
