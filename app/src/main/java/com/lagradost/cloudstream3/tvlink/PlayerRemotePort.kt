@@ -15,10 +15,12 @@ import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
 import com.lagradost.cloudstream3.lanlink.wire.PlayerVolumeCommand
 import com.lagradost.cloudstream3.tvlink.player.PlayerArtwork
 import com.lagradost.cloudstream3.tvlink.player.PlayerArtworkExecutor
+import com.lagradost.cloudstream3.tvlink.player.PlayerAudioLabel
 import com.lagradost.cloudstream3.tvlink.player.PlayerOptionKeys
 import com.lagradost.cloudstream3.tvlink.player.PlayerQualityTruth
 import com.lagradost.cloudstream3.tvlink.player.PlayerRemoteSource
 import com.lagradost.cloudstream3.tvlink.player.PlayerSourceSwitch
+import com.lagradost.cloudstream3.tvlink.player.PlayerSubtitleOrder
 import com.lagradost.cloudstream3.tvlink.player.TvAudioVolumeMonitor
 import com.lagradost.cloudstream3.tvlink.player.playerGenerationKey
 import com.lagradost.cloudstream3.ui.player.CSPlayerEvent
@@ -80,6 +82,7 @@ private data class SourceCacheKey(
 private data class SubtitleCacheKey(
     val subs: Set<SubtitleData>,
     val selected: SubtitleData?,
+    val preferred: List<String>,
 )
 
 private data class AudioCacheKey(
@@ -328,11 +331,12 @@ internal class PlayerRemotePort(
         }
 
         val (rawSubs, selectedSub) = f.remoteSubtitleState()
-        val subtitleKey = SubtitleCacheKey(rawSubs, selectedSub)
+        val preferredSubtitleTags = PlayerSubtitleOrder.tvPreferredSubtitleTags()
+        val subtitleKey = SubtitleCacheKey(rawSubs, selectedSub, preferredSubtitleTags)
         val subtitles = if (subtitleCacheKey == subtitleKey && subtitleBuilt != null) {
             subtitleBuilt!!
         } else {
-            buildSubtitleOptions(rawSubs, selectedSub).also {
+            buildSubtitleOptions(rawSubs, selectedSub, preferredSubtitleTags).also {
                 subtitleCacheKey = subtitleKey
                 subtitleBuilt = it
             }
@@ -418,9 +422,12 @@ internal class PlayerRemotePort(
     private fun buildSubtitleOptions(
         rawSubs: Set<SubtitleData>,
         selectedSub: SubtitleData?,
+        preferredTags: List<String>,
     ): BuiltGroup {
-        val subsList = rawSubs.toList().sortedWith(
-            compareBy<SubtitleData> { it.originalName }.thenBy { it.nameSuffix },
+        val subsList = PlayerSubtitleOrder.orderForWire(
+            rawSubs.toList(),
+            selectedSub,
+            preferredTags,
         )
         val subMax = (PlayerRemoteLimits.MAX_SUBTITLE_OPTIONS - 1).coerceAtLeast(0)
         val subtitleRows = ArrayList<OptionRow<SubtitleData>>()
@@ -474,12 +481,7 @@ internal class PlayerRemotePort(
         ).map { entry ->
             val index = entry.index
             val track = audioList[index]
-            val label = labelOr(
-                listOfNotNull(track.label, track.language, track.sampleMimeType)
-                    .joinToString(" · ")
-                    .takeIf { it.isNotBlank() },
-                "Audio ${index + 1}",
-            )
+            val label = labelOr(PlayerAudioLabel.labelFor(track), PlayerAudioLabel.DEFAULT_AUDIO)
             val selected = track == selectedAudio
             val disabled = !selected && track.id == null && track.language == null
             OptionRow(
