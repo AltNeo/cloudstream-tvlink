@@ -2,6 +2,7 @@ package com.lagradost.cloudstream3.tvlink.player
 
 import com.lagradost.cloudstream3.lanlink.remote.OutgoingPlayerCommand
 import com.lagradost.cloudstream3.lanlink.remote.OutgoingPlayerOptionCommand
+import com.lagradost.cloudstream3.lanlink.remote.OutgoingPlayerVolumeCommand
 import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteConfirmation
 import com.lagradost.cloudstream3.lanlink.remote.PhonePlayerRemote
 import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteSession
@@ -45,34 +46,34 @@ internal class TvLinkPlayerController(
     private val newId: () -> String = { UUID.randomUUID().toString() },
     private val sendCommand: suspend (OutgoingPlayerCommand) -> Boolean,
     private val sendOptionCommand: suspend (OutgoingPlayerOptionCommand) -> Boolean = { false },
+    private val sendVolumeCommand: suspend (OutgoingPlayerVolumeCommand) -> Boolean = { false },
     private val log: (String) -> Unit = {},
 ) : PhonePlayerObserver {
     private val lock = Any()
     private val model = PhonePlayerRemote(newId)
     val state: StateFlow<PlayerRemoteView> = stateSink
     private var ticker: Job? = null
+    private var started = false
 
     fun start() {
         synchronized(lock) {
-            if (ticker != null) return
-            ticker = scope.launch {
-                while (isActive) {
-                    delay(TICK_MS)
-                    tick()
-                }
-            }
+            if (started) return
+            started = true
+            updateTickerLocked()
         }
     }
 
     override fun onSessionConnected(session: PlayerRemoteSession) {
         synchronized(lock) {
             if (model.onSessionConnected(session, nowMs())) publishLocked()
+            updateTickerLocked()
         }
     }
 
     override fun onSessionDisconnected(session: PlayerRemoteSession) {
         synchronized(lock) {
             if (model.onSessionDisconnected(session, nowMs())) publishLocked()
+            updateTickerLocked()
         }
     }
 
@@ -82,6 +83,7 @@ internal class TvLinkPlayerController(
         synchronized(lock) {
             val changed = model.onSnapshot(target, snapshot, nowMs())
             if (changed) publishLocked()
+            updateTickerLocked()
             confirmation = model.takeConfirmation()
             skippedAction = model.takeSkippedConfirmation()
         }
@@ -104,6 +106,7 @@ internal class TvLinkPlayerController(
         val outgoing = synchronized(lock) {
             val next = model.issueCommand(action, arg, clickAtMs) ?: return
             publishLocked()
+            updateTickerLocked()
             next
         }
         val issuedAtMs = nowMs()
@@ -131,6 +134,7 @@ internal class TvLinkPlayerController(
         val outgoing = synchronized(lock) {
             val next = model.issueOptionCommand(group, optionId, nowMs()) ?: return
             publishLocked()
+            updateTickerLocked()
             next
         }
         scope.launch {
@@ -145,11 +149,50 @@ internal class TvLinkPlayerController(
         }
     }
 
+    fun setVolume(level: Int) {
+        val outgoing = synchronized(lock) {
+            val next = model.issueVolumeCommand(level, nowMs()) ?: return
+            publishLocked()
+            updateTickerLocked()
+            next
+        }
+        scope.launch {
+            val ok = try {
+                sendVolumeCommand(outgoing)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
+                false
+            }
+            if (!ok) log("player-volume send=failed")
+        }
+    }
+
     private fun boundedMs(value: Long): Long = value.coerceIn(0L, MAX_REPORTED_MS)
 
-    private fun tick() {
-        synchronized(lock) {
-            if (model.tick(nowMs())) publishLocked()
+    private fun updateTickerLocked() {
+        val needed = started && model.needsTicker()
+        if (needed) {
+            if (ticker == null) {
+                ticker = scope.launch {
+                    while (isActive) {
+                        delay(TICK_MS)
+                        val keepGoing = synchronized(lock) {
+                            if (model.tick(nowMs())) publishLocked()
+                            if (!started || !model.needsTicker()) {
+                                ticker = null
+                                false
+                            } else {
+                                true
+                            }
+                        }
+                        if (!keepGoing) return@launch
+                    }
+                }
+            }
+        } else if (ticker != null) {
+            ticker?.cancel()
+            ticker = null
         }
     }
 

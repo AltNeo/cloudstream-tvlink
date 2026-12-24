@@ -11,6 +11,7 @@ import androidx.fragment.app.FragmentManager
 import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteLimits
+import com.lagradost.cloudstream3.lanlink.wire.PlayerVolumeCommand
 import com.lagradost.cloudstream3.tvlink.PlayerRemotePort
 import com.lagradost.cloudstream3.tvlink.ReceiverSessionTransport
 import com.lagradost.cloudstream3.tvlink.TvLinkDeviceName
@@ -24,6 +25,26 @@ import java.util.WeakHashMap
  * main, fans snapshots out off main and runs commands on main in arrival order after re-checking
  * the exact live session and control grant.
  */
+internal fun publishVolumeCommandOutcome(
+    executed: Boolean,
+    logSuccess: () -> Unit,
+    publishSuccess: () -> Unit,
+    publishFailure: () -> Unit,
+) {
+    if (executed) {
+        logSuccess()
+        publishSuccess()
+    } else {
+        publishFailure()
+    }
+}
+
+internal fun shouldSchedulePlayerSampling(
+    playerAttached: Boolean,
+    controllerAttached: Boolean,
+    liveTargets: Boolean,
+): Boolean = playerAttached && controllerAttached && liveTargets
+
 internal object TvLinkPlayerBridge {
     private const val SAMPLE_INTERVAL_MS = 1_000L
     private const val ACTION_RESAMPLE_MS = 100L
@@ -38,18 +59,38 @@ internal object TvLinkPlayerBridge {
     private val broadcaster = PlayerSnapshotBroadcaster(log = { TvLinkLog.log(it) })
 
     private var attachedSource: PlayerRemotePort? = null
+    private var controllerSource: PlayerRemotePort? = null
+    private var periodicScheduled = false
+
+    private fun canSample(): Boolean = shouldSchedulePlayerSampling(
+        playerAttached = attachedSource != null,
+        controllerAttached = attachedSource != null && controllerSource === attachedSource,
+        liveTargets = broadcaster.hasTargets(),
+    )
+
+    private fun schedulePeriodic() {
+        if (periodicScheduled || !canSample()) return
+        periodicScheduled = true
+        mainHandler.postDelayed(periodic, SAMPLE_INTERVAL_MS)
+    }
+
+    private fun stopSampling() {
+        periodicScheduled = false
+        mainHandler.removeCallbacks(periodic)
+        mainHandler.removeCallbacks(afterActionResample)
+    }
 
     private val periodic = object : Runnable {
         override fun run() {
-            if (attachedSource == null) return
-            val snapshot = controller.sample()
-            if (snapshot != null) broadcaster.publish(snapshot)
-            mainHandler.postDelayed(this, SAMPLE_INTERVAL_MS)
+            periodicScheduled = false
+            if (!canSample()) return
+            controller.sample()?.let(broadcaster::publish)
+            schedulePeriodic()
         }
     }
 
     private val afterActionResample = Runnable {
-        if (attachedSource != null) {
+        if (canSample()) {
             controller.sample()?.let(broadcaster::publish)
         }
     }
@@ -93,9 +134,17 @@ internal object TvLinkPlayerBridge {
             }
             attachedSource?.let { source ->
                 attachedSource = null
-                mainHandler.removeCallbacks(periodic)
-                mainHandler.removeCallbacks(afterActionResample)
-                controller.detach(source)?.let(broadcaster::publish)
+                stopSampling()
+                source.detachVolumeMonitor()
+                source.attachArtworkListener(null)
+                if (controllerSource === source) {
+                    controllerSource = null
+                    if (broadcaster.hasTargets()) {
+                        controller.detach(source)?.let(broadcaster::publish)
+                    } else {
+                        controller.clearSource()
+                    }
+                }
             }
         }
     }
@@ -103,13 +152,33 @@ internal object TvLinkPlayerBridge {
     fun onSessionOpened(session: ReceiverSessionTransport) {
         broadcaster.register(session) { snapshot -> session.sendPlayerSnapshot(snapshot) }
         onMain {
-            val snapshot = controller.forceSnapshot() ?: controller.idleSnapshot()
+            val source = attachedSource
+            val snapshot = when {
+                source == null -> {
+                    val stale = controllerSource
+                    if (stale != null) {
+                        controllerSource = null
+                        controller.detach(stale) ?: controller.idleSnapshot()
+                    } else {
+                        controller.idleSnapshot()
+                    }
+                }
+                controllerSource !== source -> {
+                    controllerSource = source
+                    controller.attach(source, deviceTvName())
+                }
+                else -> controller.forceSnapshot() ?: controller.idleSnapshot()
+            }
             broadcaster.publish(snapshot)
+            schedulePeriodic()
         }
     }
 
     fun onSessionClosed(session: ReceiverSessionTransport) {
         broadcaster.unregister(session)
+        onMain {
+            if (!broadcaster.hasTargets()) stopSampling()
+        }
     }
 
     fun onCommand(session: ReceiverSessionTransport, command: PlayerCommand) {
@@ -148,7 +217,35 @@ internal object TvLinkPlayerBridge {
         }
     }
 
+    fun onVolumeCommand(session: ReceiverSessionTransport, command: PlayerVolumeCommand) {
+        val receivedAtMs = nowMonotonic()
+        onMain {
+            controller.refreshGeneration()?.let(broadcaster::publish)
+            val executed = controller.executeVolumeCommand(command) {
+                session.isLive() && session.authorizeControl()
+            }
+            publishVolumeCommandOutcome(
+                executed = executed,
+                logSuccess = {
+                    val actionAtMs = nowMonotonic()
+                    TvLinkLog.log(
+                        "player-latency stage=tv-receive-to-volume " +
+                            "ms=${boundedMs(actionAtMs - receivedAtMs)} result=ok",
+                    )
+                },
+                publishSuccess = { publishAfterAction() },
+                // A failed set/readback latches volume unavailable; publish the current
+                // authoritative snapshot now (no resample/latency log) so the phone hides
+                // the slider promptly.
+                publishFailure = {
+                    if (canSample()) controller.forceSnapshot()?.let(broadcaster::publish)
+                },
+            )
+        }
+    }
+
     private fun publishAfterAction() {
+        if (!canSample()) return
         controller.forceSnapshot()?.let(broadcaster::publish)
         mainHandler.removeCallbacks(afterActionResample)
         mainHandler.postDelayed(afterActionResample, ACTION_RESAMPLE_MS)
@@ -158,23 +255,55 @@ internal object TvLinkPlayerBridge {
         val source = fragment.remotePort
         if (attachedSource === source) return
         attachedSource?.let { previous ->
-            controller.detach(previous)
+            previous.detachVolumeMonitor()
+            previous.attachArtworkListener(null)
+            if (controllerSource === previous) {
+                controllerSource = null
+                if (broadcaster.hasTargets()) {
+                    controller.detach(previous)?.let(broadcaster::publish)
+                } else {
+                    controller.clearSource()
+                }
+            }
         }
         attachedSource = source
-        val snapshot = controller.attach(source, deviceTvName())
-        broadcaster.publish(snapshot)
-        mainHandler.removeCallbacks(periodic)
-        mainHandler.removeCallbacks(afterActionResample)
-        mainHandler.postDelayed(periodic, SAMPLE_INTERVAL_MS)
+        source.attachVolumeMonitor {
+            onMain {
+                if (canSample() && controllerSource === source) {
+                    controller.forceSnapshot()?.let(broadcaster::publish)
+                }
+            }
+        }
+        source.attachArtworkListener {
+            onMain {
+                if (canSample() && controllerSource === source) {
+                    controller.sample()?.let(broadcaster::publish)
+                }
+            }
+        }
+        if (broadcaster.hasTargets()) {
+            controllerSource = source
+            val snapshot = controller.attach(source, deviceTvName())
+            broadcaster.publish(snapshot)
+            schedulePeriodic()
+        }
     }
 
     private fun detachPlayer(fragment: GeneratorPlayer) {
         val source = fragment.remotePort
         if (attachedSource !== source) return
         attachedSource = null
-        mainHandler.removeCallbacks(periodic)
-        mainHandler.removeCallbacks(afterActionResample)
-        controller.detach(source)?.let(broadcaster::publish)
+        stopSampling()
+        source.detachVolumeMonitor()
+        source.attachArtworkListener(null)
+        if (controllerSource === source) {
+            controllerSource = null
+            if (broadcaster.hasTargets()) {
+                controller.detach(source)?.let(broadcaster::publish)
+            } else {
+                controller.clearSource()
+            }
+        }
     }
 
     private fun nowMonotonic(): Long = System.nanoTime() / 1_000_000L

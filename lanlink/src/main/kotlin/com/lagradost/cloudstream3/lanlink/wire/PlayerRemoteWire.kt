@@ -27,6 +27,16 @@ data class PlayerOption(
 @Serializable
 enum class PlayerOptionGroup { source, subtitles, audio, quality }
 
+/** TV-authoritative system music volume; absent when the TV cannot verify set/readback. */
+@Serializable
+data class PlayerVolume(
+    val min: Int = 0,
+    val level: Int,
+    val max: Int,
+) {
+    override fun toString(): String = "PlayerVolume(min=$min, level=$level, max=$max)"
+}
+
 /** TV-authoritative player state. Inactive snapshots mean the TV player is closed. */
 @Serializable
 data class PlayerSnapshot(
@@ -51,13 +61,15 @@ data class PlayerSnapshot(
     val selectedAudioId: Long? = null,
     val qualityOptions: List<PlayerOption> = emptyList(),
     val selectedQualityId: Long? = null,
+    val volume: PlayerVolume? = null,
 ) {
     override fun toString(): String =
         "PlayerSnapshot(playerGenPresent=${playerGen.isNotBlank()}, seq=$seq, active=$active, " +
             "playing=$playing, buffering=$buffering, hasTitle=${title != null}, " +
             "hasEpisode=${episodeLabel != null}, hasTvName=${tvName != null}, " +
             "capabilityCount=${capabilities.size}, hasArtwork=${artworkBase64 != null}, " +
-            "options=${sourceOptions.size}/${subtitleOptions.size}/${audioOptions.size}/${qualityOptions.size})"
+            "options=${sourceOptions.size}/${subtitleOptions.size}/${audioOptions.size}/${qualityOptions.size}, " +
+            "hasVolume=${volume != null})"
 
     /** Clamps media values and cleans optional display labels before use/validation. */
     fun normalized(): PlayerSnapshot {
@@ -102,6 +114,18 @@ data class PlayerOptionCommand(
             "group=$group, optionIdPresent=${optionId > 0L})"
 }
 
+/** C-only system-volume command envelope; older builds ignore the unknown message type. */
+@Serializable
+data class PlayerVolumeCommand(
+    val id: String,
+    val playerGen: String,
+    val level: Int,
+) {
+    override fun toString(): String =
+        "PlayerVolumeCommand(idPresent=${id.isNotBlank()}, playerGenPresent=${playerGen.isNotBlank()}, " +
+            "level=$level)"
+}
+
 /** Explicit size bounds for player messages; optional data is trimmed before options. */
 object PlayerRemoteLimits {
     const val MAX_SNAPSHOT_BODY_UTF8_BYTES = 12_000
@@ -112,6 +136,7 @@ object PlayerRemoteLimits {
     const val MAX_QUALITY_OPTIONS = 8
     const val MAX_OPTION_LABEL_UTF8_BYTES = 128
     const val MAX_OPTION_REASON_UTF8_BYTES = 64
+    const val MAX_VOLUME_LEVEL = 255
     const val MAX_ARTWORK_BASE64_CHARS = 8_000
     const val MAX_ARTWORK_IMAGE_BYTES = 5_900
     const val MAX_ARTWORK_DIMENSION_PX = 512
@@ -177,6 +202,19 @@ object PlayerRemoteValidation {
             PlayerRemoteLimits.MAX_QUALITY_OPTIONS,
             value.selectedQualityId,
         )
+        value.volume?.let(::validateVolume)
+    }
+
+    private fun validateVolume(value: PlayerVolume) {
+        if (value.min < 0 || value.max <= value.min ||
+            value.max > PlayerRemoteLimits.MAX_VOLUME_LEVEL ||
+            value.level !in value.min..value.max
+        ) {
+            throw WireFormatException(
+                "PlayerSnapshot.volume is out of bounds",
+                field = WireField.volume,
+            )
+        }
     }
 
     private fun validateOptions(field: String, options: List<PlayerOption>, max: Int, selectedId: Long?) {
@@ -235,6 +273,21 @@ object PlayerRemoteValidation {
         )
         if (value.optionId <= 0L) {
             throw WireFormatException("PlayerOptionCommand.optionId must be positive", field = WireField.optionId)
+        }
+    }
+
+    fun validateVolumeCommand(value: PlayerVolumeCommand) {
+        validateCommandId("PlayerVolumeCommand.id", value.id)
+        HandoffValidation.validateOpaqueId(
+            "PlayerVolumeCommand.playerGen",
+            value.playerGen,
+            errorField = WireField.playerGen,
+        )
+        if (value.level !in 0..PlayerRemoteLimits.MAX_VOLUME_LEVEL) {
+            throw WireFormatException(
+                "PlayerVolumeCommand.level is out of bounds",
+                field = WireField.volumeLevel,
+            )
         }
     }
 

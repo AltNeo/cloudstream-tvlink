@@ -42,6 +42,8 @@ internal class PlayerSnapshotBroadcaster(
         removed?.let(::closeSender)
     }
 
+    fun hasTargets(): Boolean = synchronized(lock) { senders.isNotEmpty() }
+
     fun publish(snapshot: PlayerSnapshot) {
         val targets = synchronized(lock) { senders.values.toList() }
         targets.forEach { offer(it, snapshot) }

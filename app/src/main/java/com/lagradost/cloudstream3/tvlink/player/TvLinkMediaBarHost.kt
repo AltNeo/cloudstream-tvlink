@@ -40,8 +40,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -66,6 +66,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.lagradost.cloudstream3.lanlink.wire.PlayerVolume
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.lagradost.cloudstream3.MainActivity
@@ -82,7 +83,9 @@ import java.util.Locale
 import java.util.WeakHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 /** Shared player-bar/sheet words and pure UI calculations. */
 internal object PlayerMediaText {
@@ -99,6 +102,9 @@ internal object PlayerMediaText {
     const val SEEK_BACK_10 = "-10 s"
     const val SEEK_FORWARD_10 = "+10 s"
     const val SLIDER_LABEL = "Seek on TV"
+    const val VOLUME = "Volume"
+    const val VOLUME_SLIDER_LABEL = "TV volume"
+    const val USE_TV_REMOTE_VOLUME = "Use the TV remote for volume"
     const val SOURCE = "Source"
     const val SUBTITLES = "Subtitles"
     const val AUDIO = "Audio"
@@ -133,6 +139,20 @@ internal object PlayerMediaText {
     fun canSelectOption(view: PlayerRemoteView, option: PlayerOption): Boolean =
         view.visible && view.active && !view.reconnecting && !view.pending &&
             option.disabledReason == null
+
+    fun canSetVolume(view: PlayerRemoteView): Boolean =
+        view.visible && view.active && !view.reconnecting && !view.pending &&
+            view.volume != null
+
+    fun volumeSteps(volume: PlayerVolume): Int {
+        val range = volume.max - volume.min
+        return if (range in 2..30) range - 1 else 0
+    }
+
+    fun volumeTargetFromSlider(volume: PlayerVolume, sliderValue: Float): Int? {
+        if (!sliderValue.isFinite()) return null
+        return sliderValue.roundToInt().coerceIn(volume.min, volume.max)
+    }
 
     fun optionLabel(option: PlayerOption, selected: Boolean): String =
         if (selected) "✓ ${option.label}" else option.label
@@ -341,6 +361,7 @@ internal fun TvLinkPlayerSheet(
     onTogglePlayPause: () -> Unit,
     onSeekTo: (Long) -> Unit,
     onSeekBy: (Long) -> Unit,
+    onSetVolume: (Int) -> Unit,
     onSelectOption: (PlayerOptionGroup, Long) -> Unit,
 ) {
     Dialog(
@@ -498,6 +519,11 @@ internal fun TvLinkPlayerSheet(
                         }
                     }
 
+                    VolumeSection(
+                        view = view,
+                        onSetVolume = onSetVolume,
+                    )
+
                     OptionGroupSection(
                         title = PlayerMediaText.SOURCE,
                         group = PlayerOptionGroup.source,
@@ -525,6 +551,62 @@ internal fun TvLinkPlayerSheet(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun VolumeSection(
+    view: PlayerRemoteView,
+    onSetVolume: (Int) -> Unit,
+) {
+    val volume = view.volume
+    if (volume == null) {
+        Text(
+            text = PlayerMediaText.USE_TV_REMOTE_VOLUME,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        return
+    }
+    val enabled = PlayerMediaText.canSetVolume(view)
+    var dragValue by remember(view.playerGen, volume.min, volume.max) { mutableStateOf<Float?>(null) }
+    val pendingVolume = view.pendingVolumeLevel != null
+    val sliderValue = (dragValue ?: volume.level.toFloat())
+        .coerceIn(volume.min.toFloat(), volume.max.toFloat())
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(text = PlayerMediaText.VOLUME, style = MaterialTheme.typography.titleSmall)
+            if (pendingVolume) {
+                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+            }
+            Text(
+                text = "${volume.level}/${volume.max}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Slider(
+            value = sliderValue,
+            onValueChange = { if (enabled) dragValue = it },
+            onValueChangeFinished = {
+                val target = PlayerMediaText.volumeTargetFromSlider(
+                    volume,
+                    dragValue ?: volume.level.toFloat(),
+                )
+                dragValue = null
+                if (target != null && target != volume.level) onSetVolume(target)
+            },
+            enabled = enabled,
+            valueRange = volume.min.toFloat()..volume.max.toFloat(),
+            steps = PlayerMediaText.volumeSteps(volume),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .semantics { contentDescription = PlayerMediaText.VOLUME_SLIDER_LABEL },
+        )
     }
 }
 
@@ -623,7 +705,23 @@ internal object TvLinkMediaBarHost {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
                 CloudStreamThemeAppSettings {
-                    val playerView by TvLink.phonePlayerState.collectAsState()
+                    val lifecycle = activity.lifecycle
+                    var lifecycleStarted by remember(activity) {
+                        mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+                    }
+                    DisposableEffect(activity) {
+                        val observer = LifecycleEventObserver { _, _ ->
+                            lifecycleStarted = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                        }
+                        lifecycle.addObserver(observer)
+                        onDispose { lifecycle.removeObserver(observer) }
+                    }
+                    var playerView by remember(activity) { mutableStateOf(TvLink.phonePlayerState.value) }
+                    LaunchedEffect(activity, lifecycleStarted) {
+                        if (!lifecycleStarted) return@LaunchedEffect
+                        // StateFlow immediately replays the newest snapshot when resumed/started.
+                        TvLink.phonePlayerState.collect { playerView = it }
+                    }
                     var castActive by remember(activity) { mutableStateOf(castIsActive(activity)) }
                     var sheetOpen by rememberSaveable { mutableStateOf(false) }
                     val artwork by produceState<ImageBitmap?>(initialValue = null, playerView.artworkBase64) {
@@ -631,7 +729,8 @@ internal object TvLinkMediaBarHost {
                             decodeArtwork(playerView.artworkBase64)
                         }
                     }
-                    LaunchedEffect(activity) {
+                    LaunchedEffect(activity, lifecycleStarted) {
+                        if (!lifecycleStarted) return@LaunchedEffect
                         while (true) {
                             castActive = castIsActive(activity)
                             delay(500L)
@@ -666,6 +765,9 @@ internal object TvLinkMediaBarHost {
                                     PlayerMediaText.seekTargetBy(playerView, delta)?.let { target ->
                                         TvLink.sendPhonePlayerAction(PlayerAction.seekTo, target)
                                     }
+                                },
+                                onSetVolume = { level ->
+                                    TvLink.sendPhonePlayerVolume(level)
                                 },
                                 onSelectOption = { group, optionId ->
                                     TvLink.sendPhonePlayerOption(group, optionId)

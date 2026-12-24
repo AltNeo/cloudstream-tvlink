@@ -113,6 +113,10 @@ internal object TvLink {
         phonePlayerController?.selectOption(group, optionId)
     }
 
+    internal fun sendPhonePlayerVolume(level: Int) {
+        phonePlayerController?.setVolume(level)
+    }
+
     internal fun isTvRole(): Boolean = runtimeRole == TvLinkUiRole.TV
 
     /** Phone state/actions, ready once an eligible phone activity has attached. */
@@ -298,6 +302,9 @@ internal object TvLink {
                         onPlayerOptionCommand = { session, command ->
                             TvLinkPlayerBridge.onOptionCommand(session, command)
                         },
+                        onPlayerVolumeCommand = { session, command ->
+                            TvLinkPlayerBridge.onVolumeCommand(session, command)
+                        },
                         continueWatchingHook = TvLinkContinueWatching,
                         phoneNameProvider = { peerId -> receiverState?.peer(peerId)?.name },
                     ).also { port ->
@@ -358,6 +365,14 @@ internal object TvLink {
             },
             sendOptionCommand = { outgoing ->
                 phoneRuntime?.sendPlayerOptionCommand(
+                    outgoing.command,
+                    outgoing.peerId,
+                    outgoing.sessionToken,
+                    outgoing.sessionGeneration,
+                ) ?: false
+            },
+            sendVolumeCommand = { outgoing ->
+                phoneRuntime?.sendPlayerVolumeCommand(
                     outgoing.command,
                     outgoing.peerId,
                     outgoing.sessionToken,

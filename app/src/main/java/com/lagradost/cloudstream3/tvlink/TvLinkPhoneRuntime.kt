@@ -21,6 +21,7 @@ import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingResult
 import com.lagradost.cloudstream3.lanlink.wire.Hello
 import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerVolumeCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision
 import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingOffer
@@ -418,6 +419,23 @@ internal class TvLinkPhoneRuntime(
             expectedSessionGeneration,
         ) { sequence ->
             WireCodec.playerOptionCommandEnvelope(command, sequence)
+        }
+    }
+
+    override suspend fun sendPlayerVolumeCommand(
+        command: PlayerVolumeCommand,
+        expectedPeerId: String,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean = withContext(ioDispatcher) {
+        val localId = localDeviceId() ?: return@withContext false
+        sendEnvelopeBlocking(
+            expectedPeerId,
+            localId,
+            expectedSessionToken,
+            expectedSessionGeneration,
+        ) { sequence ->
+            WireCodec.playerVolumeCommandEnvelope(command, sequence)
         }
     }
 
