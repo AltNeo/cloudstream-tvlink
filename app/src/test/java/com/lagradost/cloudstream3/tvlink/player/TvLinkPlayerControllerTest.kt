@@ -77,4 +77,40 @@ class TvLinkPlayerControllerTest {
         assertFalse(allLogs.contains("Living Room TV"))
         assertEquals(1, logs.count { it.contains("stage=phone-send") })
     }
+
+    @Test
+    fun baseline_matched_slider_seek_logs_fixed_skip_and_no_success_confirm() {
+        var clock = 1_000L
+        val logs = ArrayList<String>()
+        var sent: OutgoingPlayerCommand? = null
+        val controller = TvLinkPlayerController(
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            stateSink = MutableStateFlow(PlayerRemoteView()),
+            nowMs = { clock },
+            newId = { "cmd-seek-near" },
+            sendCommand = { outgoing ->
+                sent = outgoing
+                true
+            },
+            log = { logs += it },
+        )
+        controller.onSessionConnected(session)
+        controller.onSnapshot(session, snapshot(seq = 1L, playing = false))
+        controller.send(PlayerAction.seekTo, 10_500L)
+        assertNotNull(sent)
+        clock = 1_200L
+        controller.onSnapshot(session, snapshot(seq = 2L, playing = false).copy(positionMs = 10_500L))
+
+        assertTrue(logs.any { it.contains("stage=phone-send action=seekTo") })
+        assertTrue(
+            logs.any {
+                it == "player-latency stage=phone-confirm-skipped action=seekTo reason=baseline_match"
+            },
+        )
+        assertFalse(logs.any { it.contains("stage=phone-confirm ") })
+        val allLogs = logs.joinToString("\n")
+        listOf("cmd-seek-near", "token-secret", "The Salt Line", "Living Room TV").forEach { secret ->
+            assertFalse(allLogs.contains(secret))
+        }
+    }
 }

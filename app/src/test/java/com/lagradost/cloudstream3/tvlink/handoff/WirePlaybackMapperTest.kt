@@ -13,6 +13,7 @@ import com.lagradost.cloudstream3.lanlink.wire.WireMediaType
 import com.lagradost.cloudstream3.lanlink.wire.WireSub
 import com.lagradost.cloudstream3.lanlink.wire.WireWatchState
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
+import com.lagradost.cloudstream3.tvlink.player.PlayerArtwork
 import com.lagradost.cloudstream3.ui.result.VideoWatchState
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import kotlinx.coroutines.runBlocking
@@ -97,6 +98,7 @@ class WirePlaybackMapperTest {
         assertEquals(VideoWatchState.Watched, mapped.episode.videoWatchState)
         assertNull(mapped.episode.score)
         assertNull(mapped.episode.description)
+        assertEquals("https://media.example/poster.jpg", mapped.episode.poster)
 
         val link = mapped.links.single()
         assertEquals("PlaceholderProvider", link.source)
@@ -194,6 +196,25 @@ class WirePlaybackMapperTest {
         }
         assertTrue(link.toString().startsWith("ExtractorLink("))
         assertTrue(link is RedactedPlayerLink)
+    }
+
+    @Test
+    fun playback_mapper_uses_handoff_header_poster_fallback_when_episode_poster_is_absent() = runBlocking {
+        val original = sample()
+        val mapped = WirePlaybackMapper.map(original)
+        assertEquals(original.header.poster, mapped.episode.poster)
+        assertEquals(original.header.poster, PlayerArtwork.metadata(mapped.episode, null)?.url)
+
+        val episodePoster = "https://media.example/episode-poster.jpg"
+        val episodeWins = WirePlaybackMapper.map(
+            original.copy(episode = original.episode.copy(poster = episodePoster)),
+        )
+        assertEquals(episodePoster, episodeWins.episode.poster)
+
+        val noHeaderPoster = WirePlaybackMapper.map(
+            original.copy(header = original.header.copy(poster = null)),
+        )
+        assertNull(noHeaderPoster.episode.poster)
     }
 
     @Test

@@ -205,11 +205,15 @@ class PhonePlayerRemoteTest {
         assertNotNull(remote.issueCommand(PlayerAction.pause, null, 500L))
         assertTrue(remote.onSnapshot(session, snapshot(seq = 2L, playing = false, positionMs = 10_000L), 600L))
         assertNull(remote.takeConfirmation())
+        assertEquals(PlayerAction.pause, remote.takeSkippedConfirmation())
+        assertNull(remote.takeSkippedConfirmation())
 
-        // Seek near current position is baseline-matched and skipped.
+        // Seek near current position is baseline-matched: report skipped, never success latency.
         assertNotNull(remote.issueCommand(PlayerAction.seekTo, 10_500L, 700L))
         assertTrue(remote.onSnapshot(session, snapshot(seq = 3L, playing = false, positionMs = 10_500L), 800L))
         assertNull(remote.takeConfirmation())
+        assertEquals(PlayerAction.seekTo, remote.takeSkippedConfirmation())
+        assertNull(remote.takeSkippedConfirmation())
 
         // Seek beyond duration confirms against the clamped target.
         assertNotNull(remote.issueCommand(PlayerAction.seekTo, 400_000L, 900L))
@@ -218,6 +222,25 @@ class PhonePlayerRemoteTest {
         assertNotNull(confirmation)
         assertEquals(PlayerAction.seekTo, confirmation!!.action)
         assertEquals(150L, confirmation.elapsedMs)
+    }
+
+    @Test
+    fun baseline_matched_skip_is_not_reported_until_post_click_matching_snapshot() {
+        val remote = PhonePlayerRemote(newId = { "cmd-near" })
+        remote.onSessionConnected(session, 0L)
+        remote.onSnapshot(session, snapshot(seq = 1L, playing = false, positionMs = 10_000L), 100L)
+        assertNotNull(remote.issueCommand(PlayerAction.seekTo, 10_500L, 200L))
+
+        // A newer snapshot that does not match the seek target must not emit skip yet.
+        assertTrue(remote.onSnapshot(session, snapshot(seq = 2L, playing = false, positionMs = 20_000L), 300L))
+        assertNull(remote.takeConfirmation())
+        assertNull(remote.takeSkippedConfirmation())
+
+        // Matching post-click snapshot reports skip once, without success latency.
+        assertTrue(remote.onSnapshot(session, snapshot(seq = 3L, playing = false, positionMs = 10_500L), 400L))
+        assertNull(remote.takeConfirmation())
+        assertEquals(PlayerAction.seekTo, remote.takeSkippedConfirmation())
+        assertNull(remote.takeSkippedConfirmation())
     }
 
     @Test

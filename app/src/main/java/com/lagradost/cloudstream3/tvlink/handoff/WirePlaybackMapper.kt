@@ -65,7 +65,7 @@ object WirePlaybackMapper {
             handoffId = handoff.id,
             profile = handoff.profile,
             header = handoff.header,
-            episode = toEpisode(handoff.episode),
+            episode = toEpisode(handoff.episode, handoff.header.poster),
             links = links,
             subtitles = subtitles,
             preferredLink = handoff.preferredLink,
@@ -119,10 +119,10 @@ object WirePlaybackMapper {
                 "type=$type, headerCount=${headers.size}, audioCount=${audioTracks.size})"
     }
 
-    private fun toEpisode(episode: WireEpisode): ResultEpisode = ResultEpisode(
+    private fun toEpisode(episode: WireEpisode, headerPoster: String?): ResultEpisode = ResultEpisode(
         headerName = episode.headerName,
         name = episode.name,
-        poster = episode.poster,
+        poster = episode.poster ?: headerPoster,
         episode = episode.episode,
         seasonIndex = episode.seasonIndex,
         season = episode.season,

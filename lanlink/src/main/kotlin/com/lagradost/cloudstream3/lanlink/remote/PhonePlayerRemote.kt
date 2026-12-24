@@ -101,6 +101,7 @@ class PhonePlayerRemote(
     private var pending: Pending? = null
     private var latencyCandidate: Pending? = null
     private var pendingConfirmation: PlayerRemoteConfirmation? = null
+    private var skippedConfirmation: PlayerAction? = null
     private var disconnectDeadlineMs: Long? = null
 
     fun onSessionConnected(next: PlayerRemoteSession, nowMs: Long): Boolean {
@@ -115,6 +116,7 @@ class PhonePlayerRemote(
         pending = null
         latencyCandidate = null
         pendingConfirmation = null
+        skippedConfirmation = null
         disconnectDeadlineMs = null
         if (!view.visible) return false
         val updated = view.copy(
@@ -138,6 +140,7 @@ class PhonePlayerRemote(
         pending = null
         latencyCandidate = null
         pendingConfirmation = null
+        skippedConfirmation = null
         if (!view.visible) {
             disconnectDeadlineMs = null
             return false
@@ -178,14 +181,19 @@ class PhonePlayerRemote(
             } else if (snapshot.playerGen != candidate.baselineGen) {
                 latencyCandidate = null
             } else if (snapshot.seq > candidate.baselineSeq &&
-                !candidate.skipConfirm &&
                 matchesConfirmation(candidate, snapshot)
             ) {
-                pendingConfirmation = PlayerRemoteConfirmation(
-                    action = candidate.action,
-                    issuedAtMs = candidate.startedAtMs,
-                    confirmedAtMs = nowMs,
-                )
+                if (candidate.skipConfirm) {
+                    // The state already matched at click time, so this snapshot cannot prove the
+                    // action caused it. Report a skipped confirmation instead of a success metric.
+                    skippedConfirmation = candidate.action
+                } else {
+                    pendingConfirmation = PlayerRemoteConfirmation(
+                        action = candidate.action,
+                        issuedAtMs = candidate.startedAtMs,
+                        confirmedAtMs = nowMs,
+                    )
+                }
                 latencyCandidate = null
             }
         }
@@ -253,6 +261,13 @@ class PhonePlayerRemote(
         return confirmation
     }
 
+    /** One-shot action whose confirmation was truthfully skipped because its baseline matched. */
+    fun takeSkippedConfirmation(): PlayerAction? {
+        val action = skippedConfirmation
+        skippedConfirmation = null
+        return action
+    }
+
     private fun matchesConfirmation(pending: Pending, snapshot: PlayerSnapshot): Boolean =
         when (pending.action) {
             PlayerAction.play -> snapshot.playing
@@ -312,6 +327,7 @@ class PhonePlayerRemote(
         pending = nextPending
         latencyCandidate = nextPending
         pendingConfirmation = null
+        skippedConfirmation = null
         view = view.copy(pendingAction = action, failed = false)
         return OutgoingPlayerCommand(
             command = command,

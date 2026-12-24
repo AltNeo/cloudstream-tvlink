@@ -1,6 +1,7 @@
 package com.lagradost.cloudstream3.tvlink.player
 
 import com.lagradost.cloudstream3.lanlink.remote.OutgoingPlayerCommand
+import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteConfirmation
 import com.lagradost.cloudstream3.lanlink.remote.PhonePlayerRemote
 import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteSession
 import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteView
@@ -73,15 +74,24 @@ internal class TvLinkPlayerController(
     }
 
     override fun onSnapshot(target: PlayerRemoteSession, snapshot: PlayerSnapshot) {
-        val confirmation = synchronized(lock) {
+        val confirmation: PlayerRemoteConfirmation?
+        val skippedAction: PlayerAction?
+        synchronized(lock) {
             val changed = model.onSnapshot(target, snapshot, nowMs())
             if (changed) publishLocked()
-            model.takeConfirmation()
+            confirmation = model.takeConfirmation()
+            skippedAction = model.takeSkippedConfirmation()
         }
         confirmation?.let { confirmed ->
             log(
                 "player-latency stage=phone-confirm action=${confirmed.action.name} " +
                     "click_to_confirm_ms=${boundedMs(confirmed.elapsedMs)}",
+            )
+        }
+        skippedAction?.let { action ->
+            log(
+                "player-latency stage=phone-confirm-skipped action=${action.name} " +
+                    "reason=baseline_match",
             )
         }
     }
