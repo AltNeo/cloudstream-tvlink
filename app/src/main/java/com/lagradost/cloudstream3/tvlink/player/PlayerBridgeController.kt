@@ -3,6 +3,7 @@ package com.lagradost.cloudstream3.tvlink.player
 import com.lagradost.cloudstream3.lanlink.remote.TvPlayerCommandDecision
 import com.lagradost.cloudstream3.lanlink.remote.TvPlayerCommandGate
 import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerEpisodeCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteLimits
 import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteText
@@ -41,6 +42,7 @@ internal class PlayerBridgeController(
     private val log: (String) -> Unit = {},
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val heartbeatIntervalMs: Long = 5_000L,
+    private val episodeUi: () -> EpisodeNavUi = { EpisodeNavUi() },
 ) {
     private val commandGate = TvPlayerCommandGate()
     private var source: PlayerRemoteSource? = null
@@ -50,6 +52,18 @@ internal class PlayerBridgeController(
     private var lastDisplayKey: String? = null
     private var lastSnapshot: PlayerSnapshot? = null
     private var lastEmitAtMs: Long = 0L
+
+    private fun withEpisodeUi(snapshot: PlayerSnapshot): PlayerSnapshot {
+        val ui = if (snapshot.active) episodeUi() else EpisodeNavUi()
+        return snapshot.copy(
+            hasPrev = ui.hasPrev,
+            hasNext = ui.hasNext,
+            nextTitle = ui.nextTitle,
+            countdownSeconds = ui.countdownSeconds,
+            findingTitle = ui.findingTitle,
+            episodeNotice = ui.episodeNotice,
+        )
+    }
 
     fun attach(newSource: PlayerRemoteSource, tvName: String): PlayerSnapshot {
         val cleanedTvName = PlayerRemoteText.cleanLabel(
@@ -63,7 +77,7 @@ internal class PlayerBridgeController(
         seq = 0L
         lastDisplayKey = newSource.displayKey()
         commandGate.observeGeneration(nextGen)
-        val snapshot = newSource.buildSnapshot(nextGen, seq, cleanedTvName).normalized()
+        val snapshot = withEpisodeUi(newSource.buildSnapshot(nextGen, seq, cleanedTvName).normalized())
         lastSnapshot = snapshot
         lastEmitAtMs = nowMs()
         return snapshot
@@ -125,7 +139,7 @@ internal class PlayerBridgeController(
             return rotateGeneration(src, key)
         }
         val previous = lastSnapshot
-        val candidate = src.buildSnapshot(gen, seq, tvName).normalized()
+        val candidate = withEpisodeUi(src.buildSnapshot(gen, seq, tvName).normalized())
         val now = nowMs()
         val changed = previous == null || !sameState(previous, candidate)
         val heartbeatDue = candidate.playing &&
@@ -147,7 +161,7 @@ internal class PlayerBridgeController(
             return rotateGeneration(src, key)
         }
         seq += 1L
-        val next = src.buildSnapshot(gen, seq, tvName).normalized()
+        val next = withEpisodeUi(src.buildSnapshot(gen, seq, tvName).normalized())
         lastSnapshot = next
         lastEmitAtMs = nowMs()
         return next
@@ -281,13 +295,49 @@ internal class PlayerBridgeController(
         return ok
     }
 
+    /** Validates/gates a 1B episode command, then runs [action] after the same generation checks. */
+    fun executeEpisodeCommand(
+        command: PlayerEpisodeCommand,
+        authorized: () -> Boolean,
+        action: () -> Boolean,
+    ): Boolean {
+        if (!authorized()) {
+            log("player-episode drop reason=unauthorized")
+            return false
+        }
+        refreshGeneration()
+        try {
+            PlayerRemoteValidation.validateEpisodeCommand(command)
+        } catch (_: IllegalArgumentException) {
+            log("player-episode drop reason=invalid")
+            return false
+        }
+        val decision = commandGate.decide(generation, command.id, command.playerGen)
+        if (decision != TvPlayerCommandDecision.ACCEPTED) {
+            val reason = when (decision) {
+                TvPlayerCommandDecision.STALE_GENERATION -> "stale_generation"
+                TvPlayerCommandDecision.DUPLICATE_ID -> "duplicate_id"
+                TvPlayerCommandDecision.ACCEPTED -> "accepted"
+            }
+            log("player-episode drop reason=$reason")
+            return false
+        }
+        if (source == null || generation == null) {
+            log("player-episode drop reason=no_player")
+            return false
+        }
+        val ok = try { action() } catch (_: Throwable) { false }
+        log("player-episode action=${command.action.name} result=${if (ok) "ok" else "failed"}")
+        return ok
+    }
+
     private fun rotateGeneration(src: PlayerRemoteSource, key: String): PlayerSnapshot {
         val nextGen = newId()
         generation = nextGen
         seq = 0L
         lastDisplayKey = key
         commandGate.observeGeneration(nextGen)
-        val snapshot = src.buildSnapshot(nextGen, seq, tvName).normalized()
+        val snapshot = withEpisodeUi(src.buildSnapshot(nextGen, seq, tvName).normalized())
         lastSnapshot = snapshot
         lastEmitAtMs = nowMs()
         return snapshot
@@ -312,5 +362,11 @@ internal class PlayerBridgeController(
             a.selectedAudioId == b.selectedAudioId &&
             a.qualityOptions == b.qualityOptions &&
             a.selectedQualityId == b.selectedQualityId &&
-            a.volume == b.volume
+            a.volume == b.volume &&
+            a.hasPrev == b.hasPrev &&
+            a.hasNext == b.hasNext &&
+            a.nextTitle == b.nextTitle &&
+            a.countdownSeconds == b.countdownSeconds &&
+            a.findingTitle == b.findingTitle &&
+            a.episodeNotice == b.episodeNotice
 }

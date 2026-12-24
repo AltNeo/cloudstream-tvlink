@@ -3,6 +3,9 @@ package com.lagradost.cloudstream3.tvlink
 import android.content.Context
 import android.graphics.Bitmap
 import android.util.Rational
+import com.lagradost.cloudstream3.Episode
+import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.TvSeriesLoadResponse
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.lanlink.noise.NoiseHandshake
 import com.lagradost.cloudstream3.lanlink.noise.NoiseRole
@@ -10,7 +13,10 @@ import com.lagradost.cloudstream3.lanlink.pairing.PairingInvite
 import com.lagradost.cloudstream3.lanlink.pairing.PairingWindow
 import com.lagradost.cloudstream3.lanlink.transport.TransportAlarm
 import com.lagradost.cloudstream3.lanlink.transport.TransportDeadlineScheduler
+import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingResult
+import com.lagradost.cloudstream3.lanlink.wire.Handoff
 import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerEpisodeCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionGroup
 import com.lagradost.cloudstream3.lanlink.wire.PlayerVolumeCommand
@@ -18,6 +24,7 @@ import com.lagradost.cloudstream3.lanlink.wire.WireHeader
 import com.lagradost.cloudstream3.lanlink.wire.WireMediaType
 import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteView
 import com.lagradost.cloudstream3.tvlink.cw.ContinueWatchingTvHook
+import com.lagradost.cloudstream3.tvlink.cw.CwResolvedPlayback
 import com.lagradost.cloudstream3.tvlink.handoff.HeaderCachePort
 import com.lagradost.cloudstream3.tvlink.handoff.HeaderCacheWriter
 import com.lagradost.cloudstream3.tvlink.handoff.PhoneResumePositionStore
@@ -37,8 +44,12 @@ import com.lagradost.cloudstream3.tvlink.TvLaunchHostKind
 import com.lagradost.cloudstream3.tvlink.TvLaunchHostPort
 import com.lagradost.cloudstream3.tvlink.TvLaunchHostSnapshot
 import com.lagradost.cloudstream3.tvlink.TvLaunchSession
+import com.lagradost.cloudstream3.tvlink.player.EpisodeNavUi
 import com.lagradost.cloudstream3.tvlink.player.PlayerBridgeController
+import com.lagradost.cloudstream3.tvlink.player.PlayerEpisodeTracker
 import com.lagradost.cloudstream3.tvlink.player.PlayerSnapshotBroadcaster
+import com.lagradost.cloudstream3.tvlink.player.TvEpisodeNavGate
+import com.lagradost.cloudstream3.tvlink.player.TvEpisodeNavTvHook
 import com.lagradost.cloudstream3.tvlink.player.TvLinkPlayerController
 import com.lagradost.cloudstream3.ui.player.CSPlayerEvent
 import com.lagradost.cloudstream3.ui.player.CurrentTracks
@@ -331,17 +342,42 @@ internal class SimTvPlayerBridge(
     private val clock: SimulationClock,
     private val tvName: String = "Living Room TV",
     private var defaultDurationMs: Long = 4L * 60L * 60L * 1000L,
-) : AutoCloseable {
+    private val autoplayEnabled: () -> Boolean = { true },
+) : AutoCloseable, TvEpisodeNavTvHook {
     private val lock = Any()
+    private var episodePort: TvLinkReceiverSessionPort? = null
+    private var episodeSenderSession: ReceiverSessionTransport? = null
+    private val episodeTracker = PlayerEpisodeTracker(
+        nowMs = { clock.nowMs },
+        autoplayEnabled = autoplayEnabled,
+        sendRequest = { request ->
+            episodeSenderSession?.let { session ->
+                try { session.isLive() && session.sendContinueWatchingRequest(request) } catch (_: Throwable) { false }
+            } ?: false
+        },
+        sendCancel = { cancel ->
+            episodeSenderSession?.let { session ->
+                try { if (session.isLive()) session.sendContinueWatchingCancel(cancel) } catch (_: Throwable) {}
+            }
+        },
+        launchStaged = { handoff, peer, done ->
+            val port = episodePort
+            if (port == null) done(false) else port.launchStagedEpisodeHandoff(handoff, peer, done)
+        },
+        nativePrevious = { synchronized(lock) { currentGenerator?.remoteNativePrev() } },
+        nativeNext = { synchronized(lock) { currentGenerator?.remoteNativeNext() } },
+    )
     private val controller = PlayerBridgeController(
         newId = { java.util.UUID.randomUUID().toString() },
         log = { TvLinkLog.log(it) },
         nowMs = { clock.nowMs },
+        episodeUi = { episodeTracker.ui.value },
     )
     private val broadcaster = PlayerSnapshotBroadcaster(log = { TvLinkLog.log(it) })
     private val scheduler = clock.newScheduler()
     private var attachedSource: com.lagradost.cloudstream3.tvlink.PlayerRemotePort? = null
     private var controllerSource: com.lagradost.cloudstream3.tvlink.PlayerRemotePort? = null
+    private var currentGenerator: GeneratorPlayer? = null
     private var samplingAlarm: TransportAlarm? = null
     private var afterActionAlarm: TransportAlarm? = null
     private var samplingScheduled = false
@@ -354,17 +390,42 @@ internal class SimTvPlayerBridge(
     var currentLinks: List<VideoLink> = emptyList()
         private set
 
+    val episodeUi: EpisodeNavUi get() = episodeTracker.ui.value
+    val episodeStaged: Boolean get() = episodeTracker.hasStagedHandoff()
+
+    fun attachEpisodePort(port: TvLinkReceiverSessionPort) {
+        episodePort = port
+        port.setEpisodeNavHook(this)
+    }
+
     private fun canSample(): Boolean =
         attachedSource != null && controllerSource === attachedSource && broadcaster.hasTargets()
 
+    private fun refreshEpisodeTracker(
+        source: com.lagradost.cloudstream3.tvlink.PlayerRemotePort? = attachedSource,
+        sourceAttached: Boolean = false,
+    ) {
+        val src = source ?: return
+        val info = src.remoteEpisodeInfo()
+        episodeTracker.onPlayerInfo(
+            info = if (sourceAttached) info.copy(sourceAttached = true) else info,
+            positionMs = src.remotePositionMs(),
+            durationMs = src.remoteDurationMs(),
+            playing = src.remoteIsPlaying(),
+        )
+    }
+
+    private fun shouldTick(): Boolean = canSample() || episodeTracker.needsTick()
+
     private fun scheduleSampling() {
-        if (closed || samplingScheduled || !canSample()) return
+        if (closed || samplingScheduled || !shouldTick()) return
         samplingScheduled = true
         samplingAlarm = scheduler.scheduleAt(clock.nowNanos() + 1_000_000_000L) {
             synchronized(lock) {
                 samplingScheduled = false
-                if (!closed && canSample()) {
-                    controller.sample()?.let(broadcaster::publish)
+                if (!closed && shouldTick()) {
+                    refreshEpisodeTracker()
+                    if (canSample()) controller.sample()?.let(broadcaster::publish)
                     scheduleSampling()
                 }
             }
@@ -380,26 +441,60 @@ internal class SimTvPlayerBridge(
     }
 
     private fun publishAfterAction() {
-        if (!canSample()) return
+        if (!canSample()) {
+            scheduleSampling()
+            return
+        }
+        refreshEpisodeTracker()
         controller.forceSnapshot()?.let(broadcaster::publish)
         afterActionAlarm?.cancel()
         afterActionAlarm = scheduler.scheduleAt(clock.nowNanos() + 100_000_000L) {
             synchronized(lock) {
-                if (!closed && canSample()) controller.sample()?.let(broadcaster::publish)
+                if (!closed && canSample()) {
+                    refreshEpisodeTracker()
+                    controller.sample()?.let(broadcaster::publish)
+                }
             }
         }
     }
 
     fun attachPlayer(episode: ResultEpisode, links: List<VideoLink>): SimTvPlayer = synchronized(lock) {
         val player = SimTvPlayer(clock, defaultDurationMs)
-        val generator = buildGeneratorPlayer(episode, links, player)
+        val generator = buildGeneratorPlayer(episode, links, player, phoneSent = true)
         val source = generator.remotePort
+        currentGenerator?.let { TvEpisodeNavGate.unregister(it) }
+        currentGenerator = generator
+        TvEpisodeNavGate.register(generator, episodeTracker) { synchronized(lock) { scheduleSampling() } }
         attachedSource = source
         controllerSource = null
         currentPlayer = player
         currentEpisode = episode
         currentLinks = links
         player.startAt(0L)
+        refreshEpisodeTracker(source, sourceAttached = true)
+        if (broadcaster.hasTargets()) {
+            controllerSource = source
+            controller.attach(source, tvName).let(broadcaster::publish)
+            scheduleSampling()
+        }
+        player
+    }
+
+    /** Native TV-extension playback player for tests; not a RemoteLinkGenerator. */
+    fun attachNativePlayer(episode: ResultEpisode, episodes: List<ResultEpisode>, index: Int): SimTvPlayer = synchronized(lock) {
+        val player = SimTvPlayer(clock, defaultDurationMs)
+        val generator = buildGeneratorPlayer(episode, emptyList(), player, phoneSent = false, allEpisodes = episodes, index = index)
+        val source = generator.remotePort
+        currentGenerator?.let { TvEpisodeNavGate.unregister(it) }
+        currentGenerator = generator
+        TvEpisodeNavGate.register(generator, episodeTracker) { synchronized(lock) { scheduleSampling() } }
+        attachedSource = source
+        controllerSource = null
+        currentPlayer = player
+        currentEpisode = episode
+        currentLinks = emptyList()
+        player.startAt(0L)
+        refreshEpisodeTracker(source, sourceAttached = true)
         if (broadcaster.hasTargets()) {
             controllerSource = source
             controller.attach(source, tvName).let(broadcaster::publish)
@@ -412,6 +507,9 @@ internal class SimTvPlayerBridge(
         episode: ResultEpisode,
         links: List<VideoLink>,
         fake: SimTvPlayer,
+        phoneSent: Boolean,
+        allEpisodes: List<ResultEpisode> = listOf(episode),
+        index: Int = 0,
     ): GeneratorPlayer {
         val generator = GeneratorPlayer()
         generator.player = fake
@@ -422,15 +520,36 @@ internal class SimTvPlayerBridge(
             loading = com.lagradost.cloudstream3.mvvm.Resource.Loading(),
             generatorState = GeneratorState(
                 meta = episode,
-                nextMeta = null,
-                allMeta = listOf(episode),
+                nextMeta = allEpisodes.getOrNull(index + 1),
+                allMeta = allEpisodes,
                 response = null,
-                index = 0,
+                index = index,
                 id = episode.id,
             ),
             instance = 1,
         )
         setField(PlayerGeneratorViewModel::class.java, vm, "state", state)
+        val vmGenerator: VideoGenerator<ResultEpisode> = if (phoneSent) {
+            RemoteLinkGenerator(
+                episodes = listOf(episode),
+                links = links.mapNotNull { it.first },
+            )
+        } else {
+            object : VideoGenerator<ResultEpisode>(allEpisodes) {
+                override val hasCache: Boolean = false
+                override val canSkipLoading: Boolean = false
+                override fun getId(index: Int): Int? = videos.getOrNull(index)?.id
+                override suspend fun generateLinks(
+                    clearCache: Boolean,
+                    sourceTypes: Set<com.lagradost.cloudstream3.utils.ExtractorLinkType>,
+                    callback: (Pair<com.lagradost.cloudstream3.utils.ExtractorLink?, com.lagradost.cloudstream3.ui.player.ExtractorUri?>) -> Unit,
+                    subtitleCallback: (SubtitleData) -> Unit,
+                    offset: Int,
+                    isCasting: Boolean,
+                ): Boolean = true
+            }
+        }
+        setField(PlayerGeneratorViewModel::class.java, vm, "generator", vmGenerator)
         setField(GeneratorPlayer::class.java, generator, "viewModel", vm)
         setField(GeneratorPlayer::class.java, generator, "currentSelectedLink", links.firstOrNull())
         return generator
@@ -455,7 +574,11 @@ internal class SimTvPlayerBridge(
         broadcaster.register(session) { snapshot -> session.sendPlayerSnapshot(snapshot) }
         synchronized(lock) {
             if (closed) return
+            if (episodeTracker.senderPeerId() == session.authenticatedPeerId) {
+                episodeSenderSession = session
+            }
             val source = attachedSource
+            refreshEpisodeTracker(source)
             val snapshot = when {
                 source == null -> {
                     val stale = controllerSource
@@ -478,7 +601,7 @@ internal class SimTvPlayerBridge(
     fun onSessionClosed(session: ReceiverSessionTransport) {
         broadcaster.unregister(session)
         synchronized(lock) {
-            if (!broadcaster.hasTargets()) stopSampling()
+            if (!shouldTick()) stopSampling() else scheduleSampling()
         }
     }
 
@@ -516,11 +639,83 @@ internal class SimTvPlayerBridge(
         }
     }
 
+    fun onEpisodeCommand(session: ReceiverSessionTransport, command: PlayerEpisodeCommand) {
+        synchronized(lock) {
+            if (closed) return
+            controller.refreshGeneration()?.let(broadcaster::publish)
+            val executed = controller.executeEpisodeCommand(
+                command = command,
+                authorized = { session.isLive() && session.authorizeControl() },
+                action = {
+                    episodeTracker.onCommand(command.action)
+                    true
+                },
+            )
+            if (executed) {
+                refreshEpisodeTracker()
+                publishAfterAction()
+            }
+        }
+    }
+
+    private fun publishEpisodeStateLocked() {
+        refreshEpisodeTracker()
+        if (canSample()) controller.forceSnapshot()?.let(broadcaster::publish)
+        scheduleSampling()
+    }
+
+    override fun onEpisodeHandoffLaunched(session: ReceiverSessionTransport, handoff: Handoff) {
+        synchronized(lock) {
+            episodeSenderSession = session
+            episodeTracker.onHandoffLaunched(session.authenticatedPeerId, handoff)
+            val src = attachedSource
+            if (src != null && src.remoteEpisodeInfo().isPhoneSent) {
+                publishEpisodeStateLocked()
+            } else {
+                scheduleSampling()
+            }
+        }
+    }
+
+    override fun onEpisodePrefetchedHandoff(session: ReceiverSessionTransport, handoff: Handoff): Boolean {
+        synchronized(lock) {
+            val staged = episodeTracker.onHandoffReceipt(session.authenticatedPeerId, handoff)
+            if (staged) publishEpisodeStateLocked()
+            return staged
+        }
+    }
+
+    override fun onEpisodeContinueWatchingResult(session: ReceiverSessionTransport, result: ContinueWatchingResult) {
+        synchronized(lock) {
+            episodeTracker.onContinueWatchingResult(session.authenticatedPeerId, result)
+            publishEpisodeStateLocked()
+        }
+    }
+
+    override fun onEpisodeProfileChanged(session: ReceiverSessionTransport, profile: ProfileSnapshot?) {
+        synchronized(lock) {
+            episodeTracker.onProfileChanged()
+            publishEpisodeStateLocked()
+        }
+    }
+
+    /** Fires the real upstream ended seam: GeneratorPlayer.nextEpisode() through H4 gate. */
+    fun signalEnded() {
+        synchronized(lock) {
+            currentGenerator?.remoteSignalPlaybackEnded()
+            refreshEpisodeTracker()
+            publishAfterAction()
+        }
+    }
+
     override fun close() {
         synchronized(lock) {
             if (closed) return
             closed = true
             stopSampling()
+            currentGenerator?.let { TvEpisodeNavGate.unregister(it) }
+            currentGenerator = null
+            episodeTracker.onPlayerClosed()
             attachedSource?.let { attachedSource = null; controllerSource = null }
             broadcaster.close()
             scheduler.close()
@@ -575,6 +770,7 @@ internal class TvLinkSimulationFixture(
     private val tvDeviceName: String = "Living Room TV",
     private val keepAliveEnabled: Boolean = true,
 ) : AutoCloseable {
+    var autoplayNextEnabled: Boolean = true
     val clock = SimulationClock()
     private val phoneDir = File(root, "phone-state").apply { mkdirs() }
     private val tvDir = File(root, "tv-state").apply { mkdirs() }
@@ -624,6 +820,9 @@ internal class TvLinkSimulationFixture(
     private val bindExecutor: ExecutorService = Executors.newFixedThreadPool(2)
     private val tvLaunchHost = SimTvLaunchHost { generator -> onTvNavigate(generator) }
     var continueWatchingHook: ContinueWatchingTvHook? = null
+    var cwHasExtension: (String) -> Boolean = { false }
+    var cwLoadResponse: suspend (String, String) -> LoadResponse? = { _, _ -> null }
+    var cwResolvePlayback: suspend (LoadResponse, ResultEpisode) -> CwResolvedPlayback? = { _, _ -> null }
 
     private var phoneBindingStore: ProfileBindingStore = ProfileBindingStore(phoneBindingDir)
     private var tvBindingStore: ProfileBindingStore = ProfileBindingStore(tvBindingDir)
@@ -649,6 +848,8 @@ internal class TvLinkSimulationFixture(
     val phoneView: PlayerRemoteView get() = phoneController.state.value
     val phonePlayerState: kotlinx.coroutines.flow.StateFlow<PlayerRemoteView> get() = phoneController.state
     val tvPlayer: SimTvPlayer? get() = tvBridge?.currentPlayer
+    val episodeUi: EpisodeNavUi get() = tvBridge?.episodeUi ?: EpisodeNavUi()
+    val episodeStaged: Boolean get() = tvBridge?.episodeStaged == true
     val tvPlatformPort: TvLinkReceiverSessionPort get() = requireNotNull(receiverPort)
     val tvLaunchNavigations: Long get() = tvLaunchHost.navigations.get()
     val phoneTarget: TvLinkPhoneTarget? get() = phoneRuntime.targets.value.firstOrNull()
@@ -706,7 +907,7 @@ internal class TvLinkSimulationFixture(
         tvBindingStore = ProfileBindingStore(tvBindingDir)
         val auth = receiverLiveAuthorization().also { it.authorizeMain() }
         receiverAuth = auth
-        val bridge = SimTvPlayerBridge(clock, tvDeviceName, tvPlayerDurationMs)
+        val bridge = SimTvPlayerBridge(clock, tvDeviceName, tvPlayerDurationMs) { autoplayNextEnabled }
         tvBridge = bridge
         val port = createProductionReceiverSessionPort(
             bindingStore = tvBindingStore,
@@ -742,8 +943,10 @@ internal class TvLinkSimulationFixture(
             onPlayerCommand = { session, command -> bridge.onCommand(session, command) },
             onPlayerOptionCommand = { session, command -> bridge.onOptionCommand(session, command) },
             onPlayerVolumeCommand = { session, command -> bridge.onVolumeCommand(session, command) },
+            onPlayerEpisodeCommand = { session, command -> bridge.onEpisodeCommand(session, command) },
             continueWatchingHook = continueWatchingHook,
         )
+        bridge.attachEpisodePort(port)
         receiverPort = port
         startTvRuntime(bindPort = tvPortNumber, reusePort = port, auth = auth)
     }
@@ -834,6 +1037,14 @@ internal class TvLinkSimulationFixture(
                     outgoing.sessionGeneration,
                 )
             },
+            sendEpisodeCommand = { outgoing ->
+                phoneRuntime.sendPlayerEpisodeCommand(
+                    outgoing.command,
+                    outgoing.peerId,
+                    outgoing.sessionToken,
+                    outgoing.sessionGeneration,
+                )
+            },
             log = { TvLinkLog.log(it) },
         )
         phoneController = controller
@@ -878,6 +1089,9 @@ internal class TvLinkSimulationFixture(
             ioDispatcher = Dispatchers.IO,
             phoneResumePositionStore = phoneResumeStore,
             playerObserver = controller,
+            cwHasExtension = { api -> cwHasExtension(api) },
+            cwLoadResponse = { api, url -> cwLoadResponse(api, url) },
+            cwResolvePlayback = { response, episode -> cwResolvePlayback(response, episode) },
         )
         phoneWiring = wiring
         controller.start()
@@ -901,6 +1115,7 @@ internal class TvLinkSimulationFixture(
         subtitles: List<SubtitleData> = emptyList(),
         operationId: String,
         autoApprove: Boolean = true,
+        siblings: List<ResultEpisode> = emptyList(),
     ): TvHandoffStatus {
         if (phoneCache.read(episode.parentId.toString()) == null) {
             seedHeader(
@@ -910,7 +1125,7 @@ internal class TvLinkSimulationFixture(
                 url = "https://media.example/watch?id=opaque%2F${episode.parentId}",
             )
         }
-        val request = SendToTvRequest(episode, links, subtitles, operationId)
+        val request = SendToTvRequest(episode, links, subtitles, operationId, siblings = siblings)
         phoneScope.launch { phoneWiring.backend.send(tvDeviceId, request) }
         val deadline = System.nanoTime() + 8_000_000_000L
         while (true) {
@@ -944,8 +1159,9 @@ internal class TvLinkSimulationFixture(
         links: List<ExtractorLink>,
         subtitles: List<SubtitleData> = emptyList(),
         operationId: String,
+        siblings: List<ResultEpisode> = emptyList(),
     ): TvHandoffStatus {
-        val status = sendToTv(episode, links, subtitles, operationId)
+        val status = sendToTv(episode, links, subtitles, operationId, siblings = siblings)
         awaitPhoneView(6_000L) { it.visible && it.active && it.playing && it.title != null }
         return status
     }
@@ -1031,6 +1247,18 @@ internal class TvLinkSimulationFixture(
 
     fun sendPhoneAction(action: com.lagradost.cloudstream3.lanlink.wire.PlayerAction, arg: Long? = null) {
         phoneController.send(action, arg)
+    }
+
+    fun sendPhoneEpisode(action: com.lagradost.cloudstream3.lanlink.wire.PlayerEpisodeAction) {
+        phoneController.sendEpisode(action)
+    }
+
+    fun signalTvEnded() {
+        requireNotNull(tvBridge).signalEnded()
+    }
+
+    fun attachNativePlayback(episode: ResultEpisode, episodes: List<ResultEpisode>, index: Int) {
+        requireNotNull(tvBridge).attachNativePlayer(episode, episodes, index)
     }
 
     private suspend fun waitUntil(timeoutMs: Long, predicate: () -> Boolean) {

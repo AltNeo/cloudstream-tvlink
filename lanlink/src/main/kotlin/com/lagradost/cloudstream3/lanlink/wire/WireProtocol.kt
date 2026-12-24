@@ -151,6 +151,10 @@ object WireCodec {
             decodeBody(PlayerVolumeCommand.serializer(), body, "PlayerVolumeCommand")
                 .also(PlayerRemoteValidation::validateVolumeCommand)
         },
+        "PlayerEpisodeCommand" to { body ->
+            decodeBody(PlayerEpisodeCommand.serializer(), body, "PlayerEpisodeCommand")
+                .also(PlayerRemoteValidation::validateEpisodeCommand)
+        },
         "ContinueWatchingRequest" to { body ->
             decodeBody(ContinueWatchingRequest.serializer(), body, "ContinueWatchingRequest")
                 .also(ContinueWatchingValidation::validateRequest)
@@ -312,6 +316,11 @@ object WireCodec {
         return envelope("PlayerVolumeCommand", sequence, PlayerVolumeCommand.serializer(), value)
     }
 
+    fun playerEpisodeCommandEnvelope(value: PlayerEpisodeCommand, sequence: Long): WireEnvelope {
+        PlayerRemoteValidation.validateEpisodeCommand(value)
+        return envelope("PlayerEpisodeCommand", sequence, PlayerEpisodeCommand.serializer(), value)
+    }
+
     fun continueWatchingRequestEnvelope(value: ContinueWatchingRequest, sequence: Long): WireEnvelope {
         ContinueWatchingValidation.validateRequest(value)
         return envelope("ContinueWatchingRequest", sequence, ContinueWatchingRequest.serializer(), value)
@@ -400,7 +409,7 @@ object WireCodec {
         val bodyLimit = when (envelope.t) {
             "Handoff" -> HandoffLimits.MAX_HANDOFF_BODY_UTF8_BYTES
             "PlayerSnapshot" -> PlayerRemoteLimits.MAX_SNAPSHOT_BODY_UTF8_BYTES
-            "PlayerCommand", "PlayerOptionCommand", "PlayerVolumeCommand" ->
+            "PlayerCommand", "PlayerOptionCommand", "PlayerVolumeCommand", "PlayerEpisodeCommand" ->
                 PlayerRemoteLimits.MAX_COMMAND_BODY_UTF8_BYTES
             "ContinueWatchingRequest" -> ContinueWatchingLimits.MAX_REQUEST_BODY_UTF8_BYTES
             "ContinueWatchingCancel", "ContinueWatchingResult" -> ContinueWatchingLimits.MAX_CONTROL_BODY_UTF8_BYTES

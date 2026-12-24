@@ -45,6 +45,8 @@ internal class SendToTvRequest(
     val correlationId: String? = null,
     /** Optional transient header metadata for CW resolution (never written to phone disk cache). */
     val headerOverride: DownloadObjects.DownloadHeaderCached? = null,
+    /** Bounded adjacent episode metadata (previous/next) for TV previous/next labels. */
+    val siblings: List<ResultEpisode> = emptyList(),
 ) {
     override fun toString(): String = "SendToTvRequest(links=${links.size}, subs=${subtitles.size})"
 }
@@ -267,7 +269,7 @@ internal class SendToTvController(
         val offered = mutable.value.status as? TvHandoffStatus.CantPlay
         if (offered == null || offered.failure != HandoffFailure.CONNECT_FAILED || !mutable.value.retryable) return
         val target = backend.targets.value.firstOrNull { it.peerId == peer && it.paired }
-        val fresh = SendToTvRequest(old.episode, old.links, old.subtitles)
+        val fresh = SendToTvRequest(old.episode, old.links, old.subtitles, siblings = old.siblings)
         invalidate()
         mutable.value = HandoffUiState()
         currentOp = fresh.operationId
@@ -410,6 +412,6 @@ internal class SendToTvAction(private val controller: SendToTvController) : Vide
         result: LinkLoadingResult,
         index: Int?,
     ) {
-        controller.begin(SendToTvRequest(video, result.links, result.subs))
+        controller.begin(SendToTvRequest(video, result.links, result.subs, siblings = result.siblings))
     }
 }

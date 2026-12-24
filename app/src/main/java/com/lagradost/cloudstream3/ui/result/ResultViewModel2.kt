@@ -399,7 +399,8 @@ data class ResumeWatchingStatus(
 data class LinkLoadingResult(
     val links: List<ExtractorLink>,
     val subs: List<SubtitleData>,
-    val syncData: HashMap<String, String>
+    val syncData: HashMap<String, String>,
+    val siblings: List<ResultEpisode> = emptyList(),
 )
 
 sealed class SelectPopup {
@@ -1311,7 +1312,8 @@ class ResultViewModel2 : ViewModel() {
         return LinkLoadingResult(
             sortUrls(links),
             sortSubs(subs),
-            HashMap(currentResponse?.syncData ?: emptyMap())
+            HashMap(currentResponse?.syncData ?: emptyMap()),
+            com.lagradost.cloudstream3.tvlink.player.tvLinkEpisodeSiblings(currentEpisodes, currentIndex, result),
         )
     }
 

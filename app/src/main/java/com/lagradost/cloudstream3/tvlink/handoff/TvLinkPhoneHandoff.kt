@@ -235,7 +235,7 @@ internal class TvLinkPhoneHandoff(
         } else {
             request.episode
         }
-        val mapped = WireMapper.map(cached, episode, request.links, capabilities, request.subtitles)
+        val mapped = WireMapper.map(cached, episode, request.links, capabilities, request.subtitles, siblings = request.siblings)
         mappedResult(mapped)
         if (mapped.links.isEmpty()) {
             val reason = if (mapped.droppedRules.isNotEmpty()) {
@@ -554,7 +554,7 @@ internal class TvLinkPhoneHandoff(
                         profile = effect.profileRef,
                         header = mapped.header,
                         episode = mapped.episode,
-                        siblings = null,
+                        siblings = mapped.siblings.takeIf { it.isNotEmpty() },
                         links = mapped.links,
                         subs = mapped.subs,
                         preferredLink = mapped.preferredLink,

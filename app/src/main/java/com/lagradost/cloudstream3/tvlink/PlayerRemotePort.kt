@@ -15,6 +15,7 @@ import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
 import com.lagradost.cloudstream3.lanlink.wire.PlayerVolumeCommand
 import com.lagradost.cloudstream3.tvlink.player.PlayerArtwork
 import com.lagradost.cloudstream3.tvlink.player.PlayerArtworkExecutor
+import com.lagradost.cloudstream3.tvlink.player.EpisodeNeighborInfo
 import com.lagradost.cloudstream3.tvlink.player.PlayerAudioLabel
 import com.lagradost.cloudstream3.tvlink.player.PlayerOptionKeys
 import com.lagradost.cloudstream3.tvlink.player.PlayerQualityTruth
@@ -126,6 +127,21 @@ internal class PlayerRemotePort(
     }
 
     override fun posterMetadata(): PlayerArtwork.Metadata? = fragment?.remotePoster()
+
+    internal fun remoteEpisodeInfo(): EpisodeNeighborInfo =
+        try { fragment?.remoteEpisodeNav() ?: EpisodeNeighborInfo() } catch (_: Throwable) { EpisodeNeighborInfo() }
+
+    internal fun remoteNativePrev() {
+        try { fragment?.remoteNativePrev() } catch (_: Throwable) {}
+    }
+
+    internal fun remoteNativeNext() {
+        try { fragment?.remoteNativeNext() } catch (_: Throwable) {}
+    }
+
+    internal fun remotePositionMs(): Long = positionOf { fragment?.player?.getPosition() }
+    internal fun remoteDurationMs(): Long = positionOf { fragment?.player?.getDuration() }
+    internal fun remoteIsPlaying(): Boolean = try { fragment?.player?.getIsPlaying() == true } catch (_: Throwable) { false }
 
     override fun buildSnapshot(playerGen: String, seq: Long, tvName: String): PlayerSnapshot {
         val f = fragment

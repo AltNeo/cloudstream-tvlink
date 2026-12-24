@@ -1,10 +1,15 @@
 package com.lagradost.cloudstream3.tvlink
 
+import com.lagradost.cloudstream3.Episode
+import com.lagradost.cloudstream3.TvSeriesLoadResponse
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.lanlink.wire.PlayerAction
+import com.lagradost.cloudstream3.lanlink.wire.PlayerEpisodeAction
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.ui.result.VideoWatchState
+import com.lagradost.cloudstream3.ui.result.getId
+import com.lagradost.cloudstream3.tvlink.cw.CwResolvedPlayback
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import java.io.File
@@ -14,6 +19,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -268,6 +274,193 @@ class TvLinkSimulationTest {
                 initialToken,
                 fixture.phoneTarget?.sessionToken,
             )
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Suppress("DEPRECATION_ERROR", "DEPRECATION")
+    private fun cwSeriesResponse(): TvSeriesLoadResponse = TvSeriesLoadResponse(
+        name = "Placeholder Show — 日本語",
+        url = "https://media.example/watch?opaque=1",
+        apiName = "PlaceholderProvider",
+        type = TvType.TvSeries,
+        episodes = listOf(
+            Episode(data = "episode-1-data", name = "Episode 1", season = 1, episode = 1),
+            Episode(data = "episode-2-data", name = "Episode 2", season = 1, episode = 2),
+            Episode(data = "episode-3-data", name = "Episode 3", season = 1, episode = 3),
+            Episode(data = "episode-4-data", name = "Episode 4", season = 1, episode = 4),
+        ),
+        posterUrl = "https://media.example/poster.jpg",
+    )
+
+    private fun cwEpisode(
+        response: TvSeriesLoadResponse,
+        season: Int,
+        episode: Int,
+        index: Int,
+    ): ResultEpisode {
+        val mainId = response.getId()
+        return ResultEpisode(
+            headerName = response.name,
+            name = "Episode $episode",
+            poster = response.posterUrl,
+            episode = episode,
+            seasonIndex = season,
+            season = season,
+            data = "episode-$episode-data",
+            apiName = response.apiName,
+            id = mainId + season * 100_000 + episode + 1,
+            index = index,
+            position = 0L,
+            duration = 0L,
+            score = null,
+            description = null,
+            isFiller = null,
+            tvType = TvType.TvSeries,
+            parentId = mainId,
+            videoWatchState = VideoWatchState.None,
+        )
+    }
+
+    private fun installFakeCwProvider(fixture: TvLinkSimulationFixture, response: TvSeriesLoadResponse) {
+        fixture.cwHasExtension = { apiName -> apiName == response.apiName }
+        fixture.cwLoadResponse = { _, _ -> response }
+        fixture.cwResolvePlayback = { _, _ -> CwResolvedPlayback(listOf(link()), emptyList()) }
+    }
+
+    @Test
+    fun phone_sent_episode_prefetches_at_90s_counts_down_and_launches_next() = runBlocking {
+        val response = cwSeriesResponse()
+        val fixture = TvLinkSimulationFixture(folder.newFolder(), tvPlayerDurationMs = 300_000L)
+        try {
+            installFakeCwProvider(fixture, response)
+            fixture.seedHeader(
+                headerId = response.getId(),
+                url = response.url,
+                name = response.name,
+                type = com.lagradost.cloudstream3.lanlink.wire.WireMediaType.TvSeries,
+            )
+            fixture.start()
+            val ep2 = cwEpisode(response, 1, 2, index = 1)
+            val prev = cwEpisode(response, 1, 1, index = 0)
+            val next = cwEpisode(response, 1, 3, index = 2)
+            fixture.sendAndAwaitPlaying(
+                episode = ep2,
+                links = listOf(link()),
+                operationId = "op-prefetch",
+                siblings = listOf(prev, next),
+            )
+            fixture.awaitPhoneView(5_000L) { it.hasNext && it.nextTitle == "S1:E3" && it.hasPrev }
+            assertEquals(1L, fixture.tvLaunchNavigations)
+
+            advancePlayback(fixture, 210_000L, stepMs = 15_000L)
+            // Let the real phone resolver receive the CW request and send the staged handoff.
+            val stagedDeadline = System.nanoTime() + 3_000_000_000L
+            while (!fixture.episodeStaged && System.nanoTime() < stagedDeadline) delay(10)
+            assertTrue("next episode must be prefetched before the countdown", fixture.episodeStaged)
+            fixture.signalTvEnded()
+            fixture.awaitPhoneView(5_000L) { it.countdownSeconds != null }
+            assertTrue("countdown should be 10 at end: ${fixture.episodeUi}", fixture.episodeUi.countdownSeconds in 1..10)
+            advancePlayback(fixture, 10_500L, stepMs = 1_000L)
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (fixture.tvLaunchNavigations < 2L && System.nanoTime() < deadline) delay(20)
+            assertEquals("prefetched next episode must launch after countdown", 2L, fixture.tvLaunchNavigations)
+            fixture.awaitPhoneView(5_000L) { it.episodeLabel == "S1 E3" && it.hasNext }
+            assertEquals("S1 E3", fixture.phoneView.episodeLabel)
+            assertEquals("S1:E4", fixture.phoneView.nextTitle)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun received_next_episode_survives_link_drop_and_launches_at_countdown_end() = runBlocking {
+        val response = cwSeriesResponse()
+        val fixture = TvLinkSimulationFixture(folder.newFolder(), tvPlayerDurationMs = 300_000L)
+        try {
+            installFakeCwProvider(fixture, response)
+            fixture.seedHeader(
+                headerId = response.getId(),
+                url = response.url,
+                name = response.name,
+                type = com.lagradost.cloudstream3.lanlink.wire.WireMediaType.TvSeries,
+            )
+            fixture.start()
+            val ep2 = cwEpisode(response, 1, 2, index = 1)
+            fixture.sendAndAwaitPlaying(
+                episode = ep2,
+                links = listOf(link()),
+                operationId = "op-link-drop-next",
+                siblings = listOf(cwEpisode(response, 1, 1, index = 0), cwEpisode(response, 1, 3, index = 2)),
+            )
+            advancePlayback(fixture, 210_000L)
+            val stagedDeadline = System.nanoTime() + 3_000_000_000L
+            while (!fixture.episodeStaged && System.nanoTime() < stagedDeadline) delay(10)
+            assertTrue("staged handoff must arrive before link loss", fixture.episodeStaged)
+            fixture.takeLinkDown()
+            fixture.signalTvEnded()
+            fixture.awaitPhoneView(2_000L) { true }
+            assertTrue(fixture.episodeUi.countdownSeconds != null)
+            advancePlayback(fixture, 10_500L, stepMs = 1_000L)
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (fixture.tvLaunchNavigations < 2L && System.nanoTime() < deadline) delay(20)
+            assertEquals("received next episode must still launch after link loss", 2L, fixture.tvLaunchNavigations)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun unknown_duration_asks_at_real_end_and_still_counts_down() = runBlocking {
+        val response = cwSeriesResponse()
+        val fixture = TvLinkSimulationFixture(folder.newFolder(), tvPlayerDurationMs = 0L)
+        try {
+            installFakeCwProvider(fixture, response)
+            fixture.seedHeader(
+                headerId = response.getId(),
+                url = response.url,
+                name = response.name,
+                type = com.lagradost.cloudstream3.lanlink.wire.WireMediaType.TvSeries,
+            )
+            fixture.start()
+            val ep2 = cwEpisode(response, 1, 2, index = 1)
+            fixture.sendAndAwaitPlaying(
+                episode = ep2,
+                links = listOf(link()),
+                operationId = "op-unknown-duration",
+                siblings = listOf(cwEpisode(response, 1, 1, index = 0), cwEpisode(response, 1, 3, index = 2)),
+            )
+            advancePlayback(fixture, 30_000L)
+            delay(100)
+            assertEquals("no prefetch without duration", null, fixture.episodeUi.countdownSeconds)
+            fixture.signalTvEnded()
+            fixture.awaitPhoneView(3_000L) { it.countdownSeconds != null }
+            advancePlayback(fixture, 10_500L, stepMs = 1_000L)
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (fixture.tvLaunchNavigations < 2L && System.nanoTime() < deadline) delay(20)
+            assertEquals(2L, fixture.tvLaunchNavigations)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun tv_native_playback_exposes_neighbors_without_phone_sent_countdown() = runBlocking {
+        val fixture = TvLinkSimulationFixture(folder.newFolder())
+        try {
+            fixture.start()
+            val ep1 = episode(id = -1011, episodeNumber = 1)
+            val ep2 = episode(id = -1012, episodeNumber = 2)
+            val ep3 = episode(id = -1013, episodeNumber = 3)
+            fixture.attachNativePlayback(ep2, listOf(ep1, ep2, ep3), index = 1)
+            val view = fixture.awaitPhoneView(5_000L) {
+                it.visible && it.active && it.hasPrev && it.hasNext && it.nextTitle == "E3"
+            }
+            assertEquals("E3", view.nextTitle)
+            assertNull(view.countdownSeconds)
+            assertNull(view.findingTitle)
+            assertNull(view.episodeNotice)
         } finally {
             fixture.close()
         }

@@ -117,7 +117,7 @@ internal class TvLinkPlayChoiceCoordinator(
                                         fallbackPhone()
                                         return@resolve
                                     }
-                                    val request = SendToTvRequest(episode, links.links, links.subs)
+                                    val request = SendToTvRequest(episode, links.links, links.subs, siblings = links.siblings)
                                     if (!sendToPeer(selectedPeer, request)) fallbackPhone()
                                 } catch (error: Throwable) {
                                     log("play-choice-resolve", error)

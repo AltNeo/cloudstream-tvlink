@@ -1,6 +1,7 @@
 package com.lagradost.cloudstream3.tvlink.player
 
 import com.lagradost.cloudstream3.lanlink.remote.OutgoingPlayerCommand
+import com.lagradost.cloudstream3.lanlink.remote.OutgoingPlayerEpisodeCommand
 import com.lagradost.cloudstream3.lanlink.remote.OutgoingPlayerOptionCommand
 import com.lagradost.cloudstream3.lanlink.remote.OutgoingPlayerVolumeCommand
 import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteConfirmation
@@ -8,6 +9,7 @@ import com.lagradost.cloudstream3.lanlink.remote.PhonePlayerRemote
 import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteSession
 import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteView
 import com.lagradost.cloudstream3.lanlink.wire.PlayerAction
+import com.lagradost.cloudstream3.lanlink.wire.PlayerEpisodeAction
 import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionGroup
 import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
 import com.lagradost.cloudstream3.tvlink.TvLinkPhoneTarget
@@ -47,13 +49,26 @@ internal class TvLinkPlayerController(
     private val sendCommand: suspend (OutgoingPlayerCommand) -> Boolean,
     private val sendOptionCommand: suspend (OutgoingPlayerOptionCommand) -> Boolean = { false },
     private val sendVolumeCommand: suspend (OutgoingPlayerVolumeCommand) -> Boolean = { false },
+    private val sendEpisodeCommand: suspend (OutgoingPlayerEpisodeCommand) -> Boolean = { false },
     private val log: (String) -> Unit = {},
 ) : PhonePlayerObserver {
     private val lock = Any()
     private val model = PhonePlayerRemote(newId)
     val state: StateFlow<PlayerRemoteView> = stateSink
+    private val episodeNavVersionFlow = MutableStateFlow(0)
+    /** Stable API for lock-screen/notification Previous/Next rendering (1C). */
+    val episodeNavVersion: StateFlow<Int> = episodeNavVersionFlow
+    /** 1C TvLinkEpisodeNav-compatible version flow. */
+    val version: StateFlow<Int> get() = episodeNavVersionFlow
+    private var lastHasPrev = false
+    private var lastHasNext = false
     private var ticker: Job? = null
     private var started = false
+
+    fun hasPrevious(): Boolean = state.value.hasPrev
+    fun hasNext(): Boolean = state.value.hasNext
+    fun previous() = sendEpisode(PlayerEpisodeAction.previous)
+    fun next() = sendEpisode(PlayerEpisodeAction.next)
 
     fun start() {
         synchronized(lock) {
@@ -149,6 +164,25 @@ internal class TvLinkPlayerController(
         }
     }
 
+    fun sendEpisode(action: PlayerEpisodeAction) {
+        val outgoing = synchronized(lock) {
+            val next = model.issueEpisodeCommand(action, nowMs()) ?: return
+            publishLocked()
+            updateTickerLocked()
+            next
+        }
+        scope.launch {
+            val ok = try {
+                sendEpisodeCommand(outgoing)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
+                false
+            }
+            if (!ok) log("player-episode action=${action.name} send=failed")
+        }
+    }
+
     fun setVolume(level: Int) {
         val outgoing = synchronized(lock) {
             val next = model.issueVolumeCommand(level, nowMs()) ?: return
@@ -197,7 +231,13 @@ internal class TvLinkPlayerController(
     }
 
     private fun publishLocked() {
-        stateSink.value = model.view
+        val next = model.view
+        stateSink.value = next
+        if (next.hasPrev != lastHasPrev || next.hasNext != lastHasNext) {
+            lastHasPrev = next.hasPrev
+            lastHasNext = next.hasNext
+            episodeNavVersionFlow.value += 1
+        }
     }
 
     private companion object {

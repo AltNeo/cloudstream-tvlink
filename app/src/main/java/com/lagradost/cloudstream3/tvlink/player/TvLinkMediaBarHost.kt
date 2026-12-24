@@ -83,6 +83,7 @@ import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteView
 import com.lagradost.cloudstream3.lanlink.wire.PlayerAction
+import com.lagradost.cloudstream3.lanlink.wire.PlayerEpisodeAction
 import com.lagradost.cloudstream3.lanlink.wire.PlayerOption
 import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionGroup
 import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteLimits
@@ -122,6 +123,10 @@ internal object PlayerMediaText {
     const val NO_OPTIONS = "No options available"
     const val MORE = "More"
     const val CLOSE = "Close"
+    const val PREVIOUS = "Previous"
+    const val NEXT = "Next"
+    const val PLAY_NOW = "Play now"
+    const val CANCEL = "Cancel"
 
     fun status(view: PlayerRemoteView): String {
         val tv = view.tvName.ifBlank { "TV" }
@@ -168,6 +173,19 @@ internal object PlayerMediaText {
 
     fun optionLabel(option: PlayerOption, selected: Boolean): String =
         if (selected) "✓ ${option.label}" else option.label
+
+    fun canEpisodeAction(view: PlayerRemoteView): Boolean =
+        view.visible && view.active && !view.reconnecting && !view.pending
+
+    fun episodeNavLine(view: PlayerRemoteView): String? = when {
+        !view.episodeNotice.isNullOrBlank() -> view.episodeNotice
+        !view.findingTitle.isNullOrBlank() -> view.findingTitle
+        view.countdownSeconds != null -> {
+            val title = view.nextTitle?.takeIf { it.isNotBlank() } ?: "next episode"
+            "Next: $title in ${view.countdownSeconds}"
+        }
+        else -> null
+    }
 
     fun seekTargetBy(view: PlayerRemoteView, deltaMs: Long): Long? {
         val max = when {
@@ -306,6 +324,7 @@ internal fun TvLinkMediaBar(
     view: PlayerRemoteView,
     artwork: ImageBitmap?,
     onTogglePlayPause: () -> Unit,
+    onEpisodeAction: (PlayerEpisodeAction) -> Unit,
     onOpenRemote: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -356,6 +375,15 @@ internal fun TvLinkMediaBar(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    PlayerMediaText.episodeNavLine(view)?.let { line ->
+                        Text(
+                            text = line,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 if (view.canPlayPause) {
                     val toggleLabel = if (view.playing) PlayerMediaText.PAUSE else PlayerMediaText.PLAY
@@ -392,6 +420,26 @@ internal fun TvLinkMediaBar(
                 color = MaterialTheme.colorScheme.primary,
                 trackColor = MaterialTheme.colorScheme.surface,
             )
+            if (view.countdownSeconds != null && view.episodeNotice == null && view.findingTitle == null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedButton(
+                        onClick = { onEpisodeAction(PlayerEpisodeAction.cancel) },
+                        enabled = PlayerMediaText.canEpisodeAction(view),
+                        modifier = Modifier.heightIn(min = 40.dp),
+                    ) { Text(PlayerMediaText.CANCEL) }
+                    Button(
+                        onClick = { onEpisodeAction(PlayerEpisodeAction.playNow) },
+                        enabled = PlayerMediaText.canEpisodeAction(view),
+                        modifier = Modifier.heightIn(min = 40.dp),
+                    ) { Text(PlayerMediaText.PLAY_NOW) }
+                }
+            }
         }
     }
 }
@@ -407,6 +455,7 @@ internal fun TvLinkPlayerSheet(
     onSeekBy: (Long) -> Unit,
     onSetVolume: (Int) -> Unit,
     onSelectOption: (PlayerOptionGroup, Long) -> Unit,
+    onEpisodeAction: (PlayerEpisodeAction) -> Unit,
 ) {
     Dialog(
         onDismissRequest = onDismiss,
@@ -563,6 +612,11 @@ internal fun TvLinkPlayerSheet(
                         }
                     }
 
+                    EpisodeActionSection(
+                        view = view,
+                        onEpisodeAction = onEpisodeAction,
+                    )
+
                     VolumeSection(
                         view = view,
                         onSetVolume = onSetVolume,
@@ -592,6 +646,68 @@ internal fun TvLinkPlayerSheet(
                         view = view,
                         onSelectOption = onSelectOption,
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EpisodeActionSection(
+    view: PlayerRemoteView,
+    onEpisodeAction: (PlayerEpisodeAction) -> Unit,
+) {
+    val enabled = PlayerMediaText.canEpisodeAction(view)
+    val line = PlayerMediaText.episodeNavLine(view)
+    if (!view.hasPrev && !view.hasNext && line == null) return
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        line?.let { text ->
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (view.episodeNotice != null) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.primary
+                },
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
+        if (view.countdownSeconds != null && view.episodeNotice == null && view.findingTitle == null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            ) {
+                OutlinedButton(
+                    onClick = { onEpisodeAction(PlayerEpisodeAction.cancel) },
+                    enabled = enabled,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text(PlayerMediaText.CANCEL) }
+                Button(
+                    onClick = { onEpisodeAction(PlayerEpisodeAction.playNow) },
+                    enabled = enabled,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text(PlayerMediaText.PLAY_NOW) }
+            }
+        }
+        if (view.hasPrev || view.hasNext) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (view.hasPrev) {
+                    OutlinedButton(
+                        onClick = { onEpisodeAction(PlayerEpisodeAction.previous) },
+                        enabled = enabled && view.pendingEpisodeAction == null,
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                    ) { Text(PlayerMediaText.PREVIOUS) }
+                }
+                if (view.hasNext) {
+                    OutlinedButton(
+                        onClick = { onEpisodeAction(PlayerEpisodeAction.next) },
+                        enabled = enabled && view.pendingEpisodeAction == null,
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                    ) { Text(PlayerMediaText.NEXT) }
                 }
             }
         }
@@ -1186,6 +1302,7 @@ private fun PhoneBarContent(
                 val action = if (playerView.playing) PlayerAction.pause else PlayerAction.play
                 TvLink.sendPhonePlayerAction(action)
             },
+            onEpisodeAction = { action -> TvLink.sendPhonePlayerEpisode(action) },
             onOpenRemote = { sheetOpen = true },
         )
     }
@@ -1237,6 +1354,7 @@ private fun PhoneBarContent(
             onSelectOption = { group, optionId ->
                 TvLink.sendPhonePlayerOption(group, optionId)
             },
+            onEpisodeAction = { action -> TvLink.sendPhonePlayerEpisode(action) },
         )
     }
 }

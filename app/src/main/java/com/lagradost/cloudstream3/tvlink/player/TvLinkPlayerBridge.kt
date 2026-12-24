@@ -2,13 +2,22 @@ package com.lagradost.cloudstream3.tvlink.player
 
 import android.os.Build
 import android.os.Bundle
+import androidx.preference.PreferenceManager
 import android.os.Handler
 import android.os.Looper
 import android.view.View
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.FragmentManager
+import com.lagradost.cloudstream3.CloudStreamApp
+import com.lagradost.cloudstream3.R
+import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingCancel
+import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingRequest
+import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingResult
+import com.lagradost.cloudstream3.lanlink.wire.Handoff
 import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerEpisodeAction
+import com.lagradost.cloudstream3.lanlink.wire.PlayerEpisodeCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteLimits
 import com.lagradost.cloudstream3.lanlink.wire.PlayerVolumeCommand
@@ -16,6 +25,8 @@ import com.lagradost.cloudstream3.tvlink.PlayerRemotePort
 import com.lagradost.cloudstream3.tvlink.ReceiverSessionTransport
 import com.lagradost.cloudstream3.tvlink.TvLinkDeviceName
 import com.lagradost.cloudstream3.tvlink.TvLinkLog
+import com.lagradost.cloudstream3.tvlink.TvLinkReceiverSessionPort
+import com.lagradost.cloudstream3.tvlink.handoff.ProfileSnapshot
 import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import java.util.UUID
 import java.util.WeakHashMap
@@ -45,22 +56,81 @@ internal fun shouldSchedulePlayerSampling(
     liveTargets: Boolean,
 ): Boolean = playerAttached && controllerAttached && liveTargets
 
-internal object TvLinkPlayerBridge {
+internal object TvLinkPlayerBridge : TvEpisodeNavTvHook {
     private const val SAMPLE_INTERVAL_MS = 1_000L
     private const val ACTION_RESAMPLE_MS = 100L
     private const val MAX_REPORTED_MS = 3_600_000L
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val hosts = WeakHashMap<FragmentActivity, FragmentManager.FragmentLifecycleCallbacks>()
+    private var episodePort: TvLinkReceiverSessionPort? = null
+    @Volatile private var episodeSenderSession: ReceiverSessionTransport? = null
+    private val episodeTracker = PlayerEpisodeTracker(
+        nowMs = ::nowMonotonic,
+        autoplayEnabled = ::autoplayNextEnabled,
+        sendRequest = { request -> episodeSenderSession?.let { session ->
+            try { session.isLive() && session.sendContinueWatchingRequest(request) } catch (_: Throwable) { false }
+        } ?: false },
+        sendCancel = { cancel ->
+            episodeSenderSession?.let { session ->
+                try { if (session.isLive()) session.sendContinueWatchingCancel(cancel) } catch (_: Throwable) {}
+            }
+        },
+        launchStaged = { handoff, peer, done ->
+            val port = episodePort
+            if (port == null) done(false) else port.launchStagedEpisodeHandoff(handoff, peer, done)
+        },
+        nativePrevious = { onMain { attachedSource?.remoteNativePrev() } },
+        nativeNext = { onMain { attachedSource?.remoteNativeNext() } },
+    )
     private val controller = PlayerBridgeController(
         newId = { UUID.randomUUID().toString() },
         log = { TvLinkLog.log(it) },
+        episodeUi = { episodeTracker.ui.value },
     )
     private val broadcaster = PlayerSnapshotBroadcaster(log = { TvLinkLog.log(it) })
 
     private var attachedSource: PlayerRemotePort? = null
     private var controllerSource: PlayerRemotePort? = null
+    private var attachedFragment: GeneratorPlayer? = null
     private var periodicScheduled = false
+
+    private fun localEpisodeAction(action: PlayerEpisodeAction) {
+        onMain {
+            if (controllerSource != attachedSource) return@onMain
+            episodeTracker.onCommand(action)
+            publishEpisodeState()
+        }
+    }
+
+    fun attachEpisodePort(port: TvLinkReceiverSessionPort) {
+        episodePort = port
+        port.setEpisodeNavHook(this)
+    }
+
+    internal fun episodeUi() = episodeTracker.ui
+
+    private fun refreshEpisodeTracker(
+        source: PlayerRemotePort? = attachedSource,
+        sourceAttached: Boolean = false,
+    ) {
+        val src = source ?: return
+        val info = src.remoteEpisodeInfo()
+        episodeTracker.onPlayerInfo(
+            info = if (sourceAttached) info.copy(sourceAttached = true) else info,
+            positionMs = src.remotePositionMs(),
+            durationMs = src.remoteDurationMs(),
+            playing = src.remoteIsPlaying(),
+        )
+    }
+
+    private fun publishEpisodeState() {
+        onMain {
+            refreshEpisodeTracker()
+            if (canSample()) controller.forceSnapshot()?.let(broadcaster::publish)
+            schedulePeriodic()
+        }
+    }
 
     private fun canSample(): Boolean = shouldSchedulePlayerSampling(
         playerAttached = attachedSource != null,
@@ -68,8 +138,10 @@ internal object TvLinkPlayerBridge {
         liveTargets = broadcaster.hasTargets(),
     )
 
+    private fun shouldTick(): Boolean = canSample() || episodeTracker.needsTick()
+
     private fun schedulePeriodic() {
-        if (periodicScheduled || !canSample()) return
+        if (periodicScheduled || !shouldTick()) return
         periodicScheduled = true
         mainHandler.postDelayed(periodic, SAMPLE_INTERVAL_MS)
     }
@@ -83,14 +155,16 @@ internal object TvLinkPlayerBridge {
     private val periodic = object : Runnable {
         override fun run() {
             periodicScheduled = false
-            if (!canSample()) return
-            controller.sample()?.let(broadcaster::publish)
+            if (!shouldTick()) return
+            refreshEpisodeTracker()
+            if (canSample()) controller.sample()?.let(broadcaster::publish)
             schedulePeriodic()
         }
     }
 
     private val afterActionResample = Runnable {
         if (canSample()) {
+            refreshEpisodeTracker()
             controller.sample()?.let(broadcaster::publish)
         }
     }
@@ -119,6 +193,12 @@ internal object TvLinkPlayerBridge {
             }
             synchronized(hosts) { hosts[activity] = callbacks }
             activity.supportFragmentManager.registerFragmentLifecycleCallbacks(callbacks, true)
+            TvLinkEpisodeOverlayHost.attach(
+                activity = activity,
+                ui = episodeTracker.ui,
+                onPlayNow = { localEpisodeAction(PlayerEpisodeAction.playNow) },
+                onCancel = { localEpisodeAction(PlayerEpisodeAction.cancel) },
+            )
         }
     }
 
@@ -132,7 +212,11 @@ internal object TvLinkPlayerBridge {
                     // Activity teardown is allowed to have already released its fragments.
                 }
             }
+            TvLinkEpisodeOverlayHost.detach(activity)
             attachedSource?.let { source ->
+                attachedFragment?.let { TvEpisodeNavGate.unregister(it) }
+                attachedFragment = null
+                episodeTracker.onPlayerClosed()
                 attachedSource = null
                 stopSampling()
                 source.detachVolumeMonitor()
@@ -152,7 +236,11 @@ internal object TvLinkPlayerBridge {
     fun onSessionOpened(session: ReceiverSessionTransport) {
         broadcaster.register(session) { snapshot -> session.sendPlayerSnapshot(snapshot) }
         onMain {
+            if (episodeTracker.senderPeerId() == session.authenticatedPeerId) {
+                episodeSenderSession = session
+            }
             val source = attachedSource
+            refreshEpisodeTracker(source)
             val snapshot = when {
                 source == null -> {
                     val stale = controllerSource
@@ -177,7 +265,7 @@ internal object TvLinkPlayerBridge {
     fun onSessionClosed(session: ReceiverSessionTransport) {
         broadcaster.unregister(session)
         onMain {
-            if (!broadcaster.hasTargets()) stopSampling()
+            if (!shouldTick()) stopSampling() else schedulePeriodic()
         }
     }
 
@@ -244,8 +332,60 @@ internal object TvLinkPlayerBridge {
         }
     }
 
+    fun onEpisodeCommand(session: ReceiverSessionTransport, command: PlayerEpisodeCommand) {
+        val receivedAtMs = nowMonotonic()
+        onMain {
+            controller.refreshGeneration()?.let(broadcaster::publish)
+            val executed = controller.executeEpisodeCommand(
+                command = command,
+                authorized = { session.isLive() && session.authorizeControl() },
+                action = {
+                    episodeTracker.onCommand(command.action)
+                    true
+                },
+            )
+            if (executed) {
+                val actionAtMs = nowMonotonic()
+                TvLinkLog.log(
+                    "player-latency stage=tv-receive-to-episode action=${command.action.name} " +
+                        "ms=${boundedMs(actionAtMs - receivedAtMs)} result=ok",
+                )
+                refreshEpisodeTracker()
+                publishAfterAction()
+            }
+        }
+    }
+
+    override fun onEpisodeHandoffLaunched(session: ReceiverSessionTransport, handoff: Handoff) {
+        episodeSenderSession = session
+        episodeTracker.onHandoffLaunched(session.authenticatedPeerId, handoff)
+        val src = attachedSource
+        if (src != null && src.remoteEpisodeInfo().isPhoneSent) {
+            publishEpisodeState()
+        } else {
+            onMain { schedulePeriodic() }
+        }
+    }
+
+    override fun onEpisodePrefetchedHandoff(session: ReceiverSessionTransport, handoff: Handoff): Boolean {
+        val staged = episodeTracker.onHandoffReceipt(session.authenticatedPeerId, handoff)
+        if (staged) publishEpisodeState()
+        return staged
+    }
+
+    override fun onEpisodeContinueWatchingResult(session: ReceiverSessionTransport, result: ContinueWatchingResult) {
+        episodeTracker.onContinueWatchingResult(session.authenticatedPeerId, result)
+        publishEpisodeState()
+    }
+
+    override fun onEpisodeProfileChanged(session: ReceiverSessionTransport, profile: ProfileSnapshot?) {
+        episodeTracker.onProfileChanged()
+        publishEpisodeState()
+    }
+
     private fun publishAfterAction() {
         if (!canSample()) return
+        refreshEpisodeTracker()
         controller.forceSnapshot()?.let(broadcaster::publish)
         mainHandler.removeCallbacks(afterActionResample)
         mainHandler.postDelayed(afterActionResample, ACTION_RESAMPLE_MS)
@@ -255,6 +395,7 @@ internal object TvLinkPlayerBridge {
         val source = fragment.remotePort
         if (attachedSource === source) return
         attachedSource?.let { previous ->
+            attachedFragment?.let { TvEpisodeNavGate.unregister(it) }
             previous.detachVolumeMonitor()
             previous.attachArtworkListener(null)
             if (controllerSource === previous) {
@@ -267,9 +408,13 @@ internal object TvLinkPlayerBridge {
             }
         }
         attachedSource = source
+        attachedFragment = fragment
+        TvEpisodeNavGate.register(fragment, episodeTracker) { onMain { schedulePeriodic() } }
+        refreshEpisodeTracker(source, sourceAttached = true)
         source.attachVolumeMonitor {
             onMain {
                 if (canSample() && controllerSource === source) {
+                    refreshEpisodeTracker(source)
                     controller.forceSnapshot()?.let(broadcaster::publish)
                 }
             }
@@ -277,6 +422,7 @@ internal object TvLinkPlayerBridge {
         source.attachArtworkListener {
             onMain {
                 if (canSample() && controllerSource === source) {
+                    refreshEpisodeTracker(source)
                     controller.sample()?.let(broadcaster::publish)
                 }
             }
@@ -293,6 +439,9 @@ internal object TvLinkPlayerBridge {
         val source = fragment.remotePort
         if (attachedSource !== source) return
         attachedSource = null
+        attachedFragment?.let { TvEpisodeNavGate.unregister(it) }
+        attachedFragment = null
+        episodeTracker.onPlayerClosed()
         stopSampling()
         source.detachVolumeMonitor()
         source.attachArtworkListener(null)
@@ -312,6 +461,14 @@ internal object TvLinkPlayerBridge {
 
     private fun deviceTvName(): String =
         TvLinkDeviceName.cleanOrNull(Build.MODEL, PlayerRemoteLimits.MAX_TV_NAME_UTF8_BYTES) ?: "TV"
+
+    private fun autoplayNextEnabled(): Boolean = try {
+        val context = CloudStreamApp.context ?: return true
+        PreferenceManager.getDefaultSharedPreferences(context)
+            .getBoolean(context.getString(R.string.autoplay_next_key), true)
+    } catch (_: Throwable) {
+        true
+    }
 
     private fun onMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post(block)

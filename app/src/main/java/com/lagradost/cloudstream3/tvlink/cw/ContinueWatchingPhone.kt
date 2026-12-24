@@ -40,14 +40,15 @@ internal data class CwResolvedPlayback(
         "CwResolvedPlayback(linkCount=${links.size}, subCount=${subs.size})"
 }
 
-/** Exact episode selection for a phone-resolved card; never falls back to episode 1. */
-internal fun selectExactContinueWatchingEpisode(
+private data class CwAdjacentCandidate(val group: Int?, val episode: ResultEpisode)
+
+/** Builds provider-ordered candidates, same dub/sub, across seasons. */
+private fun continueWatchingCandidates(
     response: LoadResponse,
-    rawRequest: ContinueWatchingRequest,
-): ResultEpisode? {
-    val request = rawRequest.normalized()
+    request: ContinueWatchingRequest,
+): List<CwAdjacentCandidate> {
     val mainId = try { response.getId() } catch (_: Throwable) { request.parentId }
-    if (request.parentId != mainId) return null
+    if (request.parentId != mainId) return emptyList()
     fun build(
         id: Int,
         episode: Int,
@@ -96,10 +97,7 @@ internal fun selectExactContinueWatchingEpisode(
         return data?.displaySeason ?: raw
     }
 
-    fun matchesRequest(ep: ResultEpisode): Boolean =
-        ep.id == request.episodeId && ep.episode == request.episode && ep.season == request.season
-
-    val candidates = ArrayList<ResultEpisode>()
+    val candidates = ArrayList<CwAdjacentCandidate>()
     when (response) {
         is TvSeriesLoadResponse -> {
             val existing = HashSet<Int>()
@@ -110,18 +108,21 @@ internal fun selectExactContinueWatchingEpisode(
                 val id = mainId + (ep.season?.times(100_000) ?: 0) + episodeIndex + 1
                 if (!existing.add(id)) continue
                 val seasonData = response.seasonNames?.firstOrNull { it.season == ep.season }
-                candidates += build(
-                    id = id,
-                    episode = episodeIndex,
-                    seasonIndex = ep.season,
-                    season = seasonDisplay(response.seasonNames, ep.season),
-                    data = ep.data,
-                    name = normalizeName(ep.name),
-                    poster = ep.posterUrl,
-                    index = index,
-                    description = ep.description,
-                    airDate = ep.date,
-                    runTime = ep.runTime,
+                candidates += CwAdjacentCandidate(
+                    null,
+                    build(
+                        id = id,
+                        episode = episodeIndex,
+                        seasonIndex = ep.season,
+                        season = seasonDisplay(response.seasonNames, ep.season),
+                        data = ep.data,
+                        name = normalizeName(ep.name),
+                        poster = ep.posterUrl,
+                        index = index,
+                        description = ep.description,
+                        airDate = ep.date,
+                        runTime = ep.runTime,
+                    ),
                 )
             }
         }
@@ -134,49 +135,58 @@ internal fun selectExactContinueWatchingEpisode(
                     val id = mainId + episodeIndex + idIndex * 1_000_000 +
                         (ep.season?.times(10_000) ?: 0)
                     if (!existing.add(id)) continue
-                    candidates += build(
-                        id = id,
-                        episode = episodeIndex,
-                        seasonIndex = ep.season,
-                        season = seasonDisplay(response.seasonNames, ep.season),
-                        data = ep.data,
-                        name = normalizeName(ep.name),
-                        poster = ep.posterUrl,
-                        index = index,
-                        description = ep.description,
-                        airDate = ep.date,
-                        runTime = ep.runTime,
+                    candidates += CwAdjacentCandidate(
+                        idIndex,
+                        build(
+                            id = id,
+                            episode = episodeIndex,
+                            seasonIndex = ep.season,
+                            season = seasonDisplay(response.seasonNames, ep.season),
+                            data = ep.data,
+                            name = normalizeName(ep.name),
+                            poster = ep.posterUrl,
+                            index = index,
+                            description = ep.description,
+                            airDate = ep.date,
+                            runTime = ep.runTime,
+                        ),
                     )
                 }
             }
         }
         is MovieLoadResponse -> {
             if (request.episode == 0 && request.season == null && request.parentId == mainId) {
-                candidates += build(
-                    id = mainId,
-                    episode = 0,
-                    seasonIndex = null,
-                    season = null,
-                    data = response.dataUrl,
-                    name = response.name,
-                    poster = response.posterUrl,
-                    index = 0,
-                    description = response.plot,
+                candidates += CwAdjacentCandidate(
+                    null,
+                    build(
+                        id = mainId,
+                        episode = 0,
+                        seasonIndex = null,
+                        season = null,
+                        data = response.dataUrl,
+                        name = response.name,
+                        poster = response.posterUrl,
+                        index = 0,
+                        description = response.plot,
+                    ),
                 )
             }
         }
         is LiveStreamLoadResponse -> {
             if (request.episode == 0 && request.season == null && request.parentId == mainId) {
-                candidates += build(
-                    id = mainId,
-                    episode = 0,
-                    seasonIndex = null,
-                    season = null,
-                    data = response.dataUrl,
-                    name = response.name,
-                    poster = response.posterUrl,
-                    index = 0,
-                    description = response.plot,
+                candidates += CwAdjacentCandidate(
+                    null,
+                    build(
+                        id = mainId,
+                        episode = 0,
+                        seasonIndex = null,
+                        season = null,
+                        data = response.dataUrl,
+                        name = response.name,
+                        poster = response.posterUrl,
+                        index = 0,
+                        description = response.plot,
+                    ),
                 )
             }
         }
@@ -186,23 +196,75 @@ internal fun selectExactContinueWatchingEpisode(
             if (data != null && request.episode == 0 && request.season == null &&
                 request.parentId == mainId
             ) {
-                candidates += build(
-                    id = mainId,
-                    episode = 0,
-                    seasonIndex = null,
-                    season = null,
-                    data = data,
-                    name = response.name,
-                    poster = response.posterUrl,
-                    index = 0,
-                    description = response.plot,
+                candidates += CwAdjacentCandidate(
+                    null,
+                    build(
+                        id = mainId,
+                        episode = 0,
+                        seasonIndex = null,
+                        season = null,
+                        data = data,
+                        name = response.name,
+                        poster = response.posterUrl,
+                        index = 0,
+                        description = response.plot,
+                    ),
                 )
             }
         }
-        else -> return null
+        else -> return emptyList()
     }
-    val exact = candidates.filter(::matchesRequest)
+    return candidates
+}
+
+private fun matchesContinueWatchingRequest(ep: ResultEpisode, request: ContinueWatchingRequest): Boolean =
+    ep.id == request.episodeId && ep.episode == request.episode && ep.season == request.season
+
+/** Exact episode selection for a phone-resolved card; never falls back to episode 1. */
+internal fun selectExactContinueWatchingEpisode(
+    response: LoadResponse,
+    rawRequest: ContinueWatchingRequest,
+): ResultEpisode? {
+    val request = rawRequest.normalized()
+    val exact = continueWatchingCandidates(response, request)
+        .map { it.episode }
+        .filter { matchesContinueWatchingRequest(it, request) }
     return if (exact.size == 1) exact.single() else null
+}
+
+internal data class AdjacentContinueWatchingSelection(
+    val episode: ResultEpisode,
+    val siblings: List<ResultEpisode>,
+)
+
+/** Next/previous exact episode in provider order across seasons, same dub/sub. */
+internal fun selectAdjacentContinueWatchingEpisode(
+    response: LoadResponse,
+    rawRequest: ContinueWatchingRequest,
+    direction: Int,
+): AdjacentContinueWatchingSelection? {
+    val request = rawRequest.normalized()
+    val candidates = continueWatchingCandidates(response, request)
+    val currentIndex = candidates.indexOfFirst { matchesContinueWatchingRequest(it.episode, request) }
+    if (currentIndex < 0) return null
+    val group = candidates[currentIndex].group
+    val sameGroup = candidates.filter { it.group == group }
+    val position = sameGroup.indexOfFirst { matchesContinueWatchingRequest(it.episode, request) }
+    if (position < 0) return null
+    val target = sameGroup.getOrNull(position + direction)?.episode ?: return null
+    val base = target.index
+    val siblings = buildList {
+        sameGroup.getOrNull(position + direction - 1)?.episode?.let {
+            add(it.copy(index = base - 1, position = 0L, duration = 0L))
+        }
+        sameGroup.getOrNull(position + direction + 1)?.episode?.let {
+            add(it.copy(index = base + 1, position = 0L, duration = 0L))
+        }
+    }
+    return AdjacentContinueWatchingSelection(
+        episode = target.copy(position = 0L, duration = 0L),
+        siblings = siblings,
+    )
 }
 
 /** Production phone-side provider/link resolver; no phone UI and no header cache disk writes. */
@@ -251,6 +313,7 @@ internal class ContinueWatchingPhoneResolver(
     private val loadResponse: suspend (String, String) -> LoadResponse? = ContinueWatchingPhoneBackend::loadResponse,
     private val resolvePlayback: suspend (LoadResponse, ResultEpisode) -> CwResolvedPlayback? =
         ContinueWatchingPhoneBackend::resolvePlayback,
+    private val prefetchHandoff: (suspend (TvLinkPhoneTarget, ContinueWatchingRequest, SendToTvRequest) -> Boolean)? = null,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val newRequestId: () -> String = { UUID.randomUUID().toString() },
 ) {
@@ -320,7 +383,13 @@ internal class ContinueWatchingPhoneResolver(
                 sendFailure(target, request, ContinueWatchingResultCode.resolve_failed)
                 return
             }
-            val episode = selectExactContinueWatchingEpisode(response, request)
+            val direction = request.direction
+            val adjacent = if (direction == null) null else selectAdjacentContinueWatchingEpisode(response, request, direction)
+            val episode = if (direction == null) {
+                selectExactContinueWatchingEpisode(response, request)
+            } else {
+                adjacent?.episode
+            }
             if (episode == null) {
                 sendFailure(target, request, ContinueWatchingResultCode.episode_not_found)
                 return
@@ -359,9 +428,16 @@ internal class ContinueWatchingPhoneResolver(
                 subtitles = resolved.subs,
                 correlationId = request.requestId,
                 headerOverride = header,
+                siblings = adjacent?.siblings.orEmpty(),
             )
             try {
-                sendHandoff(target.peerId, handoffRequest)
+                if (direction != null && prefetchHandoff != null) {
+                    if (!prefetchHandoff.invoke(target, request, handoffRequest)) {
+                        sendFailure(target, request, ContinueWatchingResultCode.resolve_failed)
+                    }
+                } else {
+                    sendHandoff(target.peerId, handoffRequest)
+                }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Throwable) {

@@ -62,6 +62,13 @@ data class PlayerSnapshot(
     val qualityOptions: List<PlayerOption> = emptyList(),
     val selectedQualityId: Long? = null,
     val volume: PlayerVolume? = null,
+    /** Optional episode navigation fields; older peers ignore them. */
+    val hasPrev: Boolean = false,
+    val hasNext: Boolean = false,
+    val nextTitle: String? = null,
+    val countdownSeconds: Int? = null,
+    val findingTitle: String? = null,
+    val episodeNotice: String? = null,
 ) {
     override fun toString(): String =
         "PlayerSnapshot(playerGenPresent=${playerGen.isNotBlank()}, seq=$seq, active=$active, " +
@@ -69,7 +76,9 @@ data class PlayerSnapshot(
             "hasEpisode=${episodeLabel != null}, hasTvName=${tvName != null}, " +
             "capabilityCount=${capabilities.size}, hasArtwork=${artworkBase64 != null}, " +
             "options=${sourceOptions.size}/${subtitleOptions.size}/${audioOptions.size}/${qualityOptions.size}, " +
-            "hasVolume=${volume != null})"
+            "hasVolume=${volume != null}, hasPrev=$hasPrev, hasNext=$hasNext, " +
+            "hasNextTitle=${nextTitle != null}, hasCountdown=${countdownSeconds != null}, " +
+            "hasFinding=${findingTitle != null}, hasNotice=${episodeNotice != null})"
 
     /** Clamps media values and cleans optional display labels before use/validation. */
     fun normalized(): PlayerSnapshot {
@@ -84,6 +93,16 @@ data class PlayerSnapshot(
                 PlayerRemoteText.cleanLabel(it, PlayerRemoteLimits.MAX_EPISODE_UTF8_BYTES)
             },
             tvName = tvName?.let { PlayerRemoteText.cleanLabel(it, PlayerRemoteLimits.MAX_TV_NAME_UTF8_BYTES) },
+            nextTitle = nextTitle?.let {
+                PlayerRemoteText.cleanLabel(it, PlayerRemoteLimits.MAX_OPTION_LABEL_UTF8_BYTES)
+            },
+            countdownSeconds = countdownSeconds?.coerceIn(0, PlayerRemoteLimits.MAX_COUNTDOWN_SECONDS),
+            findingTitle = findingTitle?.let {
+                PlayerRemoteText.cleanLabel(it, PlayerRemoteLimits.MAX_OPTION_LABEL_UTF8_BYTES)
+            },
+            episodeNotice = episodeNotice?.let {
+                PlayerRemoteText.cleanLabel(it, PlayerRemoteLimits.MAX_OPTION_LABEL_UTF8_BYTES)
+            },
         )
     }
 }
@@ -126,6 +145,21 @@ data class PlayerVolumeCommand(
             "level=$level)"
 }
 
+@Serializable
+enum class PlayerEpisodeAction { previous, next, playNow, cancel }
+
+/** 1B episode navigation/countdown command; older builds ignore the unknown message type. */
+@Serializable
+data class PlayerEpisodeCommand(
+    val id: String,
+    val playerGen: String,
+    val action: PlayerEpisodeAction,
+) {
+    override fun toString(): String =
+        "PlayerEpisodeCommand(idPresent=${id.isNotBlank()}, playerGenPresent=${playerGen.isNotBlank()}, " +
+            "action=$action)"
+}
+
 /** Explicit size bounds for player messages; optional data is trimmed before options. */
 object PlayerRemoteLimits {
     const val MAX_SNAPSHOT_BODY_UTF8_BYTES = 12_000
@@ -149,6 +183,7 @@ object PlayerRemoteLimits {
     const val MAX_CAPABILITY_UTF8_BYTES = 32
     const val MAX_PLAYER_GEN_UTF8_BYTES = 128
     const val MAX_COMMAND_ID_UTF8_BYTES = 128
+    const val MAX_COUNTDOWN_SECONDS = 10
 }
 
 /** Fail-closed validation: names only fields and bounds, never echoes input values. */
@@ -203,6 +238,22 @@ object PlayerRemoteValidation {
             value.selectedQualityId,
         )
         value.volume?.let(::validateVolume)
+        value.countdownSeconds?.let { countdown ->
+            if (countdown !in 0..PlayerRemoteLimits.MAX_COUNTDOWN_SECONDS) {
+                throw WireFormatException(
+                    "PlayerSnapshot.countdownSeconds is out of bounds",
+                    field = WireField.action,
+                )
+            }
+        }
+        validateOptionalEpisodeLabel("PlayerSnapshot.nextTitle", value.nextTitle)
+        validateOptionalEpisodeLabel("PlayerSnapshot.findingTitle", value.findingTitle)
+        validateOptionalEpisodeLabel("PlayerSnapshot.episodeNotice", value.episodeNotice)
+    }
+
+    private fun validateOptionalEpisodeLabel(field: String, value: String?) {
+        if (value == null) return
+        validateLabel(field, value, PlayerRemoteLimits.MAX_OPTION_LABEL_UTF8_BYTES)
     }
 
     private fun validateVolume(value: PlayerVolume) {
@@ -289,6 +340,15 @@ object PlayerRemoteValidation {
                 field = WireField.volumeLevel,
             )
         }
+    }
+
+    fun validateEpisodeCommand(value: PlayerEpisodeCommand) {
+        validateCommandId("PlayerEpisodeCommand.id", value.id)
+        HandoffValidation.validateOpaqueId(
+            "PlayerEpisodeCommand.playerGen",
+            value.playerGen,
+            errorField = WireField.playerGen,
+        )
     }
 
     private fun validateCommandId(field: String, value: String) {

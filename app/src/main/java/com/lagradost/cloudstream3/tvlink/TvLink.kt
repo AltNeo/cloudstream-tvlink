@@ -16,6 +16,7 @@ import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.lanlink.discovery.ManualEndpoint
 import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteView
 import com.lagradost.cloudstream3.lanlink.wire.PlayerAction
+import com.lagradost.cloudstream3.lanlink.wire.PlayerEpisodeAction
 import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionGroup
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.cloudstream3.ui.account.AccountSelectActivity
@@ -115,6 +116,10 @@ internal object TvLink {
 
     internal fun sendPhonePlayerVolume(level: Int) {
         phonePlayerController?.setVolume(level)
+    }
+
+    internal fun sendPhonePlayerEpisode(action: PlayerEpisodeAction) {
+        phonePlayerController?.sendEpisode(action)
     }
 
     internal fun isTvRole(): Boolean = runtimeRole == TvLinkUiRole.TV
@@ -305,9 +310,13 @@ internal object TvLink {
                         onPlayerVolumeCommand = { session, command ->
                             TvLinkPlayerBridge.onVolumeCommand(session, command)
                         },
+                        onPlayerEpisodeCommand = { session, command ->
+                            TvLinkPlayerBridge.onEpisodeCommand(session, command)
+                        },
                         continueWatchingHook = TvLinkContinueWatching,
                         phoneNameProvider = { peerId -> receiverState?.peer(peerId)?.name },
                     ).also { port ->
+                        TvLinkPlayerBridge.attachEpisodePort(port)
                         ioScope.launch {
                             port.prompt.collect { receiverOwnedPromptFlow.value = it }
                         }
@@ -373,6 +382,14 @@ internal object TvLink {
             },
             sendVolumeCommand = { outgoing ->
                 phoneRuntime?.sendPlayerVolumeCommand(
+                    outgoing.command,
+                    outgoing.peerId,
+                    outgoing.sessionToken,
+                    outgoing.sessionGeneration,
+                ) ?: false
+            },
+            sendEpisodeCommand = { outgoing ->
+                phoneRuntime?.sendPlayerEpisodeCommand(
                     outgoing.command,
                     outgoing.peerId,
                     outgoing.sessionToken,
