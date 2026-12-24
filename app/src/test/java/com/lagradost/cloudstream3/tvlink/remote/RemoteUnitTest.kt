@@ -1,0 +1,127 @@
+package com.lagradost.cloudstream3.tvlink.remote
+
+import android.text.InputType
+import android.view.KeyEvent
+import android.view.View
+import android.view.inputmethod.EditorInfo
+import com.lagradost.cloudstream3.lanlink.remote.RemoteKeySpec
+import com.lagradost.cloudstream3.lanlink.wire.RemoteEdit
+import com.lagradost.cloudstream3.lanlink.wire.RemoteKeyCode
+import com.lagradost.cloudstream3.lanlink.wire.RemoteStatus
+import com.lagradost.cloudstream3.tvlink.TvLinkPhoneTarget
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class RemoteUnitTest {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+    @After fun tearDown() = scope.cancel()
+
+    @Test fun key_mapping_matches_the_physical_remote_and_app_level_keys_are_not_android_keys() {
+        assertEquals(KeyEvent.KEYCODE_DPAD_CENTER, RemoteKeyMap.androidKeyCode(RemoteKeyCode.ok))
+        assertEquals(KeyEvent.KEYCODE_BACK, RemoteKeyMap.androidKeyCode(RemoteKeyCode.back))
+        assertEquals(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, RemoteKeyMap.androidKeyCode(RemoteKeyCode.playPause))
+        for (k in listOf(RemoteKeyCode.home, RemoteKeyCode.volumeUp, RemoteKeyCode.volumeDown)) {
+            assertNull(RemoteKeyMap.androidKeyCode(k))
+        }
+        assertEquals(View.FOCUS_LEFT, RemoteKeyMap.focusDirection(KeyEvent.KEYCODE_DPAD_LEFT))
+        assertNull(RemoteKeyMap.focusDirection(KeyEvent.KEYCODE_BACK))
+    }
+
+    @Test fun long_press_flag_only_on_the_first_repeat() {
+        val first = RemoteKeySpec(true, RemoteKeyCode.ok, 1, true)
+        val later = RemoteKeySpec(true, RemoteKeyCode.ok, 2, false)
+        assertTrue(RemoteKeyMap.flags(first) and KeyEvent.FLAG_LONG_PRESS != 0)
+        assertEquals(0, RemoteKeyMap.flags(later) and KeyEvent.FLAG_LONG_PRESS)
+    }
+
+    @Test fun password_fields_are_detected_by_type_and_by_transformation() {
+        assertTrue(TvEditClassifier.isPassword(InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD, false))
+        assertTrue(TvEditClassifier.isPassword(InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD, false))
+        assertTrue(TvEditClassifier.isPassword(InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD, false))
+        assertTrue(TvEditClassifier.isPassword(InputType.TYPE_CLASS_TEXT, true))
+        assertFalse(TvEditClassifier.isPassword(InputType.TYPE_CLASS_TEXT, false))
+        assertEquals("search", TvEditClassifier.actionName(EditorInfo.IME_ACTION_SEARCH))
+        assertEquals("done", TvEditClassifier.actionName(EditorInfo.IME_ACTION_UNSPECIFIED))
+        assertEquals(EditorInfo.IME_ACTION_DONE, TvEditClassifier.actionId(EditorInfo.IME_ACTION_NONE))
+    }
+
+    @Test fun screen_status_is_truthful_for_every_state() {
+        val base = PhoneRemoteState(linked = true, supported = true, front = true)
+        assertEquals(RemoteScreenText.READY, RemoteScreenText.status(base, true))
+        assertEquals(RemoteScreenText.OPEN_APP, RemoteScreenText.status(base.copy(front = false), true))
+        assertEquals(RemoteScreenText.NOT_CONNECTED, RemoteScreenText.status(PhoneRemoteState(), true))
+        assertEquals(RemoteScreenText.NEEDS_UPDATE, RemoteScreenText.status(base.copy(supported = false), true))
+        assertTrue(RemoteScreenText.status(base.copy(supported = false), false).contains("Connecting"))
+        assertEquals("Search", RemoteScreenText.submitLabel("search"))
+    }
+
+    private val tvA = TvLinkPhoneTarget("tv", "TV", "tok-a", 1L)
+    private val tvB = TvLinkPhoneTarget("tv", "TV", "tok-b", 2L)
+
+    private fun controller(
+        targets: MutableStateFlow<List<TvLinkPhoneTarget>>,
+        sent: MutableList<Any>,
+        now: () -> Long = { 0L },
+    ) = PhoneRemoteController(scope, targets, { p, _ -> sent += p; true }, nowMs = now, debounceMs = 1, beatMs = 10_000).also { it.start() }
+
+    @Test fun no_link_means_keys_are_dropped_not_queued() {
+        val targets = MutableStateFlow<List<TvLinkPhoneTarget>>(emptyList())
+        val sent = ArrayList<Any>()
+        val c = controller(targets, sent)
+        c.tap(RemoteKeyCode.ok)
+        targets.value = listOf(tvA)
+        Thread.sleep(50)
+        assertTrue("nothing fires after the link appears: $sent", sent.isEmpty())
+    }
+
+    @Test fun status_from_a_stale_session_or_older_sq_is_ignored() {
+        val targets = MutableStateFlow(listOf(tvA))
+        val c = controller(targets, ArrayList())
+        c.onStatus(tvA, RemoteStatus(5, front = false))
+        assertFalse(c.state.value.front)
+        c.onStatus(tvA, RemoteStatus(4, front = true)) // older
+        assertFalse(c.state.value.front)
+        c.onStatus(tvB, RemoteStatus(9, front = true)) // other session
+        assertFalse(c.state.value.front)
+    }
+
+    @Test fun tv_text_is_adopted_on_a_new_field_but_not_over_what_the_user_is_typing() {
+        var t = 0L
+        val targets = MutableStateFlow(listOf(tvA))
+        val c = controller(targets, ArrayList(), now = { t })
+        c.onStatus(tvA, RemoteStatus(1, true, edit = RemoteEdit(1, text = "abc", hint = "Search")))
+        assertEquals("abc", c.state.value.text)
+        c.setText("abcd"); t += 100
+        c.onStatus(tvA, RemoteStatus(2, true, edit = RemoteEdit(1, text = "abc")))
+        assertEquals("abcd", c.state.value.text) // typing wins while recent
+        t += 5_000
+        c.onStatus(tvA, RemoteStatus(3, true, edit = RemoteEdit(1, text = "zz")))
+        assertEquals("zz", c.state.value.text) // TV-side edit adopted after quiet period
+        c.onStatus(tvA, RemoteStatus(4, true, edit = RemoteEdit(2, text = "other")))
+        assertEquals("other", c.state.value.text) // new field
+        c.onStatus(tvA, RemoteStatus(5, true, edit = null))
+        assertEquals("", c.state.value.text)
+    }
+
+    @Test fun new_session_resets_remote_state_and_releases_the_held_key() {
+        val targets = MutableStateFlow(listOf(tvA))
+        val sent = ArrayList<Any>()
+        val c = controller(targets, sent)
+        c.onStatus(tvA, RemoteStatus(1, true, edit = RemoteEdit(1, text = "x")))
+        c.keyDown(RemoteKeyCode.right)
+        assertEquals(RemoteKeyCode.right, c.state.value.heldKey)
+        targets.value = emptyList()
+        assertNull(c.state.value.heldKey)
+        assertNull(c.state.value.edit)
+        assertFalse(c.state.value.linked)
+    }
+}
