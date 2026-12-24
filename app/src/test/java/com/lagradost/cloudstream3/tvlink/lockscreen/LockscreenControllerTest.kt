@@ -127,4 +127,32 @@ class LockscreenControllerTest {
         r.view.value = playing.copy(positionMs = 3)
         assertEquals(3, r.asks) // settled: never again
     }
+
+    @Test fun finding_links_starts_service_at_the_tap_and_text_flips_when_links_found() {
+        val r = Rig(scope)
+        r.controller.onFinding("Living Room TV")
+        assertEquals(1, r.starts); assertEquals(listOf(true), r.holds.toList())
+        assertEquals(true, r.controller.model.value.finding)
+        r.controller.onHandoffStatus(com.lagradost.cloudstream3.tvlink.handoff.TvHandoffStatus.Sending("Living Room TV"))
+        assertEquals(false, r.controller.model.value.finding)
+        assertEquals("Living Room TV", r.controller.model.value.starting)
+        assertEquals(1, r.starts)
+    }
+
+    @Test fun finding_ends_on_no_links_cancel_and_after_three_minutes() {
+        val r = Rig(scope)
+        r.controller.onFinding("TV")
+        r.controller.onHandoffStatus(com.lagradost.cloudstream3.tvlink.handoff.TvHandoffStatus.CantPlay(
+            "TV", com.lagradost.cloudstream3.tvlink.handoff.HandoffFailure.NO_LINKS))
+        assertEquals(1, r.stops)
+        val r2 = Rig(scope)
+        r2.controller.onFinding("TV"); r2.controller.onSendEnded()
+        assertEquals(1, r2.stops)
+        val r3 = Rig(scope)
+        r3.controller.onFinding("TV")
+        r3.clock = 3 * 60_000L + 1
+        val deadline = System.currentTimeMillis() + 2_000
+        while (r3.stops == 0 && System.currentTimeMillis() < deadline) Thread.sleep(10)
+        assertEquals(1, r3.stops)
+    }
 }

@@ -20,6 +20,8 @@ internal data class LockscreenModel(
     val view: PlayerRemoteView = PlayerRemoteView(),
     val waiting: Boolean = false,
     val starting: String? = null,
+    /** True while upstream is still resolving links ("Finding links for <TV>"). */
+    val finding: Boolean = false,
 )
 
 /**
@@ -50,6 +52,7 @@ internal class LockscreenController(
     private var asked = false
     private var startingTv: String? = null
     private var startingUntilMs = 0L
+    private var startingFinding = false
 
     fun start() {
         if (job != null) return
@@ -63,9 +66,19 @@ internal class LockscreenController(
      * Bridges the send-then-lock gap; bounded like the next-episode window. Ended by failure,
      * decline, or the live player arriving.
      */
+    fun onFinding(tvName: String) {
+        startingFinding = true
+        beginStarting(tvName)
+    }
+
     fun onSending(tvName: String) {
+        startingFinding = false // links found
+        beginStarting(tvName)
+    }
+
+    private fun beginStarting(tvName: String) {
+        if (startingTv == null) startingUntilMs = nowMs() + LockscreenPolicy.MAX_GAP_MS
         startingTv = tvName
-        startingUntilMs = nowMs() + LockscreenPolicy.MAX_GAP_MS
         apply(view.value, phone.value)
     }
 
@@ -115,7 +128,7 @@ internal class LockscreenController(
                 )
             }
         }
-        d.view?.let { mutableModel.value = LockscreenModel(it, d.waiting, starting) }
+        d.view?.let { mutableModel.value = LockscreenModel(it, d.waiting, starting, starting != null && startingFinding) }
         if (d.holdLink != holding) {
             holding = d.holdLink
             setHold(holding)

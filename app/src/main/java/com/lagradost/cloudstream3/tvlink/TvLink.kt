@@ -120,6 +120,8 @@ internal object TvLink {
     /* ---- lock screen player (1C) ---- */
     private var lockscreen: com.lagradost.cloudstream3.tvlink.lockscreen.LockscreenController? = null
 
+    internal fun lockscreenFinding(tvName: String) { mainScope.launch { lockscreen?.onFinding(tvName) } }
+    internal fun lockscreenFindingEnded() { mainScope.launch { lockscreen?.onSendEnded() } }
     internal fun onLockscreenDismissed() { lockscreen?.onDismissed() }
     internal fun onLockscreenServiceStopped() { lockscreen?.onServiceStopped() }
     internal fun onLockscreenNetworkChanged(replaceLive: Boolean) { phoneRuntime?.onNetworkChanged(replaceLive) }

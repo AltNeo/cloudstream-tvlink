@@ -450,4 +450,31 @@ class TvLinkPlayChoiceTest {
         assertTrue(autoStart.contains("// endregion TvLink"))
         assertFalse(resultSource("ResultFragmentTv.kt").contains("TvLinkPlayChoice"))
     }
+
+    @Test
+    fun tap_reports_finding_before_resolve_and_ends_on_phone_fallback_or_cancel() {
+        val events = mutableListOf<String>()
+        fun coord(sendOk: Boolean) = TvLinkPlayChoiceCoordinator(
+            launcherAvailable = { true },
+            connectedTargets = { listOf(target("peer-a", "Living Room TV")) },
+            sendToPeer = { _, _ -> events += "send"; sendOk },
+            phoneAction = { 7 },
+            onFinding = { events += "finding:$it" },
+            onFindingEnded = { events += "ended" },
+        )
+        var finish: (TvLinkPlayOutcome) -> Unit = {}
+        coord(true).intercept(episode(), { events += "dispatch" }, { _, cb -> events += "resolve"; cb("peer-a", result()) }) { _, f -> finish = f }
+        finish(TvLinkPlayOutcome.Tv("peer-a", "Living Room TV"))
+        assertEquals(listOf("finding:Living Room TV", "resolve", "send"), events) // the send result ends it
+
+        events.clear()
+        coord(false).intercept(episode(), { events += "dispatch" }, { _, cb -> cb("peer-a", result()) }) { _, f -> finish = f }
+        finish(TvLinkPlayOutcome.Tv("peer-a", "Living Room TV"))
+        assertTrue("phone fallback ends the search", events.contains("ended") && events.contains("dispatch"))
+
+        events.clear()
+        coord(true).intercept(episode(), { events += "dispatch" }, { _, _ -> error("no") }) { _, f -> finish = f }
+        finish(TvLinkPlayOutcome.Cancelled)
+        assertEquals(listOf("ended"), events)
+    }
 }

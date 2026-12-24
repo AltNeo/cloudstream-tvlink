@@ -208,7 +208,7 @@ class TvLinkPhoneService : Service() {
     }
 
     private fun subtitle(model: LockscreenModel): String {
-        model.starting?.let { return "Starting on $it" }
+        model.starting?.let { return if (model.finding) "Finding links for $it" else "Starting on $it" }
         if (model.waiting) return "Waiting for the TV"
         val view = model.view
         val where = "Playing on ${view.tvName}"

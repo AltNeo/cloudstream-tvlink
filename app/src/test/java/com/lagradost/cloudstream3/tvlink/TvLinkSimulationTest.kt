@@ -375,6 +375,33 @@ class TvLinkSimulationTest {
     }
 
     @Test
+    fun tap_lock_at_once_links_arrive_25_seconds_later_plays_on_the_same_session() = runBlocking<Unit> {
+        val fixture = TvLinkSimulationFixture(folder.newFolder())
+        var lockRef: Lock? = null
+        try {
+            fixture.start()
+            val lock = Lock(fixture).also { lockRef = it }
+            val token = requireNotNull(fixture.phoneTarget).sessionToken
+            lock.controller.onFinding("Living Room TV") // tap on "Play on <TV>"; upstream starts resolving links
+            until(what = "service+hold at the tap") { lock.starts.get() == 1 && lock.holding }
+            fixture.setPhoneForeground(false) // locked at once
+            advancePlayback(fixture, 25_000L) // provider search
+            assertEquals("link stays up during the search", token, fixture.phoneTarget?.sessionToken)
+            assertTrue(lock.controller.model.value.finding)
+            assertEquals(0, lock.stops.get())
+
+            fixture.sendAndAwaitPlaying(episode(), listOf(link()), operationId = "op-find") // links arrived
+            until(what = "live") { lock.controller.model.value.starting == null }
+            assertEquals(token, fixture.phoneTarget?.sessionToken)
+            fixture.sendPhoneAction(PlayerAction.pause)
+            fixture.awaitPhoneView(5_000L) { !it.playing && it.active }
+            assertEquals(1, lock.starts.get()); assertEquals(0, lock.stops.get())
+        } finally {
+            lockRef?.close(); fixture.close()
+        }
+    }
+
+    @Test
     fun send_then_lock_at_once_keeps_session_and_ends_in_a_controllable_player() = runBlocking<Unit> {
         val fixture = TvLinkSimulationFixture(folder.newFolder())
         var lockRef: Lock? = null
