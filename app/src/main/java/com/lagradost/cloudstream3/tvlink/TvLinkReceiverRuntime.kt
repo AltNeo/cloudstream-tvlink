@@ -468,6 +468,7 @@ internal class TvLinkReceiverRuntime(
         }
         presence.publishPending()
         if (!firstClose) return
+        live.closeKeepAlive()
         val adapter = live.adapter
         if (adapter != null && adapter.markClosed()) {
             try {
@@ -485,6 +486,10 @@ internal class TvLinkReceiverRuntime(
         val session = live.session
         val transport = live.transport
         val socket = live.socket
+        val keepAlive = TvLinkSessionKeepAlive(scheduler) {
+            live.adapter?.sendKeepAlive() == true
+        }
+        live.attachKeepAlive(keepAlive)
         while (true) {
             val frame = socket.take() ?: return
             val plaintext = synchronized(live.transportLock) {
@@ -770,8 +775,29 @@ internal class TvLinkReceiverRuntime(
         @Volatile
         var adapter: ReceiverSessionTransport? = null
         private val displayNameAccepted = AtomicBoolean(false)
+        private var keepAlive: TvLinkSessionKeepAlive? = null
 
         fun acceptDisplayNameOnce(): Boolean = displayNameAccepted.compareAndSet(false, true)
+
+        fun attachKeepAlive(sessionKeepAlive: TvLinkSessionKeepAlive) {
+            synchronized(transportLock) {
+                if (!open) {
+                    sessionKeepAlive.close()
+                } else {
+                    keepAlive = sessionKeepAlive
+                    sessionKeepAlive.start()
+                }
+            }
+        }
+
+        fun closeKeepAlive() {
+            val owned = synchronized(transportLock) {
+                val current = keepAlive
+                keepAlive = null
+                current
+            }
+            owned?.close()
+        }
     }
 
     private companion object {

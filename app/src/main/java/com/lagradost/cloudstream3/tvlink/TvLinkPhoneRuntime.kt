@@ -59,7 +59,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Owns phone pairing and pinned IK reconnect sessions. Ready is published only after the
@@ -496,7 +495,7 @@ internal class TvLinkPhoneRuntime(
             }
             current
         }
-        return session.sendEnvelope(build(session.nextSequence()))
+        return session.sendEnvelope(build)
     }
 
     private fun publishTargetLocked(session: LiveSession?) {
@@ -1146,42 +1145,35 @@ internal class TvLinkPhoneRuntime(
         private val resourcesClosed = AtomicBoolean(false)
         private val transportLock = Any()
         private val monitorLock = Any()
-        private val sequence = AtomicLong(0L)
+        private val outbox = TvLinkEnvelopeOutbox(
+            lock = transportLock,
+            isClosed = { closed.get() },
+            write = { bytes ->
+                val ciphertext = transport.writeMessage(bytes)
+                socket.send(ciphertext)
+                true
+            },
+        )
         private var monitorThread: Thread? = null
-
-        fun nextSequence(): Long = sequence.incrementAndGet()
+        private val keepAlive = TvLinkSessionKeepAlive(scheduler) {
+            sendEnvelope { sequence -> WireCodec.keepAliveEnvelope(sequence) }
+        }
 
         fun sendDisplayName(rawName: String) {
-            sendEnvelope(
+            sendEnvelope { sequence ->
                 WireCodec.displayNameEnvelope(
                     DisplayName(TvLinkDeviceName.clean(rawName)),
-                    nextSequence(),
-                ),
-            )
+                    sequence,
+                )
+            }
         }
 
-        fun sendEnvelope(envelope: WireEnvelope): Boolean {
-            if (closed.get()) return false
-            val encoded = try {
-                WireCodec.encode(envelope)
-            } catch (_: Exception) {
-                return false
-            }
-            return try {
-                synchronized(transportLock) {
-                    if (closed.get()) return false
-                    val ciphertext = transport.writeMessage(encoded.encodeToByteArray())
-                    socket.send(ciphertext)
-                }
-                true
-            } catch (_: Exception) {
-                false
-            }
-        }
+        fun sendEnvelope(build: (Long) -> WireEnvelope): Boolean = outbox.send(build)
 
         fun startMonitor() {
             synchronized(monitorLock) {
                 if (closed.get() || monitorThread != null) return
+                keepAlive.start()
                 val thread = Thread(::runMonitor, "tvlink-phone-session-monitor").apply {
                     isDaemon = true
                 }
@@ -1262,6 +1254,7 @@ internal class TvLinkPhoneRuntime(
 
         private fun closeResources() {
             if (!resourcesClosed.compareAndSet(false, true)) return
+            keepAlive.close()
             closeQuietly(socket)
             synchronized(transportLock) { closeQuietly(transport) }
             scheduler.close()

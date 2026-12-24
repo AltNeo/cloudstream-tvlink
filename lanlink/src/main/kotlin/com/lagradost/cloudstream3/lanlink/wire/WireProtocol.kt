@@ -82,6 +82,8 @@ enum class WireField {
 object WireCodec {
     const val ENVELOPE_VERSION = 1
     const val SUPPORTED_PROTOCOL_MAJOR = 1
+    /** Tiny ignored-by-old-builds keepalive envelope type (no decoder entry). */
+    const val KEEP_ALIVE_TYPE = "KeepAlive"
     const val MAX_HANDOFF_BODY_UTF8_BYTES = HandoffLimits.MAX_HANDOFF_BODY_UTF8_BYTES
     const val MAX_ENVELOPE_PLAINTEXT_UTF8_BYTES = HandoffLimits.MAX_ENVELOPE_PLAINTEXT_UTF8_BYTES
 
@@ -162,6 +164,14 @@ object WireCodec {
                 .also(ContinueWatchingValidation::validateResult)
         },
     )
+
+    fun keepAliveEnvelope(sequence: Long): WireEnvelope =
+        WireEnvelope(
+            v = ENVELOPE_VERSION,
+            seq = sequence,
+            t = KEEP_ALIVE_TYPE,
+            body = JsonObject(emptyMap()),
+        ).also(::validateEnvelope)
 
     fun helloEnvelope(value: Hello, sequence: Long): WireEnvelope {
         validateHello(value)

@@ -101,6 +101,9 @@ internal class ReceiverSessionTransport(
     fun sendContinueWatchingCancel(cancel: ContinueWatchingCancel): Boolean =
         encodeAndSend { WireCodec.continueWatchingCancelEnvelope(cancel, sequence.incrementAndGet()) }
 
+    fun sendKeepAlive(): Boolean =
+        encodeAndSend { WireCodec.keepAliveEnvelope(sequence.incrementAndGet()) }
+
     /** Returns true only on the first close transition. */
     fun markClosed(): Boolean = synchronized(lock) {
         if (closed) false else {
