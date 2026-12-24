@@ -64,6 +64,8 @@ import java.util.UUID
  * Owns phone pairing and pinned IK reconnect sessions. Ready is published only after the
  * qualified handshake authenticates the pinned TV key and a Hello acknowledgement is validated.
  */
+internal interface PhoneDeadlineScheduler : TransportDeadlineScheduler, AutoCloseable
+
 internal class TvLinkPhoneRuntime(
     private val state: ObservedTvLinkState,
     private val noise: TvLinkReceiverNoise,
@@ -73,6 +75,8 @@ internal class TvLinkPhoneRuntime(
     private val initialRetryMillis: Long = 1_000L,
     private val maxRetryMillis: Long = 30_000L,
     private val localDeviceName: () -> String = { TvLinkDeviceName.FALLBACK },
+    private val sessionSchedulerFactory: (() -> PhoneDeadlineScheduler)? = null,
+    private val sessionKeepAliveEnabled: Boolean = true,
 ) : TvLinkPairingActions, TvLinkPhoneActions, TvLinkPhoneLiveGateway, AutoCloseable {
     private val mutablePhoneState = phoneStateSink
     override val phoneState: StateFlow<TvLinkPhoneState> = mutablePhoneState
@@ -115,7 +119,7 @@ internal class TvLinkPhoneRuntime(
     }
 
     private suspend fun pairLocked(invite: PairingInvite): String? {
-        val scheduler = RealtimePhonePairingScheduler()
+        val scheduler: PhoneDeadlineScheduler = sessionSchedulerFactory?.invoke() ?: RealtimePhonePairingScheduler()
         var transferred = false
         var persistedPeerId: String? = null
         return try {
@@ -515,7 +519,7 @@ internal class TvLinkPhoneRuntime(
 
     private fun pairBlocking(
         invite: PairingInvite,
-        scheduler: RealtimePhonePairingScheduler,
+        scheduler: PhoneDeadlineScheduler,
         onSchedulerTransferred: () -> Unit,
         onTrustPersisted: (String) -> Unit,
     ): String? {
@@ -728,7 +732,7 @@ internal class TvLinkPhoneRuntime(
         val endpoint = validateNumericEndpoint(candidate) ?: return false
         val handle = AttemptHandle(token, isPairing = false)
         if (!registerAttempt(handle)) return false
-        var scheduler: RealtimePhonePairingScheduler? = RealtimePhonePairingScheduler()
+        var scheduler: PhoneDeadlineScheduler? = sessionSchedulerFactory?.invoke() ?: RealtimePhonePairingScheduler()
         var transferredScheduler = false
         var keepLive = false
         var socket: TvLinkSocket? = null
@@ -830,7 +834,7 @@ internal class TvLinkPhoneRuntime(
         socket: TvLinkSocket,
         transport: NoiseTransport,
         readerThread: Thread,
-        scheduler: RealtimePhonePairingScheduler,
+        scheduler: PhoneDeadlineScheduler,
         handle: AttemptHandle,
         token: Long,
     ): LiveSession? {
@@ -1137,7 +1141,7 @@ internal class TvLinkPhoneRuntime(
         private val socket: TvLinkSocket,
         private val transport: NoiseTransport,
         private val readerThread: Thread,
-        private val scheduler: RealtimePhonePairingScheduler,
+        private val scheduler: PhoneDeadlineScheduler,
         val sessionToken: String,
         val sessionGeneration: Long,
     ) : AutoCloseable {
@@ -1155,8 +1159,12 @@ internal class TvLinkPhoneRuntime(
             },
         )
         private var monitorThread: Thread? = null
-        private val keepAlive = TvLinkSessionKeepAlive(scheduler) {
-            sendEnvelope { sequence -> WireCodec.keepAliveEnvelope(sequence) }
+        private val keepAlive: TvLinkSessionKeepAlive? = if (sessionKeepAliveEnabled) {
+            TvLinkSessionKeepAlive(scheduler) {
+                sendEnvelope { sequence -> WireCodec.keepAliveEnvelope(sequence) }
+            }
+        } else {
+            null
         }
 
         fun sendDisplayName(rawName: String) {
@@ -1173,7 +1181,7 @@ internal class TvLinkPhoneRuntime(
         fun startMonitor() {
             synchronized(monitorLock) {
                 if (closed.get() || monitorThread != null) return
-                keepAlive.start()
+                keepAlive?.start()
                 val thread = Thread(::runMonitor, "tvlink-phone-session-monitor").apply {
                     isDaemon = true
                 }
@@ -1254,7 +1262,7 @@ internal class TvLinkPhoneRuntime(
 
         private fun closeResources() {
             if (!resourcesClosed.compareAndSet(false, true)) return
-            keepAlive.close()
+            keepAlive?.close()
             closeQuietly(socket)
             synchronized(transportLock) { closeQuietly(transport) }
             scheduler.close()
@@ -1381,6 +1389,8 @@ internal fun productionTvLinkPhoneRuntime(
     initialRetryMillis: Long = 1_000L,
     maxRetryMillis: Long = 30_000L,
     localDeviceName: () -> String = { TvLinkDeviceName.FALLBACK },
+    sessionSchedulerFactory: (() -> PhoneDeadlineScheduler)? = null,
+    sessionKeepAliveEnabled: Boolean = true,
 ): TvLinkPhoneRuntime = TvLinkPhoneRuntime(
     state,
     noise,
@@ -1390,9 +1400,11 @@ internal fun productionTvLinkPhoneRuntime(
     initialRetryMillis,
     maxRetryMillis,
     localDeviceName,
+    sessionSchedulerFactory,
+    sessionKeepAliveEnabled,
 )
 
-private class RealtimePhonePairingScheduler : TransportDeadlineScheduler, AutoCloseable {
+private class RealtimePhonePairingScheduler : PhoneDeadlineScheduler {
     private val timer = Timer("tvlink-phone-deadlines", true)
 
     override fun nowNanos(): Long = System.nanoTime()

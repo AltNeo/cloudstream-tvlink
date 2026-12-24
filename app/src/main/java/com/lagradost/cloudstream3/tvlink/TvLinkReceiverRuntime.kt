@@ -110,7 +110,10 @@ internal class TvLinkReceiverRuntime(
     private val connectionListenerForTest: (((TvLinkSocket) -> Unit) -> TvLinkReceiverListener)? = null,
     private val dispatchAuthorizationForTest: (((String) -> Boolean) -> ReceiverDispatchAuthorization)? = null,
     private val sessionPort: ReceiverSessionPort? = null,
+    sessionDeadlineScheduler: TransportDeadlineScheduler? = null,
+    private val sessionKeepAliveEnabled: Boolean = true,
 ) : AutoCloseable {
+    private val sessionScheduler: TransportDeadlineScheduler? = sessionDeadlineScheduler
     private val lock = Any()
     private var active = false
     private var acceptor: ExecutorService? = null
@@ -486,10 +489,12 @@ internal class TvLinkReceiverRuntime(
         val session = live.session
         val transport = live.transport
         val socket = live.socket
-        val keepAlive = TvLinkSessionKeepAlive(scheduler) {
-            live.adapter?.sendKeepAlive() == true
+        if (sessionKeepAliveEnabled) {
+            val keepAlive = TvLinkSessionKeepAlive(sessionScheduler ?: scheduler) {
+                live.adapter?.sendKeepAlive() == true
+            }
+            live.attachKeepAlive(keepAlive)
         }
-        live.attachKeepAlive(keepAlive)
         while (true) {
             val frame = socket.take() ?: return
             val plaintext = synchronized(live.transportLock) {
