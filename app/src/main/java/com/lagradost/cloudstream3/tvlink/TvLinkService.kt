@@ -14,6 +14,8 @@ import androidx.core.app.NotificationCompat
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.lanlink.pairing.PairingWindow
 import java.io.IOException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 
 /** Coordinates the foreground service with the app's current receiver authorization. */
 internal object TvLinkReceiverBridge {
@@ -24,9 +26,19 @@ internal object TvLinkReceiverBridge {
     private var runtime: TvLinkReceiverRuntime? = null
     private var serviceOwner: Any? = null
     private var runtimeOwner: Any? = null
+    @Volatile private var bindingStore: com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingStore? = null
     private var desired = false
     private var pairingScreenVisible = false
     private val pairingWindow = PairingWindow()
+    private val mutableConsentState = MutableStateFlow<ProfileBindingConsentUiState>(ProfileBindingConsentUiState.Idle)
+    val consentState: StateFlow<ProfileBindingConsentUiState> = mutableConsentState
+
+    @Volatile
+    var sessionPort: ReceiverSessionPort? = null
+
+    fun onConsentState(session: ReceiverSessionTransport, state: ProfileBindingConsentUiState) {
+        mutableConsentState.value = state
+    }
 
     @Volatile
     var lastError: IOException? = null
@@ -84,8 +96,31 @@ internal object TvLinkReceiverBridge {
         runtime?.fenceDispatchAuthorization()
     }
 
+    fun installBindingStore(store: com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingStore?) {
+        bindingStore = store
+    }
+
+    /**
+     * Fence the exact peer, durably remove its approval, then remove trust.
+     * Approval failure preserves trust and reports failure; retries remain safe.
+     */
+    fun forgetPeer(peerId: String): Boolean {
+        val current = state ?: return false
+        val store = bindingStore ?: return false
+        return forgetTvPeer(peerId,
+            fence = { exactPeer ->
+                (sessionPort as? TvLinkReceiverSessionPort)?.fencePeer(exactPeer)
+                runtime?.onPeerForgotten(exactPeer)
+            },
+            forgetBinding = store::forgetPeerDurably,
+            forgetTrust = current::forgetPeer,
+        )
+    }
+
     fun onPeerForgotten(peerId: String) {
+        (sessionPort as? TvLinkReceiverSessionPort)?.onPeerForgotten(peerId)
         runtime?.onPeerForgotten(peerId)
+        try { bindingStore?.forgetPeer(peerId) } catch (_: Throwable) {}
     }
 
     fun setPairingScreenVisible(visible: Boolean) {
@@ -146,6 +181,7 @@ internal object TvLinkReceiverBridge {
             authorization = currentAuthorization,
             stopReceiver = stopReceiver,
             publishError = publishError,
+            sessionPort = sessionPort,
         )
         created.setPairingScreenVisible(pairingScreenVisible)
         serviceOwner = owner

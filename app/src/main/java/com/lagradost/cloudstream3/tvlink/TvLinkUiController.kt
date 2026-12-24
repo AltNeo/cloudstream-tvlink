@@ -22,6 +22,11 @@ internal interface TvLinkUiBackend : TvLinkPairingActions {
     /** Suspends, emitting each authenticated TV pairing success. Throws if the runtime failed. */
     suspend fun collectPairingSuccess(onSuccess: (peerId: String, name: String) -> Unit)
 
+    /** TV role only: emits current authenticated live peer ids; no-op default for fake/backends. */
+    suspend fun collectConnectedPeers(onChange: (Set<String>) -> Unit) {
+        kotlinx.coroutines.awaitCancellation()
+    }
+
     /** Suspends, emitting live phone state. */
     suspend fun collectPhoneState(onState: (TvLinkPhoneStatus, String?) -> Unit)
 
@@ -30,6 +35,36 @@ internal interface TvLinkUiBackend : TvLinkPairingActions {
 }
 
 internal const val TV_LINK_QR_TTL_MILLIS = 5L * 60L * 1000L
+
+/** Holds scanner results until the owning screen is RESUMED; accepts one pending result. */
+internal class ScanResultGate {
+    private var pending: String? = null
+    private var dropped = false
+
+    fun onResult(uri: String, resumed: Boolean, deliver: (String) -> Unit): Boolean {
+        if (dropped) return false
+        if (resumed) {
+            pending = null
+            deliver(uri)
+            return true
+        }
+        if (pending == null) pending = uri
+        return false
+    }
+
+    fun flush(deliver: (String) -> Unit): Boolean {
+        if (dropped) return false
+        val uri = pending ?: return false
+        pending = null
+        deliver(uri)
+        return true
+    }
+
+    fun drop() {
+        pending = null
+        dropped = true
+    }
+}
 
 /**
  * Single-threaded (main) MVI loop: [dispatch] reduces synchronously, then runs the effect as a
@@ -49,6 +84,7 @@ internal class TvLinkUiController(
 
     private var peerCollectorJob: Job? = null
     private var pairingJob: Job? = null
+    private var connectionJob: Job? = null
     private var phoneStateJob: Job? = null
     private var qrJob: Job? = null
     private var expiryJob: Job? = null
@@ -73,6 +109,17 @@ internal class TvLinkUiController(
                 try {
                     backend.collectPairingSuccess { peerId, name ->
                         dispatch(TvLinkUiEvent.PairingSucceeded(peerId, name))
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Throwable) {
+                    dispatch(TvLinkUiEvent.RuntimeFailed)
+                }
+            }
+            connectionJob = scope.launch {
+                try {
+                    backend.collectConnectedPeers { peerIds ->
+                        dispatch(TvLinkUiEvent.ConnectedPeersChanged(peerIds))
                     }
                 } catch (cancel: CancellationException) {
                     throw cancel
@@ -105,6 +152,7 @@ internal class TvLinkUiController(
     fun close() {
         peerCollectorJob?.cancel()
         pairingJob?.cancel()
+        connectionJob?.cancel()
         phoneStateJob?.cancel()
         qrJob?.cancel()
         expiryJob?.cancel()

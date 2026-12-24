@@ -1,0 +1,118 @@
+package com.lagradost.cloudstream3.tvlink
+
+import com.lagradost.cloudstream3.tvlink.handoff.HeaderCachePort
+import com.lagradost.cloudstream3.tvlink.handoff.HeaderCacheWriter
+import com.lagradost.cloudstream3.tvlink.handoff.PhoneResumePositionStore
+import com.lagradost.cloudstream3.tvlink.handoff.UpstreamPhoneResumePositionStore
+import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingSessionContext
+import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingStore
+import com.lagradost.cloudstream3.tvlink.handoff.ProviderCapabilityLookup
+import com.lagradost.cloudstream3.tvlink.handoff.TvHostKind
+import com.lagradost.cloudstream3.tvlink.handoff.TvLauncher
+import com.lagradost.cloudstream3.tvlink.handoff.TvResumePositionWriter
+import com.lagradost.cloudstream3.tvlink.handoff.TvLinkPhoneHandoff
+import com.lagradost.cloudstream3.tvlink.handoff.TvTarget
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
+
+internal class ProductionPhoneHandoffWiring(
+    val adapter: PhoneLiveHandoffAdapter,
+    val backend: TvLinkPhoneHandoff,
+)
+
+internal fun createProductionPhoneHandoff(
+    runtime: TvLinkPhoneRuntime,
+    state: ObservedTvLinkState,
+    bindingStore: ProfileBindingStore,
+    headerCache: HeaderCachePort,
+    capabilities: ProviderCapabilityLookup,
+    scope: CoroutineScope,
+    contextForTarget: (TvLinkPhoneTarget) -> ProfileBindingSessionContext?,
+    clockMillis: () -> Long = { System.nanoTime() / 1_000_000L },
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    phoneResumePositionStore: PhoneResumePositionStore = UpstreamPhoneResumePositionStore,
+): ProductionPhoneHandoffWiring {
+    val adapter = PhoneLiveHandoffAdapter(runtime) { target -> contextForTarget(target) }
+    val backend = TvLinkPhoneHandoff(
+        sessionPort = adapter,
+        transport = adapter,
+        headerCache = headerCache,
+        capabilities = capabilities,
+        bindingStore = bindingStore,
+        clockMillis = clockMillis,
+        ioDispatcher = ioDispatcher,
+        effectScope = scope,
+        reconnectSaved = { peerId -> runtime.reconnectSaved(peerId) },
+        phoneResumePositionStore = phoneResumePositionStore,
+    )
+    TvLinkPhoneBridge.installHandoff(backend)
+    scope.coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { backend.close() }
+    // All session/lifecycle/profile/target transitions are actor events; no timers outside actor.
+    scope.launch {
+        runtime.incoming.collect { event ->
+            val context = contextForTarget(event.target)
+            if (context == null) {
+                backend.onSessionDisconnected()
+            } else {
+                backend.deliverMessage(event.message, context)
+            }
+        }
+    }
+    scope.launch {
+        while (true) {
+            kotlinx.coroutines.delay(100L)
+            backend.checkTimeouts()
+        }
+    }
+    scope.launch {
+        runtime.targets.collect { live ->
+            val liveByPeer = live.associateBy { it.peerId }
+            val targets = state.peers().map { peer ->
+                val current = liveByPeer[peer.deviceId]
+                TvTarget(
+                    peerId = peer.deviceId,
+                    name = peer.name.takeIf { it.isNotBlank() } ?: "TV",
+                    ready = current != null,
+                    playGranted = peer.grants.contains("play"),
+                    paired = true,
+                )
+            }
+            backend.updateTargets(targets)
+            val currentLive = live.firstOrNull()
+            val context = currentLive?.let { contextForTarget(it) }
+            if (context == null) backend.onSessionDisconnected() else backend.onSessionChanged(context)
+        }
+    }
+    return ProductionPhoneHandoffWiring(adapter, backend)
+}
+
+internal fun createProductionTvLauncher(
+    bindingStore: ProfileBindingStore,
+    hostPort: TvLaunchHostPort,
+    headerCacheWriter: HeaderCacheWriter = HeaderCacheWriter(),
+    mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+): TvLauncher = TvLauncher(
+    hostPort = hostPort,
+    bindingLookup = { peerId -> bindingStore.bindingFor(peerId) },
+    headerCacheWriter = headerCacheWriter,
+    mainDispatcher = mainDispatcher,
+)
+
+internal fun createProductionReceiverSessionPort(
+    bindingStore: ProfileBindingStore,
+    launcher: TvLauncher,
+    contextProvider: (ReceiverSessionTransport) -> ProfileBindingSessionContext?,
+    onConsentState: (ReceiverSessionTransport, ProfileBindingConsentUiState) -> Unit = { _, _ -> },
+    hostKindProvider: (ReceiverSessionTransport) -> TvHostKind? = { null },
+    resumePositionWriter: TvResumePositionWriter = TvResumePositionWriter(),
+): TvLinkReceiverSessionPort = TvLinkReceiverSessionPort(
+    store = bindingStore,
+    launcher = launcher,
+    contextProvider = contextProvider,
+    onConsentState = onConsentState,
+    hostKindProvider = hostKindProvider,
+    resumePositionWriter = resumePositionWriter,
+)

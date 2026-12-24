@@ -22,13 +22,13 @@ internal fun acceptTvLinkPairing(
     var transport: NoiseTransport? = null
     var accepted = false
     try {
-        if (first == null) return null
+        if (first == null) { TvLinkPairingLog.tv("timeout", "no_first"); return null }
         val response = exchange.respond(first)
         socket.send(response)
-        val finalMessage = socket.take() ?: return null
+        val finalMessage = socket.take() ?: run { TvLinkPairingLog.tv("timeout", "no_final"); return null }
         val step = exchange.finish(finalMessage)
         transport = step.transport
-        val hello = admit(step.phoneStaticKey) ?: return null
+        val hello = admit(step.phoneStaticKey) ?: run { TvLinkPairingLog.tv("trust_rejected", "admit"); return null }
         val acknowledgement = sealHello(step.transport, hello)
         socket.send(acknowledgement)
         socket.completeHandshake()
@@ -37,6 +37,7 @@ internal fun acceptTvLinkPairing(
         accepted = true
         return live
     } catch (_: Exception) {
+        TvLinkPairingLog.tv("handshake_failed", "exception")
         return null
     } finally {
         transport?.close()

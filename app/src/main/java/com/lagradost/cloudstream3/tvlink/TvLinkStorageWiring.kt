@@ -19,13 +19,15 @@ internal data class OpenedTvLinkRuntime(
     val noise: TvLinkReceiverNoise,
 )
 
+internal fun onTvLinkPeerForgotten(peerId: String) {
+    TvLinkReceiverBridge.onPeerForgotten(peerId)
+    TvLinkPhoneBridge.onPeerForgotten(peerId)
+}
+
 internal fun openTvLinkRuntime(context: Context): OpenedTvLinkRuntime {
     val store = TvLinkStateStore(
         File(context.applicationContext.noBackupFilesDir, "tvlink"),
-        onSessionClose = { peerId ->
-            TvLinkReceiverBridge.onPeerForgotten(peerId)
-            TvLinkPhoneBridge.onPeerForgotten(peerId)
-        },
+        onSessionClose = ::onTvLinkPeerForgotten,
     )
     val noise = object : TvLinkReceiverNoise {
         override fun createHandshake(

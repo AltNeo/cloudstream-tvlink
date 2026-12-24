@@ -54,6 +54,7 @@ import com.lagradost.cloudstream3.mvvm.observeNullable
 import com.lagradost.cloudstream3.mvvm.safe
 import com.lagradost.cloudstream3.services.SubscriptionWorkManager
 import com.lagradost.cloudstream3.syncproviders.AccountManager.Companion.APP_STRING_SHARE
+import com.lagradost.cloudstream3.tvlink.TvLinkPlayChoice
 import com.lagradost.cloudstream3.ui.BaseFragment
 import com.lagradost.cloudstream3.ui.WatchType
 import com.lagradost.cloudstream3.ui.download.DOWNLOAD_ACTION_DOWNLOAD
@@ -1432,9 +1433,12 @@ open class ResultFragmentPhone : BaseFragment<FragmentResultSwipeBinding>(
         storedData: ResultFragment.StoredData,
         resume: ResumeWatchingStatus
     ) {
+        // region TvLink
+        val action = if (TvLinkPlayChoice.hasConnectedTarget()) ACTION_CLICK_DEFAULT else storedData.playerAction
+        // endregion TvLink
         viewModel.handleAction(
             EpisodeClickEvent(
-                storedData.playerAction, //?: ACTION_PLAY_EPISODE_IN_PLAYER,
+                action,
                 resume.result
             )
         )

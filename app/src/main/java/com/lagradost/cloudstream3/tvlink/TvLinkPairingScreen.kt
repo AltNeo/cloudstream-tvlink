@@ -3,6 +3,7 @@ package com.lagradost.cloudstream3.tvlink
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -22,6 +23,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
@@ -52,6 +54,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
@@ -111,6 +114,7 @@ private fun FocusButton(
 @Composable
 private fun TvPairingContent(state: TvLinkUiState, dispatch: (TvLinkUiEvent) -> Unit) {
     val focusRequester = remember { FocusRequester() }
+    val confirmFocus = remember { FocusRequester() }
     val enabled = tvLinkControls(state).first { it.id == "pair-phone" }.enabled
     // Focus the primary button first, and again when the QR is replaced by the success state.
     LaunchedEffect(state.pairedPhoneName) {
@@ -181,9 +185,79 @@ private fun TvPairingContent(state: TvLinkUiState, dispatch: (TvLinkUiEvent) -> 
                 modifier = Modifier.focusRequester(focusRequester),
                 enabled = enabled,
             )
-            val phones = tvLinkPairedSummary(state.peers)
+            val tvControls = tvLinkControls(state).associate { it.id to it.enabled }
+            val phones = tvLinkPairedNames(state.peers)
             if (phones.isNotEmpty()) {
-                Text("Paired phones: " + phones.joinToString(", "), style = MaterialTheme.typography.bodyMedium)
+                Text("Paired phones", style = MaterialTheme.typography.titleMedium)
+                Column(
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    state.peers.forEachIndexed { index, peer ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().focusable(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    phones[index],
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.semantics {
+                                        liveRegion = LiveRegionMode.Polite
+                                    },
+                                )
+                                Text(
+                                    tvLinkPhoneReadiness(state, peer),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            FocusButton(
+                                text = "Forget",
+                                onClick = { dispatch(TvLinkUiEvent.RequestForget(peer.id)) },
+                                enabled = tvControls["forget:${peer.id}"] == true,
+                                outlined = true,
+                            )
+                        }
+                    }
+                }
+            }
+            val confirm = state.forgetConfirmPeerId
+            val confirmPeer = confirm?.let { id -> state.peers.firstOrNull { it.id == id } }
+            if (confirm != null && confirmPeer != null) {
+                val safeName = safePhoneName(confirmPeer.name)
+                AlertDialog(
+                    onDismissRequest = { dispatch(TvLinkUiEvent.CancelForget) },
+                    title = { Text("Forget phone?") },
+                    text = {
+                        Text(
+                            "Forget $safeName? This removes this phone's trust, live connection and profile approval. Other paired phones stay connected.",
+                        )
+                    },
+                    confirmButton = {
+                        LaunchedEffect(confirmFocus) { runCatching { confirmFocus.requestFocus() } }
+                        FocusButton(
+                            text = "Forget",
+                            onClick = { dispatch(TvLinkUiEvent.ConfirmForget(confirm)) },
+                            modifier = Modifier.focusRequester(confirmFocus),
+                            enabled = tvControls["confirm-forget:$confirm"] == true,
+                        )
+                    },
+                    dismissButton = {
+                        FocusButton(
+                            text = BindingConsentText.CANCEL,
+                            onClick = { dispatch(TvLinkUiEvent.CancelForget) },
+                            enabled = tvControls["cancel-forget"] == true,
+                            outlined = true,
+                        )
+                    },
+                )
             }
         }
     }

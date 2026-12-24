@@ -17,6 +17,25 @@ internal interface ObservedTvLinkState : TvLinkStateContract {
         endpoint: String,
     ): Boolean = false
 
+    /** Durable display-name update for one already-trusted exact peer. */
+    fun updatePeerDisplayNameIfPinned(
+        deviceId: String,
+        staticPublicKey: ByteArray,
+        name: String,
+    ): Boolean = false
+
+    /** Fired after durable peer trust/name/endpoint changes and removals. */
+    fun addPeerChangedListener(listener: () -> Unit): AutoCloseable = AutoCloseable { }
+
+    /** TV live session presence per authenticated peer (display readiness only). */
+    fun onPeerConnected(peerId: String) {}
+
+    fun onPeerDisconnected(peerId: String) {}
+
+    fun connectedPeers(): Set<String> = emptySet()
+
+    fun addConnectedPeersListener(listener: (Set<String>) -> Unit): AutoCloseable = AutoCloseable { }
+
     /** Atomically rejects a different static key for an existing device id. */
     fun trustPairingPeerIfCompatible(peer: TvLinkPeer): Boolean {
         if (peer.staticPublicKey.size != 32) return false

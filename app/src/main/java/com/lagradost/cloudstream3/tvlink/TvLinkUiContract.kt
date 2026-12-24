@@ -6,6 +6,13 @@ enum class TvLinkUiRole { TV, PHONE }
 enum class TvLinkUiStatus { IDLE, CONNECTING, READY, ERROR }
 enum class TvLinkUiPending { NONE, PAIR, RECONNECT, FORGET }
 
+enum class TvLinkPairingFailure { CANNOT_REACH, CODE_EXPIRED, OTHER }
+
+internal sealed interface TvLinkPairingOutcome {
+    data class Success(val peerId: String) : TvLinkPairingOutcome
+    data class Failed(val failure: TvLinkPairingFailure) : TvLinkPairingOutcome
+}
+
 class TvLinkQrPayload(val value: String) {
     override fun toString(): String = "TvLinkQrPayload(<redacted>)"
 }
@@ -33,6 +40,12 @@ data class TvLinkUiState(
     /** TV only: user explicitly revealed the pairing link text for manual transfer. */
     /** TV role: name of the phone that just completed pairing with the current offer. */
     val pairedPhoneName: String? = null,
+    /** TV role: exact peer awaiting explicit Forget confirmation; null when closed. */
+    val forgetConfirmPeerId: String? = null,
+    /** TV role: exact peer currently paired with this pairing success. */
+    val pairedPhoneId: String? = null,
+    /** TV role: authenticated live peers (display readiness only). */
+    val connectedPeerIds: Set<String> = emptySet(),
 )
 
 sealed interface TvLinkUiEvent {
@@ -41,16 +54,23 @@ sealed interface TvLinkUiEvent {
     class QrIssueFailed(val generation: Int) : TvLinkUiEvent
     /** Transient input. Keep out of saved state, diagnostics and logs. */
     class SubmitPairUri(val uri: String) : TvLinkUiEvent
-    class PairingFinished(val peerId: String?) : TvLinkUiEvent
+    class PairingFinished(val peerId: String?, val failure: TvLinkPairingFailure? = null) : TvLinkUiEvent
     class RestorePeer(val peerId: String) : TvLinkUiEvent
     class ConnectManual(val address: String) : TvLinkUiEvent
     class ReconnectFinished(val ready: Boolean) : TvLinkUiEvent
     class ReconnectSaved(val peerId: String) : TvLinkUiEvent
     class ForgetPeer(val peerId: String) : TvLinkUiEvent
+    /** TV role: open confirmation for this exact phone (never deletes by name). */
+    class RequestForget(val peerId: String) : TvLinkUiEvent
+    data object CancelForget : TvLinkUiEvent
+    /** TV role: explicit confirmation. Only deletes if it matches the open peer. */
+    class ConfirmForget(val peerId: String) : TvLinkUiEvent
     class ForgetFinished(val peerId: String, val ok: Boolean) : TvLinkUiEvent
     class PeersLoaded(val peers: List<TvLinkUiPeer>) : TvLinkUiEvent
     /** TV role: an authenticated pairing exchange completed for [peerId]. */
     class PairingSucceeded(val peerId: String, val name: String) : TvLinkUiEvent
+    /** TV role: authenticated live-session peers changed. */
+    class ConnectedPeersChanged(val peerIds: Set<String>) : TvLinkUiEvent
     class PhoneStateChanged(val status: TvLinkPhoneStatus, val peerId: String?) : TvLinkUiEvent
     /** The five-minute offer for [generation] ended. */
     class QrExpired(val generation: Int) : TvLinkUiEvent

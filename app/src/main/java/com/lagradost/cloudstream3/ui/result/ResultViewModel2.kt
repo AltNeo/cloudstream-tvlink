@@ -60,6 +60,7 @@ import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.mvvm.debugAssert
 import com.lagradost.cloudstream3.mvvm.debugException
 import com.lagradost.cloudstream3.mvvm.launchSafe
+import com.lagradost.cloudstream3.tvlink.TvLinkPlayChoice
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.mvvm.safe
 import com.lagradost.cloudstream3.mvvm.safeApiCall
@@ -1424,6 +1425,12 @@ class ResultViewModel2 : ViewModel() {
                             click.copy(action = ACTION_CHROME_CAST_EPISODE)
                         )
                     } else {
+                        // region TvLink
+                        if (TvLinkPlayChoice.intercept(ctx, click.data,
+                            dispatch = { viewModelScope.launchSafe { handleEpisodeClickEvent(click.copy(action = it)) } },
+                            resolve = { peer, done -> loadLinks(click.data, isVisible = true) { links -> done(peer, links) } },
+                        )) return@let
+                        // endregion TvLink
                         val action = getPlayerAction(ctx)
                         handleEpisodeClickEvent(
                             click.copy(action = action)
@@ -2514,6 +2521,7 @@ class ResultViewModel2 : ViewModel() {
         viewModelScope.launchSafe {
             if (autostart == null || activity == null) return@launchSafe
 
+            // region TvLink
             when (autostart.startAction) {
                 START_ACTION_RESUME_LATEST -> {
                     currentEpisodes[currentIndex]?.let { currentRange ->
@@ -2521,7 +2529,7 @@ class ResultViewModel2 : ViewModel() {
                             if (ep.getWatchProgress() > 0.9) continue
                             handleAction(
                                 EpisodeClickEvent(
-                                    getPlayerAction(activity),
+                                    if (TvLinkPlayChoice.hasConnectedTarget()) ACTION_CLICK_DEFAULT else getPlayerAction(activity),
                                     ep
                                 )
                             )
@@ -2541,12 +2549,13 @@ class ResultViewModel2 : ViewModel() {
                             ?: return@launchSafe
                     handleAction(
                         EpisodeClickEvent(
-                            getPlayerAction(activity),
+                            if (TvLinkPlayChoice.hasConnectedTarget()) ACTION_CLICK_DEFAULT else getPlayerAction(activity),
                             episode
                         )
                     )
                 }
             }
+            // endregion TvLink
         }
 
     data class LoadResponseFromSearch(

@@ -3,6 +3,7 @@ package com.lagradost.cloudstream3.lanlink.wire
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -35,6 +36,33 @@ class WireProtocolTest {
 
         val missingHelloName = """{"v":1,"seq":1,"t":"Hello","body":{"deviceId":"device","appVersion":"1.0","proto":1,"caps":[]}}"""
         assertThrowsWireFormat { WireCodec.decode(missingHelloName) }
+    }
+
+    @Test
+    fun display_name_round_trips_validates_bounds_and_redacts_toString() {
+        val name = DisplayName("Pixel 9")
+        val envelope = WireCodec.displayNameEnvelope(name, 7)
+        assertEquals("DisplayName", envelope.t)
+        val decoded = WireCodec.decode(WireCodec.encode(envelope))
+        assertEquals(name, (decoded as WireMessage.Known).payload)
+        assertFalse(name.toString().contains("Pixel 9"))
+        for (bad in listOf(
+            "",
+            "   ",
+            "a\u0000b",
+            "a\nb",
+            "a\u202Eb",
+            "x".repeat(257),
+            "\u4f60".repeat(86),
+        )) {
+            assertThrowsWireFormat { WireCodec.displayNameEnvelope(DisplayName(bad), 8) }
+        }
+        assertThrowsWireFormat {
+            WireCodec.decode("""{"v":1,"seq":1,"t":"DisplayName","body":{"name":""}}""")
+        }
+        // Older builds ignore unknown envelope types rather than treating them as fatal.
+        val unknown = WireEnvelope(1, 1, t = "DisplayNameFuture", body = JsonObject(emptyMap()))
+        assertEquals(WireMessage.Ignore, WireCodec.decode(WireCodec.encode(unknown)))
     }
 
     private fun assertThrowsWireFormat(block: () -> Unit) {

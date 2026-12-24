@@ -7,6 +7,8 @@ import com.lagradost.cloudstream3.lanlink.noise.QualifiedIdentityPublicKey
 import com.lagradost.cloudstream3.lanlink.pairing.DefaultPairingUriCodec
 import com.lagradost.cloudstream3.lanlink.pairing.DefaultTvPairingExchange
 import com.lagradost.cloudstream3.lanlink.pairing.PairingHandshakeSource
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.Lifecycle
 import com.lagradost.cloudstream3.lanlink.pairing.PairingInvite
 import com.lagradost.cloudstream3.lanlink.pairing.PairingWindow
 import com.lagradost.cloudstream3.lanlink.transport.FrameCodec
@@ -302,8 +304,16 @@ class TvLinkPhoneRuntimeTest {
                             if (count == 0) actions.setPairedPeerCount(0)
                         }
                     }
+                    val owner = TvLink.ForegroundOwner()
+                    val active = PhoneHostActiveController(actions, {}, {})
+                    owner.lifecycle.addObserver(LifecycleEventObserver { _, _ ->
+                        active.update(0, owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+                    })
                     val pairing = async(Dispatchers.IO) { actions.pair(invite) }
                     withTimeout(3_000) { finalReceived.await() }
+                    // Actual shared chain: scanner starts pairing while CREATED, then STARTED and RESUMED.
+                    owner.started("activity")
+                    owner.resumed("activity")
                     // Repeated lifecycle-style notifications while pairing is in flight.
                     actions.setPairedPeerCount(0)
                     actions.setForeground(true)
@@ -372,9 +382,15 @@ class TvLinkPhoneRuntimeTest {
                         }
                     }
                     actions.setForeground(true)
+                    val owner = TvLink.ForegroundOwner()
+                    val active = PhoneHostActiveController(actions, {}, {})
+                    owner.lifecycle.addObserver(LifecycleEventObserver { _, _ ->
+                        active.update(0, owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+                    })
+                    owner.resumed("activity")
                     val pairing = async(Dispatchers.IO) { actions.pair(invite) }
                     withTimeout(3_000) { finalReceived.await() }
-                    actions.setForeground(false)
+                    owner.paused("activity")
                     sendAck.complete(Unit)
                     assertNull(withTimeout(4_000) { pairing.await() })
                     assertEquals(TvLinkPhoneStatus.UNAVAILABLE, actions.phoneState.value.status)

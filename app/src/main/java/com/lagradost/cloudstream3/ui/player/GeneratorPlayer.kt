@@ -76,6 +76,7 @@ import com.lagradost.cloudstream3.mvvm.safe
 import com.lagradost.cloudstream3.subtitles.AbstractSubtitleEntities
 import com.lagradost.cloudstream3.subtitles.AbstractSubtitleEntities.SubtitleSearch
 import com.lagradost.cloudstream3.syncproviders.AccountManager.Companion.subtitleProviders
+import com.lagradost.cloudstream3.tvlink.PlayerRemotePort
 import com.lagradost.cloudstream3.ui.download.DownloadButtonSetup
 import com.lagradost.cloudstream3.ui.player.CS3IPlayer.Companion.preferredAudioTrackLanguage
 import com.lagradost.cloudstream3.ui.player.CustomDecoder.Companion.updateForcedEncoding
@@ -169,6 +170,13 @@ class GeneratorPlayer : FullScreenPlayer() {
             }
         }
 
+        // region TvLink
+        /** Removes only the generator registered in [args] by a failed navigation; never clears others. */
+        internal fun discardUnconsumed(args: Bundle?) {
+            args?.getString("uuid")?.let { generators.remove(it) }
+        }
+        // endregion TvLink
+
         val subsProviders = subtitleProviders
         val subsProvidersIsActive
             get() = subsProviders.isNotEmpty()
@@ -201,6 +209,10 @@ class GeneratorPlayer : FullScreenPlayer() {
                     episode.copy(position = data.position, duration = data.duration)
                 } ?: episode
             }
+
+    // region TvLink
+    internal val remotePort: PlayerRemotePort = PlayerRemotePort()
+    // endregion
 
     private fun setSubtitles(subtitle: SubtitleData?, userInitiated: Boolean): Boolean {
         // If subtitle is changed and user initiated -> Save the language
@@ -1586,12 +1598,13 @@ class GeneratorPlayer : FullScreenPlayer() {
         val referer = currentSelectedLink?.first?.referer ?: "none"
         Log.e(
             TAG,
+            if (currentSelectedLink?.first is com.lagradost.cloudstream3.tvlink.handoff.RedactedPlayerLink) "playerError: TVLink media" else
             "playerError: $currentSelectedLink, " +
                     "type=${exception::class.qualifiedName}, " +
                     "message=${exception.message}, url=$currentUrl, headers=$headers, " +
                     "referer=$referer, position=${player.getPosition() ?: "unknown"}, " +
                     "duration=${player.getDuration() ?: "unknown"}, " +
-                    "isPlaying=${player.getIsPlaying()}", exception
+                    "isPlaying=${player.getIsPlaying()}", if (currentSelectedLink?.first is com.lagradost.cloudstream3.tvlink.handoff.RedactedPlayerLink) null else exception
         )
 
         if (!hasNextMirror()) {
@@ -1628,9 +1641,10 @@ class GeneratorPlayer : FullScreenPlayer() {
             return
         }
 
-        val links = viewModel.state.sortLinks(currentQualityProfile)
-
-        val firstAvailableLink = links.firstOrNull { it.shouldUseLink }?.link
+        val firstAvailableLink = remotePort.initialLink(viewModel.generator) {
+            viewModel.state.sortLinks(currentQualityProfile)
+                .firstOrNull { it.shouldUseLink }?.link
+        }
         if (firstAvailableLink == null) {
             noLinksFound()
             return

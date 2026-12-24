@@ -49,7 +49,7 @@ class PairingUriTest {
     fun pairing_uri_rejects_invalid_or_expired() {
         val encoded = DefaultPairingUriCodec.encode(invite)
         val now = invite.expiresAtMillis - 1
-        assertNull(DefaultPairingUriCodec.parse(encoded, invite.expiresAtMillis))
+        assertNull(DefaultPairingUriCodec.parse(encoded, invite.expiresAtMillis + 600_000))
         assertNull(DefaultPairingUriCodec.parse(encoded + "&h=tv.example", now))
         assertNull(DefaultPairingUriCodec.parse(encoded.replace("cstvlink://pair", "https://tv.example"), now))
         assertNull(DefaultPairingUriCodec.parse(encoded.replace("p=46910", "p=0"), now))
@@ -82,7 +82,7 @@ class PairingUriTest {
         val now = invite.expiresAtMillis - 1
         assertNull(DefaultPairingUriCodec.parse(change(encoded, "n") { "x".repeat(513) }, now))
         assertNull(DefaultPairingUriCodec.parse(change(encoded, "n") { "x".repeat(65) }, now))
-        assertNull(DefaultPairingUriCodec.parse(encoded, invite.expiresAtMillis - 300_001))
+        assertNull(DefaultPairingUriCodec.parse(encoded, invite.expiresAtMillis - 900_001))
         val longName = object : PairingInvite by invite { override val name = "x".repeat(65) }
         assertThrows(IllegalArgumentException::class.java) { DefaultPairingUriCodec.encode(longName) }
     }
@@ -118,6 +118,28 @@ class PairingUriTest {
         assertEquals("cstvlink://pair?h=tv.example&p=42", change(sample, "p") { "42" })
         assertEquals("cstvlink://pair?p=1234", remove(sample, "h"))
     }
+
+    @Test
+    fun pairing_uri_phone_tolerates_ten_minutes_clock_skew_both_ways() {
+        val now = 1_800_000_060_000L
+        val freshExpiry = now + 300_000L + 1_300L // TV clock 1.3 s ahead of phone clock
+        assertNotNull(DefaultPairingUriCodec.parse(uriWithExpiry(freshExpiry), now))
+        assertNotNull(DefaultPairingUriCodec.parse(uriWithExpiry(now + 300_000L), now))
+        assertNotNull(DefaultPairingUriCodec.parse(uriWithExpiry(now + 900_000L), now))
+        assertNull(DefaultPairingUriCodec.parse(uriWithExpiry(now + 900_001L), now))
+        assertNotNull(DefaultPairingUriCodec.parse(uriWithExpiry(now - 600_000L + 1L), now))
+        assertNull(DefaultPairingUriCodec.parse(uriWithExpiry(now - 600_000L), now))
+        assertNotNull(DefaultPairingUriCodec.parse(uriWithExpiry(now - 1_300L), now))
+        assertNotNull(DefaultPairingUriCodec.parse(uriWithExpiry(now), now))
+        assertFalse(isPairingUriExpiryAcceptable(Long.MIN_VALUE, Long.MIN_VALUE))
+        assertTrue(isPairingUriExpiryAcceptable(Long.MAX_VALUE, Long.MAX_VALUE))
+        assertTrue(isPairingUriExpiryAcceptable(Long.MAX_VALUE, Long.MAX_VALUE - 60_000L))
+        assertFalse(isPairingUriExpiryAcceptable(Long.MIN_VALUE + 1, Long.MIN_VALUE + 600_001L))
+    }
+
+    private fun uriWithExpiry(expiresAtMillis: Long): String =
+        "cstvlink://pair?h=192.0.2.14&p=46910&kid=${"03".repeat(16)}" +
+            "&psk=${"07".repeat(32)}&exp=$expiresAtMillis&n=Living%20Room%20TV"
 
     private fun change(uri: String, field: String, update: (String) -> String): String {
         val scheme = uri.substringBefore('?') + "?"

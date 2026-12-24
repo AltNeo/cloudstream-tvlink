@@ -10,7 +10,6 @@ object DefaultPairingUriCodec : PairingUriCodec {
     private const val HEX = "0123456789abcdef"
     private const val MAX_URI_LENGTH = 512
     private const val MAX_NAME_BYTES = 64
-    private const val MAX_TTL_MILLIS = 5L * 60L * 1000L
 
     private class ParsedPairingInvite(
         override val host: String,
@@ -58,6 +57,22 @@ object DefaultPairingUriCodec : PairingUriCodec {
     }
 
     override fun parse(value: String, nowMillis: Long): PairingInvite? {
+        val parsed = parseStructure(value) ?: return null
+        if (!isAcceptableExpiry(parsed.expiresAtMillis, nowMillis)) {
+            parsed.close()
+            return null
+        }
+        return parsed
+    }
+
+    override fun isExpired(value: String, nowMillis: Long): Boolean {
+        val parsed = parseStructure(value) ?: return false
+        val expired = !isAcceptableExpiry(parsed.expiresAtMillis, nowMillis)
+        parsed.close()
+        return expired
+    }
+
+    private fun parseStructure(value: String): ParsedPairingInvite? {
         if (value.length > MAX_URI_LENGTH) return null
         if (!value.startsWith("$SCHEME?")) return null
         if (value.contains('#')) return null
@@ -88,7 +103,6 @@ object DefaultPairingUriCodec : PairingUriCodec {
         val port = parsePort(portRaw) ?: return null
         val keyId = parseLowerHex(keyIdRaw, 16) ?: return null
         val expiresAt = parseDecimalLong(expRaw) ?: return null
-        if (!isAcceptableExpiry(expiresAt, nowMillis)) return null
         if (nameRaw.isEmpty()) return null
         val name = decodeComponent(nameRaw) ?: return null
         if (!isValidName(name)) return null
@@ -97,15 +111,8 @@ object DefaultPairingUriCodec : PairingUriCodec {
         return ParsedPairingInvite(host, port, keyId, secret, expiresAt, name)
     }
 
-    private fun isAcceptableExpiry(expiresAt: Long, nowMillis: Long): Boolean {
-        if (expiresAt <= nowMillis) return false
-        val maxExpiry = if (nowMillis > Long.MAX_VALUE - MAX_TTL_MILLIS) {
-            Long.MAX_VALUE
-        } else {
-            nowMillis + MAX_TTL_MILLIS
-        }
-        return expiresAt <= maxExpiry
-    }
+    private fun isAcceptableExpiry(expiresAt: Long, nowMillis: Long): Boolean =
+        isPairingUriExpiryAcceptable(expiresAt, nowMillis)
 
     private fun isValidName(name: String): Boolean {
         if (name.isEmpty()) return false

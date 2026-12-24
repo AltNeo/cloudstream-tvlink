@@ -17,3 +17,17 @@ internal object TvLinkLog {
         }
     }
 }
+
+/** Fixed-code pairing diagnostics: stage + code only; never addresses, keys, names, tokens or messages. */
+internal object TvLinkPairingLog {
+    private fun safeCode(code: String): String =
+        code.takeIf { it.matches(Regex("[A-Za-z0-9_$]+")) } ?: "Exception"
+
+    fun phone(stage: String, code: String = "failed") {
+        TvLinkLog.log("pairing role=phone stage=$stage code=${safeCode(code)}")
+    }
+
+    fun tv(stage: String, code: String = "failed") {
+        TvLinkLog.log("pairing role=tv stage=$stage code=${safeCode(code)}")
+    }
+}

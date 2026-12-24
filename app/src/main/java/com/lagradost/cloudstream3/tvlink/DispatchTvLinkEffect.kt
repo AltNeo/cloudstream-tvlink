@@ -2,6 +2,7 @@ package com.lagradost.cloudstream3.tvlink
 
 import com.lagradost.cloudstream3.lanlink.pairing.DefaultPairingUriCodec
 import com.lagradost.cloudstream3.lanlink.pairing.PairingUriCodec
+import com.lagradost.cloudstream3.lanlink.pairing.isPairingUriExpiryAcceptable
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -29,15 +30,25 @@ internal suspend fun dispatchTvLinkEffect(
         }
 
         is TvLinkUiEffect.PairUri -> {
-            val invite = codec.parse(effect.uri, nowMillis())
+            val now = nowMillis()
+            val invite = codec.parse(effect.uri, now)
             if (invite == null) {
-                TvLinkUiEvent.PairingFinished(null)
+                val failure = if (codec.isExpired(effect.uri, nowMillis())) {
+                    TvLinkPairingFailure.CODE_EXPIRED
+                } else {
+                    TvLinkPairingFailure.OTHER
+                }
+                TvLinkUiEvent.PairingFinished(null, failure)
             } else {
                 try {
-                    if (invite.expiresAtMillis <= nowMillis()) {
-                        TvLinkUiEvent.PairingFinished(null)
+                    if (!isPairingUriExpiryAcceptable(invite.expiresAtMillis, nowMillis())) {
+                        TvLinkUiEvent.PairingFinished(null, TvLinkPairingFailure.CODE_EXPIRED)
                     } else {
-                        TvLinkUiEvent.PairingFinished(actions.pair(invite))
+                        when (val outcome = actions.pairDetailed(invite)) {
+                            is TvLinkPairingOutcome.Success -> TvLinkUiEvent.PairingFinished(outcome.peerId)
+                            is TvLinkPairingOutcome.Failed ->
+                                TvLinkUiEvent.PairingFinished(null, outcome.failure)
+                        }
                     }
                 } finally {
                     invite.close()

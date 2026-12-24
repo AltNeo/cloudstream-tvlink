@@ -19,6 +19,14 @@ import com.lagradost.cloudstream3.ui.account.AccountSelectActivity
 import com.lagradost.cloudstream3.ui.account.AccountSelectActivity2
 import com.lagradost.cloudstream3.ui.settings.Globals.TV
 import com.lagradost.cloudstream3.ui.settings.Globals.isLayout
+import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingSessionContext
+import com.lagradost.cloudstream3.tvlink.handoff.TvLinkPhoneHandoff
+import com.lagradost.cloudstream3.tvlink.handoff.TvTarget
+import com.lagradost.cloudstream3.tvlink.handoff.TvLinkHandoffBackend
+import com.lagradost.cloudstream3.tvlink.handoff.UpstreamHeaderCachePort
+import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingStore
+import com.lagradost.cloudstream3.tvlink.handoff.ProfileSnapshot
+import com.lagradost.cloudstream3.tvlink.handoff.TvLauncher
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,17 +34,28 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.io.File
 
 internal object TvLink {
     private val stateLock = Any()
     private val stateDeferred = CompletableDeferred<ObservedTvLinkState>()
     private val phoneActionsDeferred = CompletableDeferred<TvLinkPhoneActions>()
     private val phoneStateFlow = MutableStateFlow(TvLinkPhoneState())
+    private val handoffBackendDeferred = CompletableDeferred<TvLinkPhoneHandoff>()
     private var phoneRuntime: TvLinkPhoneRuntime? = null
+    private var phoneBindingStore: ProfileBindingStore? = null
+    @Volatile
+    private var phoneHandoffBackend: TvLinkPhoneHandoff? = null
+    @Volatile
+    private var phoneHostEligible = false
     private var initialized = false
     private var runtimeRole: TvLinkUiRole? = null
     private var mounted = false
+    @Volatile
+    private var receiverState: ObservedTvLinkState? = null
+    private val receiverOwnedPromptFlow = MutableStateFlow<TvLinkOwnedPrompt?>(null)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
@@ -45,6 +64,9 @@ internal object TvLink {
     private val discoveryHints = discoveryEndpointHints()
     private var receiverContext: Context? = null
     private val receiverAuthorization = receiverLiveAuthorization()
+    private var receiverSessionPort: ReceiverSessionPort? = null
+    @Volatile
+    private var consentHostEligible = false
     private var accountLifecycleRegistered = false
     private val processMainAuthorization = ProcessMainAuthorization()
     private val startSupervisor = ReceiverStartSupervisor(
@@ -71,8 +93,59 @@ internal object TvLink {
     /** Observable immutable phone connection state for the task 3 UI. */
     val phoneState: StateFlow<TvLinkPhoneState> = phoneStateFlow
 
+    internal fun isTvRole(): Boolean = runtimeRole == TvLinkUiRole.TV
+
     /** Phone state/actions, ready once an eligible phone activity has attached. */
     suspend fun awaitPhoneActions(): TvLinkPhoneActions = phoneActionsDeferred.await()
+
+    /** Typed live-session gateway for the phone handoff coordinator/backend worker. */
+    suspend fun awaitPhoneGateway(): TvLinkPhoneLiveGateway =
+        phoneActionsDeferred.await() as TvLinkPhoneLiveGateway
+
+    internal fun currentPhoneGateway(): TvLinkPhoneLiveGateway? =
+        phoneRuntime as? TvLinkPhoneLiveGateway
+
+    suspend fun awaitHandoffBackend(): TvLinkHandoffBackend = handoffBackendDeferred.await()
+
+    suspend fun awaitPhoneHandoff(): TvLinkPhoneHandoff = handoffBackendDeferred.await()
+
+    internal fun currentHandoffBackend(): TvLinkHandoffBackend? = phoneHandoffBackend
+
+    internal fun currentPhoneHandoff(): TvLinkPhoneHandoff? = phoneHandoffBackend
+
+    /** Real TV consent host port for the future UI host (Sonnet 7ff). */
+    internal fun receiverConsentPort(): TvLinkReceiverSessionPort? =
+        receiverSessionPort as? TvLinkReceiverSessionPort
+
+    internal val receiverOwnedPrompt: StateFlow<TvLinkOwnedPrompt?> = receiverOwnedPromptFlow
+
+    internal val receiverConsentPrompt: StateFlow<TvLinkOwnedPrompt?>?
+        get() = receiverConsentPort()?.prompt
+
+    internal fun queueReceiverConsentFailure(operation: String, error: Throwable): Boolean =
+        receiverConsentPort()?.queueFailure(operation, error) ?: false
+
+    /** Exact-owned-session phone failure cleanup for host adapters: log + terminal clear. */
+    internal fun notifyPhoneConsentFailure(operation: String, error: Throwable): Boolean {
+        TvLinkFailureLog.log(operation, error)
+        val backend = phoneHandoffBackend ?: return false
+        val runtime = phoneRuntime ?: return false
+        return try {
+            ioScope.launch {
+                try {
+                    backend.onSessionDisconnected()
+                    backend.updateTargets(emptyList())
+                    runtime.disconnect()
+                } catch (cleanupError: Throwable) {
+                    TvLinkFailureLog.log("$operation-clear", cleanupError)
+                }
+            }
+            true
+        } catch (executorError: Throwable) {
+            TvLinkFailureLog.log("$operation-executor", executorError)
+            false
+        }
+    }
 
     /** Attaches an eligible app activity once on the main thread. */
     fun attach(activity: ComponentActivity) {
@@ -90,11 +163,46 @@ internal object TvLink {
             }
         }
         trackActivity(activity)
+        TvLinkHandoffHost.attach(activity, role)
         if (shouldStart) initializeState(appContext)
     }
 
     /** Returns the shared state initialized by an eligible activity, without initializing it. */
     suspend fun awaitState(): ObservedTvLinkState = stateDeferred.await()
+
+    /** Minimal main-thread launch-host view over the existing activity lifecycle/auth snapshot. */
+    internal fun currentLaunchHost(): TvLinkHostAuthSnapshot? {
+        if (runtimeRole != TvLinkUiRole.TV) return null
+        val activity = activities.keys.firstOrNull {
+            val host = receiverHost(it)
+            (host == ReceiverHost.MAIN || host == ReceiverHost.SETTINGS) &&
+                it.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        } ?: return null
+        return TvLinkHostAuthSnapshot(
+            host = receiverHost(activity),
+            activity = activity,
+            authorization = receiverAuthorization.current(),
+        )
+    }
+
+    /** TV consent UI may show only on an authorized, RESUMED Main or TV Link Settings host. */
+    internal fun consentUiEligible(activity: ComponentActivity): Boolean =
+        runtimeRole == TvLinkUiRole.TV &&
+            receiverHost(activity) != ReceiverHost.OTHER &&
+            receiverAuthorization.current() != null &&
+            accountAuthorized() &&
+            activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+
+    internal fun tvConsentActions(): TvLinkReceiverSessionPort? = receiverSessionPort as? TvLinkReceiverSessionPort
+
+    internal fun isPinnedPlayCaller(peerId: String): Boolean {
+        if (peerId.isBlank()) return false
+        return try {
+            receiverState?.peer(peerId)?.grants?.contains("play") == true
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
     private fun isEligible(activity: ComponentActivity): Boolean =
         activity is MainActivity || activity is TvLinkSettingsActivity
@@ -106,6 +214,7 @@ internal object TvLink {
             } catch (error: Throwable) {
                 stateDeferred.completeExceptionally(error)
                 phoneActionsDeferred.completeExceptionally(error)
+                handoffBackendDeferred.completeExceptionally(error)
                 mainHandler.post { TvLinkReceiverBridge.configureFailed(appContext) }
                 return@launch
             }
@@ -114,8 +223,48 @@ internal object TvLink {
             } catch (error: Throwable) {
                 stateDeferred.completeExceptionally(error)
                 phoneActionsDeferred.completeExceptionally(error)
+                handoffBackendDeferred.completeExceptionally(error)
                 mainHandler.post { TvLinkReceiverBridge.configureFailed(appContext) }
                 return@launch
+            }
+            receiverState = state
+            if (runtimeRole == TvLinkUiRole.PHONE) {
+                phoneBindingStore = try {
+                    ProfileBindingStore(File(appContext.noBackupFilesDir, "tvlink"))
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+            if (runtimeRole == TvLinkUiRole.TV) {
+                receiverSessionPort = try {
+                    val bindingStore = ProfileBindingStore(File(appContext.noBackupFilesDir, "tvlink"))
+                    TvLinkReceiverBridge.installBindingStore(bindingStore)
+                    val launcher = createProductionTvLauncher(
+                        bindingStore = bindingStore,
+                        hostPort = TvLinkLaunchHost(),
+                    )
+                    createProductionReceiverSessionPort(
+                        bindingStore = bindingStore,
+                        launcher = launcher,
+                        contextProvider = { session -> tvConsentContext(state, session) },
+                        onConsentState = { session, uiState ->
+                            TvLinkReceiverBridge.onConsentState(session, uiState)
+                        },
+                        hostKindProvider = {
+                            when (currentLaunchHost()?.host) {
+                                ReceiverHost.SETTINGS -> com.lagradost.cloudstream3.tvlink.handoff.TvHostKind.SETTINGS
+                                ReceiverHost.MAIN -> com.lagradost.cloudstream3.tvlink.handoff.TvHostKind.MAIN
+                                else -> null
+                            }
+                        },
+                    ).also { port ->
+                        ioScope.launch {
+                            port.prompt.collect { receiverOwnedPromptFlow.value = it }
+                        }
+                    }
+                } catch (_: Throwable) {
+                    null
+                }
             }
             stateDeferred.complete(state)
             mainHandler.post { mountRuntime(appContext, state, opened.noise) }
@@ -130,6 +279,7 @@ internal object TvLink {
         if (mounted) return
         mounted = true
         if (runtimeRole == TvLinkUiRole.TV) {
+            TvLinkReceiverBridge.sessionPort = receiverSessionPort
             TvLinkReceiverBridge.onConfigured = { startSupervisor.ensure() }
             TvLinkReceiverBridge.configure(appContext, state, noise, receiverAuthorization)
             mainScope.launch {
@@ -146,15 +296,38 @@ internal object TvLink {
             noise = noise,
             discoveryHints = discoveryHints,
             phoneStateSink = phoneStateFlow,
+            localDeviceName = { TvLinkDeviceName.phone(appContext) },
         )
         phoneRuntime = phone
-        TvLinkPhoneBridge.install(phone)
+        val bindingStore = phoneBindingStore
+        TvLinkPhoneBridge.install(phone, bindingStore)
         phoneActionsDeferred.complete(phone)
+        if (bindingStore == null) {
+            handoffBackendDeferred.completeExceptionally(
+                IllegalStateException("TV Link handoff store unavailable"),
+            )
+        }
+        if (bindingStore != null) {
+            val wiring = createProductionPhoneHandoff(
+                runtime = phone,
+                state = state,
+                bindingStore = bindingStore,
+                headerCache = UpstreamHeaderCachePort,
+                capabilities = productionProviderCapabilityLookup(),
+                scope = ioScope,
+                contextForTarget = { target -> phoneConsentContext(appContext, state, target) },
+            )
+            phoneHandoffBackend = wiring.backend
+            handoffBackendDeferred.complete(wiring.backend)
+        }
+        val activeController = PhoneHostActiveController(
+            phone = phone,
+            onHostEligible = { phoneHostEligible = it },
+            onDiscoveryActive = { discoveryHints.setActive(it) },
+        )
         fun updateActive(pairedCount: Int) {
-            val started = foregroundOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-            discoveryHints.setActive(started && pairedCount > 0)
-            phone.setPairedPeerCount(pairedCount)
-            phone.setForeground(started)
+            val resumed = foregroundOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            activeController.update(pairedCount, resumed)
         }
         foregroundOwner.lifecycle.addObserver(LifecycleEventObserver { _, _ ->
             updateActive(state.pairedPeerCount.value)
@@ -177,16 +350,25 @@ internal object TvLink {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> onActivityStarted(activity)
-                Lifecycle.Event.ON_RESUME ->
+                Lifecycle.Event.ON_RESUME -> {
+                    foregroundOwner.resumed(activity)
+                    refreshConsentHostEligible()
                     if (receiverHost(activity) != ReceiverHost.OTHER) startSupervisor.ensure()
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    foregroundOwner.paused(activity)
+                    refreshConsentHostEligible()
+                }
                 Lifecycle.Event.ON_STOP -> {
                     foregroundOwner.stopped(activity)
                     receiverGate.stopped(activity)
+                    refreshConsentHostEligible()
                 }
                 Lifecycle.Event.ON_DESTROY -> {
                     foregroundOwner.remove(activity)
                     receiverGate.stopped(activity)
                     activities.remove(activity)
+                    refreshConsentHostEligible()
                 }
                 else -> Unit
             }
@@ -219,10 +401,114 @@ internal object TvLink {
             receiverAuthorization.authorizeMain()
         }
         foregroundOwner.started(activity)
+        refreshConsentHostEligible()
         if (host != ReceiverHost.OTHER) accountResume.eligibleStarted()
         receiverGate.started(activity, host, receiverAuthorized(host))
         // The gate latches after one request; make sure a service actually attaches.
         if (host != ReceiverHost.OTHER) startSupervisor.ensure()
+    }
+
+    private fun refreshConsentHostEligible() {
+        consentHostEligible = runtimeRole == TvLinkUiRole.TV &&
+            receiverAuthorization.current() != null &&
+            accountAuthorized() &&
+            activities.keys.any {
+                receiverHost(it) != ReceiverHost.OTHER &&
+                    it.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            }
+    }
+
+    private fun tvConsentContext(
+        state: ObservedTvLinkState,
+        session: ReceiverSessionTransport,
+    ): ProfileBindingSessionContext? {
+        val account = try {
+            DataStoreHelper.getCurrentAccount()
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        val localId = try {
+            val keyId = state.localKeyId()
+            try {
+                keyId.joinToString("") { byte -> "%02x".format(byte) }
+            } finally {
+                keyId.fill(0)
+            }
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        val profile = ProfileSnapshot(
+            accountKeyIndex = account.keyIndex,
+            profileName = account.name,
+            locked = account.lockPin != null,
+        )
+        val authorized = try {
+            receiverAuthorization.current() != null && accountAuthorized()
+        } catch (_: Throwable) {
+            false
+        }
+        val pinned = try {
+            state.peer(session.authenticatedPeerId) != null
+        } catch (_: Throwable) {
+            false
+        }
+        return ProfileBindingSessionContext(
+            authenticatedPeerId = session.authenticatedPeerId,
+            localDeviceId = localId,
+            sessionToken = session.sessionToken,
+            sessionGeneration = session.sessionGeneration,
+            pinned = pinned,
+            authenticated = session.isLive(),
+            playGranted = session.authorizePlay(),
+            eligibleLocalHost = consentHostEligible,
+            localAuthorized = authorized,
+            localProfile = profile,
+            localDeviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "TV",
+        )
+    }
+
+    private fun phoneConsentContext(
+        context: Context,
+        state: ObservedTvLinkState,
+        target: TvLinkPhoneTarget,
+    ): ProfileBindingSessionContext? {
+        val account = try {
+            DataStoreHelper.getCurrentAccount()
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        val localId = try {
+            val keyId = state.localKeyId()
+            try {
+                keyId.joinToString("") { byte -> "%02x".format(byte) }
+            } finally {
+                keyId.fill(0)
+            }
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        val peer = try {
+            state.peer(target.peerId)
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        return ProfileBindingSessionContext(
+            authenticatedPeerId = target.peerId,
+            localDeviceId = localId,
+            sessionToken = target.sessionToken,
+            sessionGeneration = target.sessionGeneration,
+            pinned = true,
+            authenticated = true,
+            playGranted = peer.grants.contains("play"),
+            eligibleLocalHost = phoneHostEligible,
+            localAuthorized = accountAuthorized(),
+            localProfile = ProfileSnapshot(
+                accountKeyIndex = account.keyIndex,
+                profileName = account.name,
+                locked = account.lockPin != null,
+            ),
+            localDeviceName = TvLinkDeviceName.phone(context),
+        )
     }
 
     private fun receiverHost(activity: ComponentActivity): ReceiverHost = when (activity) {
@@ -280,6 +566,7 @@ internal object TvLink {
     }
 
     private fun fenceReceiverAuthorization() {
+        consentHostEligible = false
         startSupervisor.cancel("fence")
         processMainAuthorization.cleared()
         receiverAuthorization.fence()
@@ -355,30 +642,69 @@ internal object TvLink {
         TvLinkReceiverBridge.requestStop(receiverContext)
     }
 
-    private class ForegroundOwner : LifecycleOwner {
+    internal class ForegroundOwner : LifecycleOwner {
         override val lifecycle: LifecycleRegistry = LifecycleRegistry.createUnsafe(this).apply {
             currentState = Lifecycle.State.CREATED
         }
-        private val started = HashSet<ComponentActivity>()
+        private val started = HashSet<Any>()
+        private val resumedSet = HashSet<Any>()
 
-        fun started(activity: ComponentActivity) {
+        fun started(activity: Any) {
             started += activity
             update()
         }
 
-        fun stopped(activity: ComponentActivity) {
-            started -= activity
+        fun resumed(activity: Any) {
+            started += activity
+            resumedSet += activity
             update()
         }
 
-        fun remove(activity: ComponentActivity) {
+        fun paused(activity: Any) {
+            resumedSet -= activity
+            update()
+        }
+
+        fun stopped(activity: Any) {
             started -= activity
+            resumedSet -= activity
+            update()
+        }
+
+        fun remove(activity: Any) {
+            started -= activity
+            resumedSet -= activity
             update()
         }
 
         private fun update() {
-            val target = if (started.isEmpty()) Lifecycle.State.CREATED else Lifecycle.State.STARTED
+            val target = when {
+                resumedSet.isNotEmpty() -> Lifecycle.State.RESUMED
+                started.isNotEmpty() -> Lifecycle.State.STARTED
+                else -> Lifecycle.State.CREATED
+            }
             if (lifecycle.currentState != target) lifecycle.currentState = target
         }
+    }
+}
+
+/** Shared lifecycle edge wiring used by TvLink.mountRuntime and lifecycle regressions. */
+internal class PhoneHostActiveController(
+    private val phone: TvLinkPhoneRuntime,
+    private val onHostEligible: (Boolean) -> Unit,
+    private val onDiscoveryActive: (Boolean) -> Unit,
+) {
+    private var wasResumed = false
+
+    fun update(pairedCount: Int, resumed: Boolean) {
+        onHostEligible(resumed)
+        onDiscoveryActive(resumed && pairedCount > 0)
+        phone.setPairedPeerCount(pairedCount)
+        if (resumed) {
+            phone.setForeground(true)
+        } else if (wasResumed) {
+            phone.setForeground(false)
+        }
+        wasResumed = resumed
     }
 }
