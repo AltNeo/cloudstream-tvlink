@@ -1,10 +1,12 @@
 package com.lagradost.cloudstream3.tvlink.player
 
 import com.lagradost.cloudstream3.lanlink.remote.OutgoingPlayerCommand
+import com.lagradost.cloudstream3.lanlink.remote.OutgoingPlayerVolumeCommand
 import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteSession
 import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteView
 import com.lagradost.cloudstream3.lanlink.wire.PlayerAction
 import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
+import com.lagradost.cloudstream3.lanlink.wire.PlayerVolume
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -113,4 +115,38 @@ class TvLinkPlayerControllerTest {
             assertFalse(allLogs.contains(secret))
         }
     }
+
+    @Test
+    fun volume_command_is_sent_without_optimistic_level_and_uses_current_generation() {
+        var sent: OutgoingPlayerVolumeCommand? = null
+        val logs = ArrayList<String>()
+        val controller = TvLinkPlayerController(
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            stateSink = MutableStateFlow(PlayerRemoteView()),
+            nowMs = { 1_000L },
+            newId = { "vol-secret-id" },
+            sendCommand = { false },
+            sendVolumeCommand = { outgoing ->
+                sent = outgoing
+                false
+            },
+            log = { logs += it },
+        )
+        controller.onSessionConnected(session)
+        val snap = snapshot(seq = 1L, playing = false).copy(volume = PlayerVolume(2, 8, 15))
+        controller.onSnapshot(session, snap)
+        controller.setVolume(10)
+        assertNotNull(sent)
+        assertEquals(10, sent!!.command.level)
+        assertEquals("gen-1", sent.command.playerGen)
+        assertEquals(2, controller.state.value.volume?.min)
+        assertEquals(8, controller.state.value.volume?.level)
+        assertEquals(10, controller.state.value.pendingVolumeLevel)
+        assertTrue(logs.any { it == "player-volume send=failed" })
+        val all = logs.joinToString("\n")
+        assertFalse(all.contains("vol-secret-id"))
+        assertFalse(all.contains("token-secret"))
+        assertFalse(all.contains("Living Room TV"))
+    }
+
 }

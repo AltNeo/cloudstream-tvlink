@@ -8,6 +8,7 @@ import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteLimits
 import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteText
 import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteValidation
 import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
+import com.lagradost.cloudstream3.lanlink.wire.PlayerVolumeCommand
 import java.util.UUID
 
 /** Stable per-player identity key; playerIdentity distinguishes same-episode reloads/source swaps. */
@@ -24,6 +25,10 @@ internal interface PlayerRemoteSource {
     fun buildSnapshot(playerGen: String, seq: Long, tvName: String): PlayerSnapshot
     fun executePlayerCommand(command: PlayerCommand): Boolean
     fun executePlayerOptionCommand(command: PlayerOptionCommand): Boolean = false
+    fun executePlayerVolumeCommand(command: PlayerVolumeCommand): Boolean
+    fun attachVolumeMonitor(onChanged: () -> Unit)
+    fun detachVolumeMonitor()
+    fun attachArtworkListener(listener: (() -> Unit)?)
     fun posterMetadata(): PlayerArtwork.Metadata? = null
 }
 
@@ -34,6 +39,8 @@ internal interface PlayerRemoteSource {
 internal class PlayerBridgeController(
     private val newId: () -> String = { UUID.randomUUID().toString() },
     private val log: (String) -> Unit = {},
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val heartbeatIntervalMs: Long = 5_000L,
 ) {
     private val commandGate = TvPlayerCommandGate()
     private var source: PlayerRemoteSource? = null
@@ -42,6 +49,7 @@ internal class PlayerBridgeController(
     private var seq: Long = 0L
     private var lastDisplayKey: String? = null
     private var lastSnapshot: PlayerSnapshot? = null
+    private var lastEmitAtMs: Long = 0L
 
     fun attach(newSource: PlayerRemoteSource, tvName: String): PlayerSnapshot {
         val cleanedTvName = PlayerRemoteText.cleanLabel(
@@ -57,6 +65,7 @@ internal class PlayerBridgeController(
         commandGate.observeGeneration(nextGen)
         val snapshot = newSource.buildSnapshot(nextGen, seq, cleanedTvName).normalized()
         lastSnapshot = snapshot
+        lastEmitAtMs = nowMs()
         return snapshot
     }
 
@@ -81,8 +90,19 @@ internal class PlayerBridgeController(
         source = null
         generation = null
         lastDisplayKey = null
+        lastEmitAtMs = nowMs()
         commandGate.observeGeneration(null)
         return inactive
+    }
+
+    /** Drops controller ownership without building a snapshot when no session needs one. */
+    fun clearSource() {
+        source = null
+        generation = null
+        lastDisplayKey = null
+        lastSnapshot = null
+        lastEmitAtMs = nowMs()
+        commandGate.observeGeneration(null)
     }
 
     /** Rotates the generation immediately if the source/episode/player identity changed. */
@@ -93,7 +113,10 @@ internal class PlayerBridgeController(
         return rotateGeneration(src, key)
     }
 
-    /** Returns a fresh snapshot when state changed or while playing; null when idle and unchanged. */
+    /**
+     * Real changes are returned immediately; while playing with no other change a 5 s heartbeat
+     * is returned instead of resending on every 1 s sample tick. Paused unchanged returns null.
+     */
     fun sample(): PlayerSnapshot? {
         val src = source ?: return null
         val gen = generation ?: return null
@@ -103,11 +126,15 @@ internal class PlayerBridgeController(
         }
         val previous = lastSnapshot
         val candidate = src.buildSnapshot(gen, seq, tvName).normalized()
+        val now = nowMs()
         val changed = previous == null || !sameState(previous, candidate)
-        if (!changed && !candidate.playing) return null
+        val heartbeatDue = candidate.playing &&
+            now - lastEmitAtMs >= heartbeatIntervalMs
+        if (!changed && !heartbeatDue) return null
         seq += 1L
         val next = candidate.copy(seq = seq)
         lastSnapshot = next
+        lastEmitAtMs = now
         return next
     }
 
@@ -122,6 +149,7 @@ internal class PlayerBridgeController(
         seq += 1L
         val next = src.buildSnapshot(gen, seq, tvName).normalized()
         lastSnapshot = next
+        lastEmitAtMs = nowMs()
         return next
     }
 
@@ -216,6 +244,43 @@ internal class PlayerBridgeController(
         return ok
     }
 
+    /** Executes an already-decoded C system-volume command after the caller's live grant check. */
+    fun executeVolumeCommand(command: PlayerVolumeCommand, authorized: () -> Boolean): Boolean {
+        if (!authorized()) {
+            log("player-volume drop reason=unauthorized")
+            return false
+        }
+        refreshGeneration()
+        try {
+            PlayerRemoteValidation.validateVolumeCommand(command)
+        } catch (_: IllegalArgumentException) {
+            log("player-volume drop reason=invalid")
+            return false
+        }
+        val decision = commandGate.decide(generation, command.id, command.playerGen)
+        if (decision != TvPlayerCommandDecision.ACCEPTED) {
+            val reason = when (decision) {
+                TvPlayerCommandDecision.STALE_GENERATION -> "stale_generation"
+                TvPlayerCommandDecision.DUPLICATE_ID -> "duplicate_id"
+                TvPlayerCommandDecision.ACCEPTED -> "accepted"
+            }
+            log("player-volume drop reason=$reason")
+            return false
+        }
+        val src = source
+        if (src == null || generation == null) {
+            log("player-volume drop reason=no_player")
+            return false
+        }
+        val ok = try {
+            src.executePlayerVolumeCommand(command)
+        } catch (_: Throwable) {
+            false
+        }
+        log("player-volume result=${if (ok) "ok" else "failed"}")
+        return ok
+    }
+
     private fun rotateGeneration(src: PlayerRemoteSource, key: String): PlayerSnapshot {
         val nextGen = newId()
         generation = nextGen
@@ -224,6 +289,7 @@ internal class PlayerBridgeController(
         commandGate.observeGeneration(nextGen)
         val snapshot = src.buildSnapshot(nextGen, seq, tvName).normalized()
         lastSnapshot = snapshot
+        lastEmitAtMs = nowMs()
         return snapshot
     }
 
@@ -245,5 +311,6 @@ internal class PlayerBridgeController(
             a.audioOptions == b.audioOptions &&
             a.selectedAudioId == b.selectedAudioId &&
             a.qualityOptions == b.qualityOptions &&
-            a.selectedQualityId == b.selectedQualityId
+            a.selectedQualityId == b.selectedQualityId &&
+            a.volume == b.volume
 }

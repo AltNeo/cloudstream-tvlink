@@ -12,14 +12,18 @@ import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteLimits
 import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteSeek
 import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteText
 import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
+import com.lagradost.cloudstream3.lanlink.wire.PlayerVolumeCommand
 import com.lagradost.cloudstream3.tvlink.player.PlayerArtwork
+import com.lagradost.cloudstream3.tvlink.player.PlayerArtworkExecutor
 import com.lagradost.cloudstream3.tvlink.player.PlayerOptionKeys
 import com.lagradost.cloudstream3.tvlink.player.PlayerQualityTruth
 import com.lagradost.cloudstream3.tvlink.player.PlayerRemoteSource
 import com.lagradost.cloudstream3.tvlink.player.PlayerSourceSwitch
+import com.lagradost.cloudstream3.tvlink.player.TvAudioVolumeMonitor
 import com.lagradost.cloudstream3.tvlink.player.playerGenerationKey
 import com.lagradost.cloudstream3.ui.player.CSPlayerEvent
 import com.lagradost.cloudstream3.ui.player.AudioTrack
+import com.lagradost.cloudstream3.ui.player.ExtractorUri
 import com.lagradost.cloudstream3.ui.player.CSPlayerLoading
 import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import com.lagradost.cloudstream3.ui.player.PlayerEventSource
@@ -48,6 +52,51 @@ private sealed interface QualityChoice {
     data object Auto : QualityChoice
     data class Track(val track: VideoTrack) : QualityChoice
 }
+
+private data class SourceCacheRow(
+    val firstIdentity: Int,
+    val secondIdentity: Int,
+    val second: ExtractorUri?,
+    val source: String?,
+    val name: String?,
+    val url: String?,
+    val referer: String?,
+    val quality: Int,
+    val headersHash: Int,
+    val headersSize: Int,
+    val extractorData: String?,
+    val typeName: String?,
+    val audioTracksHash: Int,
+    val shouldUse: Boolean,
+)
+
+private data class SourceCacheKey(
+    val rows: List<SourceCacheRow>,
+    val selectedIdentity: Int,
+    val selectedFirstIdentity: Int,
+    val selectedSecondIdentity: Int,
+)
+
+private data class SubtitleCacheKey(
+    val subs: Set<SubtitleData>,
+    val selected: SubtitleData?,
+)
+
+private data class AudioCacheKey(
+    val all: List<AudioTrack>,
+    val current: AudioTrack?,
+)
+
+private data class QualityCacheKey(
+    val all: List<VideoTrack>,
+    val state: PlayerQualityTruth.State,
+    val autoReason: String?,
+)
+
+private data class BuiltGroup(
+    val options: List<PlayerOption>,
+    val selectedId: Long?,
+)
 
 /**
  * P1.5a minimal player port hook: one-shot forced initial link, scoped per generator/session.
@@ -108,6 +157,11 @@ internal class PlayerRemotePort(
         val artworkKey = "$itemId|${title.orEmpty()}|${episode.orEmpty()}"
         resetOptionsFor(playerGen)
         val options = buildOptions(f)
+        val volume = try {
+            volumeMonitor?.readVolume()
+        } catch (_: Throwable) {
+            null
+        }
         return PlayerSnapshot(
             playerGen = playerGen,
             seq = seq,
@@ -129,6 +183,7 @@ internal class PlayerRemotePort(
             selectedAudioId = options.selectedAudio,
             qualityOptions = options.quality,
             selectedQualityId = options.selectedQuality,
+            volume = volume,
         ).normalized()
     }
 
@@ -158,6 +213,14 @@ internal class PlayerRemotePort(
         subtitleTargets.clear()
         audioTargets.clear()
         qualityTargets.clear()
+        sourceCacheKey = null
+        sourceBuilt = null
+        subtitleCacheKey = null
+        subtitleBuilt = null
+        audioCacheKey = null
+        audioBuilt = null
+        qualityCacheKey = null
+        qualityBuilt = null
     }
 
     private fun nextOptionId(): Long {
@@ -231,6 +294,91 @@ internal class PlayerRemotePort(
 
     private fun buildOptions(f: GeneratorPlayer): BuiltOptions {
         val (rawLinks, selectedLink) = f.remoteLinkState()
+        val sourceKey = SourceCacheKey(
+            rows = rawLinks.map { (link, shouldUse) ->
+                val first = link.first
+                SourceCacheRow(
+                    firstIdentity = System.identityHashCode(first),
+                    secondIdentity = System.identityHashCode(link.second),
+                    second = link.second,
+                    source = first?.source,
+                    name = first?.name,
+                    url = first?.url,
+                    referer = first?.referer,
+                    quality = first?.quality ?: 0,
+                    headersHash = first?.headers?.hashCode() ?: 0,
+                    headersSize = first?.headers?.size ?: 0,
+                    extractorData = first?.extractorData,
+                    typeName = first?.type?.name,
+                    audioTracksHash = first?.audioTracks?.hashCode() ?: 0,
+                    shouldUse = shouldUse,
+                )
+            },
+            selectedIdentity = System.identityHashCode(selectedLink),
+            selectedFirstIdentity = System.identityHashCode(selectedLink?.first),
+            selectedSecondIdentity = System.identityHashCode(selectedLink?.second),
+        )
+        val source = if (sourceCacheKey == sourceKey && sourceBuilt != null) {
+            sourceBuilt!!
+        } else {
+            buildSourceOptions(rawLinks, selectedLink).also {
+                sourceCacheKey = sourceKey
+                sourceBuilt = it
+            }
+        }
+
+        val (rawSubs, selectedSub) = f.remoteSubtitleState()
+        val subtitleKey = SubtitleCacheKey(rawSubs, selectedSub)
+        val subtitles = if (subtitleCacheKey == subtitleKey && subtitleBuilt != null) {
+            subtitleBuilt!!
+        } else {
+            buildSubtitleOptions(rawSubs, selectedSub).also {
+                subtitleCacheKey = subtitleKey
+                subtitleBuilt = it
+            }
+        }
+
+        val tracks = f.player.getVideoTracks()
+        val audioKey = AudioCacheKey(tracks.allAudioTracks, tracks.currentAudioTrack)
+        val audio = if (audioCacheKey == audioKey && audioBuilt != null) {
+            audioBuilt!!
+        } else {
+            buildAudioOptions(tracks.allAudioTracks, tracks.currentAudioTrack).also {
+                audioCacheKey = audioKey
+                audioBuilt = it
+            }
+        }
+
+        val allVideos = tracks.allVideoTracks
+        val mediaParameters = f.playerView?.player?.trackSelectionParameters
+        val qualityState = PlayerQualityTruth.from(mediaParameters, allVideos)
+        val autoReason = if (f.context == null) "Source unavailable" else null
+        val qualityKey = QualityCacheKey(allVideos, qualityState, autoReason)
+        val quality = if (qualityCacheKey == qualityKey && qualityBuilt != null) {
+            qualityBuilt!!
+        } else {
+            buildQualityOptions(allVideos, qualityState, autoReason).also {
+                qualityCacheKey = qualityKey
+                qualityBuilt = it
+            }
+        }
+
+        return BuiltOptions(
+            source = source.options,
+            selectedSource = source.selectedId,
+            subtitles = subtitles.options,
+            selectedSubtitle = subtitles.selectedId,
+            audio = audio.options,
+            selectedAudio = audio.selectedId,
+            quality = quality.options,
+            selectedQuality = quality.selectedId,
+        )
+    }
+
+    private fun buildSourceOptions(
+        rawLinks: List<Pair<VideoLink, Boolean>>,
+        selectedLink: VideoLink?,
+    ): BuiltGroup {
         val linkValues = rawLinks.map { it.first }
         val sourceRows = boundedWithSelected(linkValues, PlayerRemoteLimits.MAX_SOURCE_OPTIONS, selectedLink).map { entry ->
             val index = entry.index
@@ -264,8 +412,13 @@ internal class PlayerRemotePort(
         if (selectedSourceId == null) {
             selectedSourceId = sourceTargets.entries.firstOrNull { it.value == selectedLink }?.key
         }
+        return BuiltGroup(sourceOptions, selectedSourceId)
+    }
 
-        val (rawSubs, selectedSub) = f.remoteSubtitleState()
+    private fun buildSubtitleOptions(
+        rawSubs: Set<SubtitleData>,
+        selectedSub: SubtitleData?,
+    ): BuiltGroup {
         val subsList = rawSubs.toList().sortedWith(
             compareBy<SubtitleData> { it.originalName }.thenBy { it.nameSuffix },
         )
@@ -298,10 +451,13 @@ internal class PlayerRemotePort(
         }
         subtitleTargets.clear()
         subtitleTargets.putAll(newSubtitleTargets)
+        return BuiltGroup(subtitleOptions, selectedSubtitleId)
+    }
 
-        val tracks = f.player.getVideoTracks()
-        val currentAudio = tracks.currentAudioTrack
-        val audioList = tracks.allAudioTracks
+    private fun buildAudioOptions(
+        audioList: List<AudioTrack>,
+        currentAudio: AudioTrack?,
+    ): BuiltGroup {
         fun isSelectedAudio(track: AudioTrack): Boolean {
             val cur = currentAudio ?: return false
             return if (track.id != null || cur.id != null) {
@@ -345,15 +501,19 @@ internal class PlayerRemotePort(
         }
         audioTargets.clear()
         audioTargets.putAll(newAudioTargets)
+        return BuiltGroup(audioOptions, selectedAudioId)
+    }
 
-        val videoList = tracks.allVideoTracks.sortedBy { it.height?.times(-1) ?: 0 }
-        val mediaParameters = f.playerView?.player?.trackSelectionParameters
-        val qualityState = PlayerQualityTruth.from(mediaParameters, videoList)
+    private fun buildQualityOptions(
+        allVideos: List<VideoTrack>,
+        qualityState: PlayerQualityTruth.State,
+        autoReason: String?,
+    ): BuiltGroup {
+        val videoList = allVideos.sortedBy { it.height?.times(-1) ?: 0 }
         val autoSelected = qualityState == PlayerQualityTruth.State.Auto
         val unknownQuality = qualityState == PlayerQualityTruth.State.Unknown
         val manualTrackId = (qualityState as? PlayerQualityTruth.State.Manual)?.trackId
         val selectedVideo = manualTrackId?.let { id -> videoList.firstOrNull { it.id == id } }
-        val autoReason = if (f.context == null) "Source unavailable" else null
         val qualityRows = ArrayList<OptionRow<QualityChoice>>()
         qualityRows += OptionRow(
             "q|auto",
@@ -399,17 +559,41 @@ internal class PlayerRemotePort(
         }
         qualityTargets.clear()
         qualityTargets.putAll(newQualityTargets)
+        return BuiltGroup(qualityOptions, selectedQualityId)
+    }
 
-        return BuiltOptions(
-            source = sourceOptions,
-            selectedSource = selectedSourceId,
-            subtitles = subtitleOptions,
-            selectedSubtitle = selectedSubtitleId,
-            audio = audioOptions,
-            selectedAudio = selectedAudioId,
-            quality = qualityOptions,
-            selectedQuality = selectedQualityId,
-        )
+    override fun attachArtworkListener(listener: (() -> Unit)?) {
+        artworkListener = listener
+    }
+
+    override fun attachVolumeMonitor(onChanged: () -> Unit) {
+        if (volumeMonitor != null) return
+        val appContext = try {
+            fragment?.context?.applicationContext
+        } catch (_: Throwable) {
+            null
+        } ?: return
+        try {
+            val monitor = TvAudioVolumeMonitor(appContext, onChanged)
+            monitor.start()
+            volumeMonitor = monitor
+        } catch (_: Throwable) {
+            volumeMonitor = null
+        }
+    }
+
+    override fun detachVolumeMonitor() {
+        val monitor = volumeMonitor
+        volumeMonitor = null
+        try {
+            monitor?.close()
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun executePlayerVolumeCommand(command: PlayerVolumeCommand): Boolean {
+        val monitor = volumeMonitor ?: return false
+        return monitor.setVolume(command.level)
     }
 
     override fun executePlayerOptionCommand(command: PlayerOptionCommand): Boolean {
@@ -592,7 +776,7 @@ internal class PlayerRemotePort(
         }
         val (url, headers, context) = launch
         try {
-            artworkExecutor.execute {
+            PlayerArtworkExecutor.executor.execute {
                 if (synchronized(artworkLock) { artworkKey != metaKey }) return@execute
                 val bitmap = try {
                     context.getImageBitmapFromUrl(url, headers)
@@ -600,8 +784,17 @@ internal class PlayerRemotePort(
                     null
                 } ?: return@execute
                 val encoded = encodeThumbnail(bitmap) ?: return@execute
-                synchronized(artworkLock) {
-                    if (artworkKey == metaKey) artworkValue = encoded
+                val notify: (() -> Unit)? = synchronized(artworkLock) {
+                    if (artworkKey == metaKey) {
+                        artworkValue = encoded
+                        artworkListener
+                    } else {
+                        null
+                    }
+                }
+                try {
+                    notify?.invoke()
+                } catch (_: Throwable) {
                 }
             }
         } catch (_: Throwable) {
@@ -643,12 +836,21 @@ internal class PlayerRemotePort(
         return null
     }
 
+    private var volumeMonitor: TvAudioVolumeMonitor? = null
     private val artworkLock = Any()
     private var artworkKey: String? = null
     private var artworkValue: String? = null
     private var requestedArtworkKey: String? = null
 
     private var optionGen: String? = null
+    private var sourceCacheKey: SourceCacheKey? = null
+    private var sourceBuilt: BuiltGroup? = null
+    private var subtitleCacheKey: SubtitleCacheKey? = null
+    private var subtitleBuilt: BuiltGroup? = null
+    private var audioCacheKey: AudioCacheKey? = null
+    private var audioBuilt: BuiltGroup? = null
+    private var qualityCacheKey: QualityCacheKey? = null
+    private var qualityBuilt: BuiltGroup? = null
     private val optionRandom = Random()
     private val usedOptionIds = LinkedHashSet<Long>()
     private val retiredOptionIds = LinkedHashSet<Long>()
@@ -660,9 +862,8 @@ internal class PlayerRemotePort(
     private val subtitleTargets = HashMap<Long, SubtitleData?>()
     private val audioTargets = HashMap<Long, AudioChoice>()
     private val qualityTargets = HashMap<Long, QualityChoice>()
-    private val artworkExecutor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "tvlink-poster").apply { isDaemon = true }
-    }
+    @Volatile
+    private var artworkListener: (() -> Unit)? = null
 
     companion object {
         private const val MAX_TRACKED_OPTION_IDS = 1024

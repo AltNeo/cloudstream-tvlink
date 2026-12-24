@@ -285,6 +285,7 @@ class PlayerRemoteWireTest {
             selectedAudioId = 304L,
             qualityOptions = quality,
             selectedQualityId = 405L,
+            volume = PlayerVolume(min = 2, level = 9, max = 15),
         )
         val encoded = WireCodec.encode(WireCodec.playerSnapshotEnvelope(original, 1L))
         val decoded = WireCodec.decode(encoded) as WireMessage.Known
@@ -301,12 +302,63 @@ class PlayerRemoteWireTest {
         assertTrue(payload.audioOptions.any { it.id == 304L })
         assertTrue(payload.qualityOptions.any { it.id == 400L && it.label == "Auto" })
         assertTrue(payload.qualityOptions.any { it.id == 405L })
+        assertEquals(PlayerVolume(min = 2, level = 9, max = 15), payload.volume)
         assertTrue(
             payload.sourceOptions.size < 16 ||
                 payload.subtitleOptions.size < 24 ||
                 payload.audioOptions.size < 8 ||
                 payload.qualityOptions.size < 8,
         )
+    }
+
+
+    @Test
+    fun volume_snapshot_and_command_validate_bounds_and_old_missing_field() {
+        val withVolume = snapshot.copy(volume = PlayerVolume(min = 2, level = 8, max = 15))
+        val encoded = WireCodec.encode(WireCodec.playerSnapshotEnvelope(withVolume, 1L))
+        val decoded = WireCodec.decode(encoded) as WireMessage.Known
+        assertEquals(withVolume, decoded.payload)
+        assertTrue(bodyUtf8Size(decoded.envelope) <= 12_000)
+        assertTrue(withVolume.toString().contains("hasVolume=true"))
+        assertFalse(withVolume.toString().contains("level=8"))
+
+        val defaultMin = PlayerVolume(level = 4, max = 10)
+        assertEquals(0, defaultMin.min)
+        val oldWithoutVolume = """
+            {"v":1,"seq":1,"t":"PlayerSnapshot","body":{
+              "playerGen":"gen-1","seq":7,"active":true,"playing":true,
+              "buffering":false,"positionMs":12000,"durationMs":300000,
+              "title":"The Salt Line","episodeLabel":"S1 E4","tvName":"Living Room TV",
+              "capabilities":["playPause","seek"]}}
+        """.trimIndent()
+        val oldDecoded = WireCodec.decode(oldWithoutVolume) as WireMessage.Known
+        assertTrue((oldDecoded.payload as PlayerSnapshot).volume == null)
+
+        for (bad in listOf(
+            withVolume.copy(volume = PlayerVolume(min = -1, level = 0, max = 15)),
+            withVolume.copy(volume = PlayerVolume(min = 2, level = 1, max = 15)),
+            withVolume.copy(volume = PlayerVolume(min = 2, level = 16, max = 15)),
+            withVolume.copy(volume = PlayerVolume(min = 0, level = 0, max = 0)),
+            withVolume.copy(volume = PlayerVolume(min = 0, level = 0, max = 256)),
+        )) {
+            val error = assertThrowsWireFormat { WireCodec.playerSnapshotEnvelope(bad, 1L) }
+            assertEquals(WireField.volume, error.field)
+        }
+
+        val command = PlayerVolumeCommand(id = "vol-1", playerGen = "gen-1", level = 10)
+        val encodedCommand = WireCodec.encode(WireCodec.playerVolumeCommandEnvelope(command, 2L))
+        assertEquals(command, (WireCodec.decode(encodedCommand) as WireMessage.Known).payload)
+        assertFalse(command.toString().contains("vol-1"))
+        assertFalse(command.toString().contains("gen-1"))
+        assertTrue(encodedCommand.toByteArray(Charsets.UTF_8).size <= PlayerRemoteLimits.MAX_COMMAND_BODY_UTF8_BYTES + 128)
+        for (bad in listOf(
+            command.copy(id = ""),
+            command.copy(playerGen = "bad gen"),
+            command.copy(level = -1),
+            command.copy(level = PlayerRemoteLimits.MAX_VOLUME_LEVEL + 1),
+        )) {
+            assertThrowsWireFormat { WireCodec.playerVolumeCommandEnvelope(bad, 2L) }
+        }
     }
 
 }

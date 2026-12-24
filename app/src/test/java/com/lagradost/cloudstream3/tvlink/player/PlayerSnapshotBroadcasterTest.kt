@@ -4,6 +4,7 @@ import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
 import java.util.concurrent.Executor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlayerSnapshotBroadcasterTest {
@@ -75,4 +76,20 @@ class PlayerSnapshotBroadcasterTest {
         broadcaster.publish(snapshot(2L))
         assertFalse(executor.tasks.isNotEmpty())
     }
+
+    @Test
+    fun live_target_count_gates_the_sampling_loop() {
+        val broadcaster = PlayerSnapshotBroadcaster(executor = ManualExecutor())
+        assertFalse(broadcaster.hasTargets())
+        broadcaster.register("phone-1") { true }
+        assertTrue(broadcaster.hasTargets())
+        broadcaster.register("phone-2") { true }
+        broadcaster.unregister("phone-1")
+        assertTrue(broadcaster.hasTargets())
+        broadcaster.unregister("phone-2")
+        assertFalse(broadcaster.hasTargets())
+        broadcaster.close()
+        assertFalse(broadcaster.hasTargets())
+    }
+
 }

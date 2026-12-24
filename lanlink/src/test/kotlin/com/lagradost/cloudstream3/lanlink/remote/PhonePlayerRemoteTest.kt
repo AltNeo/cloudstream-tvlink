@@ -4,6 +4,7 @@ import com.lagradost.cloudstream3.lanlink.wire.PlayerAction
 import com.lagradost.cloudstream3.lanlink.wire.PlayerOption
 import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionGroup
 import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
+import com.lagradost.cloudstream3.lanlink.wire.PlayerVolume
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -105,7 +106,7 @@ class PhonePlayerRemoteTest {
     fun pending_times_out_after_five_seconds_and_failure_clears_on_next_snapshot() {
         val remote = PhonePlayerRemote(newId = { "cmd-1" })
         remote.onSessionConnected(session, 0L)
-        remote.onSnapshot(session, snapshot(), 100L)
+        remote.onSnapshot(session, snapshot(playing = false), 100L)
         assertNotNull(remote.issueCommand(PlayerAction.pause, null, 1_000L))
         assertFalse(remote.tick(5_999L))
         assertTrue(remote.view.pending)
@@ -152,7 +153,7 @@ class PhonePlayerRemoteTest {
     @Test
     fun option_selection_pending_validation_and_timeout() {
         val remote = PhonePlayerRemote(newId = { "opt-cmd" })
-        val withOptions = snapshot(gen = "gen-opt", seq = 1L).copy(
+        val withOptions = snapshot(gen = "gen-opt", seq = 1L, playing = false).copy(
             sourceOptions = listOf(
                 PlayerOption(11L, "Source A"),
                 PlayerOption(12L, "Hidden", "Hidden by profile"),
@@ -306,7 +307,7 @@ class PhonePlayerRemoteTest {
     @Test
     fun reconnect_while_option_pending_clears_pending_option_and_view_for_immediate_commands() {
         val remote = PhonePlayerRemote()
-        val withOptions = snapshot(gen = "gen-opt", seq = 1L).copy(
+        val withOptions = snapshot(gen = "gen-opt", seq = 1L, playing = false).copy(
             sourceOptions = listOf(
                 PlayerOption(11L, "Source A"),
                 PlayerOption(13L, "Source B"),
@@ -350,6 +351,129 @@ class PhonePlayerRemoteTest {
             "option command must not wait for old option timeout after reconnect",
             remote.issueOptionCommand(PlayerOptionGroup.source, 13L, 950L),
         )
+    }
+
+
+    @Test
+    fun volume_snapshot_is_truth_pending_is_exclusive_and_tv_remote_changes_update() {
+        val remote = PhonePlayerRemote(newId = { "vol-cmd" })
+        val withVolume = snapshot(gen = "gen-vol", seq = 1L, playing = false).copy(
+            volume = PlayerVolume(min = 2, level = 8, max = 15),
+        )
+        remote.onSessionConnected(session, 0L)
+        assertTrue(remote.onSnapshot(session, withVolume, 100L))
+        assertEquals(PlayerVolume(2, 8, 15), remote.view.volume)
+        assertNull("same level is a no-op", remote.issueVolumeCommand(8, 150L))
+        assertNull("below min rejected", remote.issueVolumeCommand(1, 150L))
+        assertNull("above max rejected", remote.issueVolumeCommand(16, 150L))
+
+        val outgoing = remote.issueVolumeCommand(10, 200L)
+        assertNotNull(outgoing)
+        assertEquals(10, outgoing!!.command.level)
+        assertEquals("gen-vol", outgoing.command.playerGen)
+        assertEquals("vol-cmd", outgoing.command.id)
+        assertEquals(10, remote.view.pendingVolumeLevel)
+        assertTrue(remote.view.pending)
+        assertEquals("no optimistic level", 8, remote.view.volume?.level)
+        assertNull("conflicts with play/pause", remote.issueCommand(PlayerAction.pause, null, 250L))
+        assertNull("conflicts with options", remote.issueOptionCommand(PlayerOptionGroup.source, 11L, 250L))
+        assertNull("conflicts with another volume", remote.issueVolumeCommand(11, 250L))
+
+        val confirmed = withVolume.copy(seq = 2L, volume = PlayerVolume(2, 10, 15))
+        assertTrue(remote.onSnapshot(session, confirmed, 300L))
+        assertNull(remote.view.pendingVolumeLevel)
+        assertFalse(remote.view.pending)
+        assertEquals(10, remote.view.volume?.level)
+
+        // TV-remote volume changes arrive as snapshot truth without any phone command.
+        val tvRemote = confirmed.copy(seq = 3L, volume = PlayerVolume(2, 5, 15))
+        assertTrue(remote.onSnapshot(session, tvRemote, 400L))
+        assertEquals(5, remote.view.volume?.level)
+
+        assertTrue(remote.onSnapshot(session, tvRemote.copy(seq = 4L, volume = null), 500L))
+        assertNull(remote.view.volume)
+        assertNull("unavailable volume cannot issue", remote.issueVolumeCommand(6, 550L))
+    }
+
+    @Test
+    fun volume_pending_times_out_and_clears_on_reconnect_before_fresh_commands() {
+        val remote = PhonePlayerRemote(newId = { "vol-id" })
+        val withVolume = snapshot(gen = "gen-vol", seq = 1L, playing = false).copy(
+            volume = PlayerVolume(min = 0, level = 8, max = 15),
+            sourceOptions = listOf(PlayerOption(11L, "A"), PlayerOption(13L, "B")),
+            selectedSourceId = 11L,
+        )
+        remote.onSessionConnected(session, 0L)
+        remote.onSnapshot(session, withVolume, 100L)
+        val first = remote.issueVolumeCommand(10, 1_000L)
+        assertNotNull(first)
+        assertFalse(remote.tick(5_999L))
+        assertTrue(remote.tick(6_000L))
+        assertNull(remote.view.pendingVolumeLevel)
+        assertTrue(remote.view.failed)
+        assertTrue(remote.onSnapshot(session, withVolume.copy(seq = 2L), 7_000L))
+        assertFalse(remote.view.failed)
+
+        assertNotNull(remote.issueVolumeCommand(10, 7_100L))
+        remote.onSessionDisconnected(session, 7_200L)
+        assertNull(remote.view.pendingVolumeLevel)
+        remote.onSessionConnected(secondSession, 7_300L)
+        assertNull(remote.view.pendingVolumeLevel)
+        assertNull(remote.issueCommand(PlayerAction.pause, null, 7_350L))
+        assertTrue(remote.onSnapshot(secondSession, withVolume.copy(playerGen = "gen-new", seq = 1L), 7_400L))
+        assertFalse(remote.view.reconnecting)
+        assertNotNull("fresh snapshot allows immediate volume command", remote.issueVolumeCommand(9, 7_450L))
+        assertTrue(remote.onSnapshot(secondSession, withVolume.copy(playerGen = "gen-new", seq = 2L), 7_500L))
+        assertNotNull("fresh snapshot allows immediate play command", remote.issueCommand(PlayerAction.pause, null, 7_550L))
+    }
+
+
+    @Test
+    fun phone_position_extrapolates_while_playing_caps_and_corrects_from_next_snapshot() {
+        val remote = PhonePlayerRemote()
+        remote.onSessionConnected(session, 0L)
+        val playing = snapshot(seq = 1L, playing = true, positionMs = 10_000L, durationMs = 12_000L)
+        assertTrue(remote.onSnapshot(session, playing, 1_000L))
+        assertTrue(remote.needsTicker())
+        assertTrue(remote.tick(1_500L))
+        assertEquals(10_500L, remote.view.positionMs)
+        assertTrue(remote.tick(5_000L))
+        assertEquals(12_000L, remote.view.positionMs)
+        assertFalse(remote.tick(6_000L))
+        assertEquals(12_000L, remote.view.positionMs)
+
+        // Next snapshot corrects the extrapolated clock and becomes the new base.
+        val corrected = playing.copy(seq = 2L, positionMs = 4_000L)
+        assertTrue(remote.onSnapshot(session, corrected, 7_000L))
+        assertEquals(4_000L, remote.view.positionMs)
+        assertTrue(remote.tick(8_500L))
+        assertEquals(5_500L, remote.view.positionMs)
+
+        // Paused snapshot freezes and stops the ticker demand.
+        val paused = corrected.copy(seq = 3L, playing = false, positionMs = 6_000L)
+        assertTrue(remote.onSnapshot(session, paused, 9_000L))
+        assertFalse(remote.needsTicker())
+        assertFalse(remote.tick(20_000L))
+        assertEquals(6_000L, remote.view.positionMs)
+    }
+
+    @Test
+    fun ticker_is_needed_only_for_deadlines_or_visible_playing_bar() {
+        val remote = PhonePlayerRemote()
+        remote.onSessionConnected(session, 0L)
+        assertFalse(remote.needsTicker())
+        remote.onSnapshot(session, snapshot(seq = 1L, playing = false), 100L)
+        assertFalse(remote.needsTicker())
+        remote.onSessionDisconnected(session, 1_000L)
+        assertTrue("reconnect retention deadline needs ticker", remote.needsTicker())
+        assertFalse(remote.tick(10_999L))
+        assertTrue(remote.tick(11_000L))
+        assertFalse("hidden bar stops ticker", remote.needsTicker())
+        remote.onSessionConnected(secondSession, 12_000L)
+        remote.onSnapshot(secondSession, snapshot(gen = "gen-2", seq = 1L, playing = true), 12_100L)
+        assertTrue("visible playing bar needs ticker", remote.needsTicker())
+        assertNotNull(remote.issueCommand(PlayerAction.pause, null, 12_200L))
+        assertTrue("pending command needs ticker", remote.needsTicker())
     }
 
 }

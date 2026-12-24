@@ -3,6 +3,7 @@ package com.lagradost.cloudstream3.tvlink.player
 import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteView
 import com.lagradost.cloudstream3.lanlink.wire.PlayerAction
 import com.lagradost.cloudstream3.lanlink.wire.PlayerOption
+import com.lagradost.cloudstream3.lanlink.wire.PlayerVolume
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -77,6 +78,30 @@ class PlayerMediaTextTest {
         assertEquals("✓ English", PlayerMediaText.optionLabel(enabled, selected = true))
         assertEquals("Hidden", PlayerMediaText.optionLabel(disabled, selected = false))
         assertEquals("Off", PlayerOption(3L, "Off").label)
+    }
+
+
+    @Test
+    fun volume_labels_fallback_gate_and_nonzero_min_slider_are_pure() {
+        val volume = PlayerVolume(min = 2, level = 8, max = 15)
+        val base = PlayerRemoteView(visible = true, active = true, volume = volume)
+        assertTrue(PlayerMediaText.canSetVolume(base))
+        assertFalse(PlayerMediaText.canSetVolume(base.copy(volume = null)))
+        assertFalse(PlayerMediaText.canSetVolume(base.copy(reconnecting = true)))
+        assertFalse(PlayerMediaText.canSetVolume(base.copy(pendingVolumeLevel = 10)))
+        assertFalse(PlayerMediaText.canSetVolume(base.copy(pendingAction = PlayerAction.pause)))
+        assertFalse(PlayerMediaText.canSetVolume(base.copy(visible = false)))
+        assertEquals("Volume", PlayerMediaText.VOLUME)
+        assertEquals("TV volume", PlayerMediaText.VOLUME_SLIDER_LABEL)
+        assertEquals("Use the TV remote for volume", PlayerMediaText.USE_TV_REMOTE_VOLUME)
+        assertEquals(2, PlayerMediaText.volumeTargetFromSlider(volume, 1.0f))
+        assertEquals(2, PlayerMediaText.volumeTargetFromSlider(volume, 2.4f))
+        assertEquals(3, PlayerMediaText.volumeTargetFromSlider(volume, 2.6f))
+        assertEquals(15, PlayerMediaText.volumeTargetFromSlider(volume, 99f))
+        assertNull(PlayerMediaText.volumeTargetFromSlider(volume, Float.NaN))
+        assertEquals(12, PlayerMediaText.volumeSteps(volume))
+        assertEquals(0, PlayerMediaText.volumeSteps(PlayerVolume(0, 0, 1)))
+        assertEquals(0, PlayerMediaText.volumeSteps(PlayerVolume(0, 0, 255)))
     }
 
 }
