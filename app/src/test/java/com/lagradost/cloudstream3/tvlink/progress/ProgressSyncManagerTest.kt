@@ -787,4 +787,32 @@ class ProgressSyncManagerTest {
         rig.link.pump()
         assertEquals("exactly one reload after it closed", base + 1, rig.homeRefreshesA.get())
     }
+
+    @Test
+    fun hand_removal_tombstones_survive_a_fingerprint_rebuild_unless_the_restored_data_holds_the_card() {
+        val rig = Rig()
+        rig.portA.seed(); rig.portA.seed(parentId = -303, url = "https://media.example/other")
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 2_000L, false)
+        rig.portA.resumes[-303] = ProgressStoredResume(-303, -3001, 1, 1, 2_100L, false)
+        rig.managerARef.currentState() // state built from upstream
+        rig.portA.resumes.remove(-202)
+        rig.managerARef.onLocalResumeRemovedForTest(-202, finishedByPlayer = false, nowMs = 5_000L)
+        rig.link.pump()
+        val removedKey = progressCardKey("P", "https://media.example/show?opaque=1")
+        assertTrue(rig.managerARef.currentState()!!.manualRemoved.containsKey(removedKey))
+        // A CloudStream backup restore changes upstream behind our back (a different card set).
+        rig.portA.resumes[-303] = ProgressStoredResume(-303, -3001, 3, 1, 9_000L, false)
+        fun restart() = TvLinkProgressSyncManager(
+            port = rig.portA, persistence = rig.persistA, transport = rig.link.transportFor({ rig.managerBRef }),
+            authorizePeer = { _, _ -> true }, clock = { rig.now },
+            actor = ManualExec("r-actor"), lane = ManualExec("r-lane"),
+        )
+        val rebuilt = restart().currentState()!!
+        assertTrue("tombstone kept across the rebuild", rebuilt.manualRemoved.containsKey(removedKey))
+        // If the restored data itself contains the card, the tombstone no longer applies.
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 9_500L, false)
+        val withCard = restart().currentState()!!
+        assertTrue(!withCard.manualRemoved.containsKey(removedKey))
+        assertNotNull(withCard.cards[removedKey])
+    }
 }

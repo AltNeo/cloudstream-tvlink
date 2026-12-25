@@ -137,7 +137,19 @@ internal class TvLinkProgressSyncManager(
                 persistence.saveBackup(key, loaded)
                 log("progress sync rebuild reason=upstream-changed cards=${loaded.state.cards.size}")
             }
-            initializeFromUpstreamLocked().copy(fingerprint = fingerprint)
+            val rebuilt = initializeFromUpstreamLocked()
+            if (loaded == null) {
+                rebuilt.copy(fingerprint = fingerprint)
+            } else {
+                // Hand-removal tombstones survive a rebuild unless the restored data itself holds the card.
+                val keepCards = loaded.state.manualRemoved.filterKeys { it !in rebuilt.state.cards }
+                val keepRaw = loaded.rawManualRemoved.filterKeys { it !in rebuilt.rawParents }
+                rebuilt.copy(
+                    state = rebuilt.state.copy(manualRemoved = rebuilt.state.manualRemoved + keepCards),
+                    rawManualRemoved = rebuilt.rawManualRemoved + keepRaw,
+                    fingerprint = fingerprint,
+                )
+            }
         }
         data = resolved
         loadedProfileKey = key
@@ -438,6 +450,12 @@ internal class TvLinkProgressSyncManager(
             )
             episodeInfos = episodeInfos + (key to epInfo)
             rawEpisodes = rawEpisodes + (episodeId to key)
+            // A save whose position hook is still queued belongs to this very identity: take it in now.
+            latestPos.remove(episodeId)?.let { e ->
+                pending = pending + (episodeId to PendingPosition(
+                    e.positionMs.coerceAtLeast(0L), e.durationMs.coerceAtLeast(0L), e.atMs, dated = true,
+                ))
+            }
             pending[episodeId]?.let { p ->
                 nextState = nextState.localPosition(key, p.positionMs, p.durationMs, p.timeMs, p.dated)
                 pending = pending - episodeId
@@ -469,8 +487,14 @@ internal class TvLinkProgressSyncManager(
                     writeCardUpstreamLocked(updated, card)
                 }
                 updated.state.positions[epKey]?.let { pos ->
-                    TvLinkProgressHooks.suppressHooks {
-                        port.writePosition(episodeId, pos.positionMs, pos.durationMs)
+                    val upstream = try { port.readPosition(episodeId) } catch (_: Throwable) { null }
+                    // Never replace what the user has here with something older or nearer.
+                    val keepUpstream = upstream != null && !pos.dated && upstream.positionMs >= pos.positionMs ||
+                        upstream != null && pos.dated && pos.timeMs <= 0L
+                    if (!keepUpstream && (upstream == null || upstream.positionMs != pos.positionMs)) {
+                        TvLinkProgressHooks.suppressHooks {
+                            port.writePosition(episodeId, pos.positionMs, pos.durationMs)
+                        }
                     }
                 }
             }
@@ -564,7 +588,11 @@ internal class TvLinkProgressSyncManager(
         actor.execute {
             playerAttached = false
             activeRawEpisodeId = null
-            val current = ensureDataLocked()
+            val loaded = ensureDataLocked()
+            // Saves that landed while the player was closing are taken in before deferred values are written.
+            val current = loaded?.let {
+                reconcileKeysLocked(it, it.state.deferredPositions.keys, it.state.deferredCards.keys)
+            }
             if (current != null) {
                 val before = current.state
                 val after = before.clearActive()
@@ -830,12 +858,29 @@ internal class TvLinkProgressSyncManager(
      * (a save whose hook is still queued, or a value written by something else).
      */
     private fun reconcileLocalLocked(start: PersistedProgress, page: ProgressEntryPage): PersistedProgress {
-        var cur = start
-        val now = clock()
+        val epKeys = ArrayList<String>()
+        val cardKeys = ArrayList<String>()
         for (wire in page.positions) {
             val api = canonicalApi(wire.apiName)
             val url = canonicalUrl(wire.url) ?: continue
-            val epKey = progressEpisodeKey(api, url, canonicalDub(wire.dubKey), wire.season, wire.episode)
+            epKeys += progressEpisodeKey(api, url, canonicalDub(wire.dubKey), wire.season, wire.episode)
+        }
+        for (wire in page.cards) {
+            val api = canonicalApi(wire.apiName)
+            val url = canonicalUrl(wire.url) ?: continue
+            cardKeys += progressCardKey(api, url)
+        }
+        return reconcileKeysLocked(start, epKeys, cardKeys)
+    }
+
+    private fun reconcileKeysLocked(
+        start: PersistedProgress,
+        epKeys: Collection<String>,
+        cardKeys: Collection<String>,
+    ): PersistedProgress {
+        var cur = start
+        val now = clock()
+        for (epKey in epKeys) {
             val id = cur.episodeInfos[epKey]?.episodeId ?: continue
             latestPos.remove(id)?.let { cur = posWriteLocked(cur, id, it) }
             val up = try { port.readPosition(id) } catch (_: Throwable) { null } ?: continue
@@ -849,10 +894,7 @@ internal class TvLinkProgressSyncManager(
                 )
             }
         }
-        for (wire in page.cards) {
-            val api = canonicalApi(wire.apiName)
-            val url = canonicalUrl(wire.url) ?: continue
-            val cardKey = progressCardKey(api, url)
+        for (cardKey in cardKeys) {
             val parentId = cur.cardInfos[cardKey]?.takeIf { it.localParentKnown }?.parentId
                 ?: cur.rawParents.entries.firstOrNull { it.value == cardKey }?.key
                 ?: continue

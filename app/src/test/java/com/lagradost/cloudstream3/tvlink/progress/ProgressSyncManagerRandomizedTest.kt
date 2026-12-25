@@ -26,8 +26,7 @@ class ProgressSyncManagerRandomizedTest {
         val positions = HashMap<Int, ProgressStoredPosition>()
     }
 
-    private class FakeStore(val rawBase: Int) : ProgressUpstreamPort {
-        override val isTv: Boolean = false
+    private class FakeStore(val rawBase: Int, override val isTv: Boolean = false) : ProgressUpstreamPort {
         var profile = "main"
         val byProfile = HashMap<String, StoreData>()
         val writtenIdsByProfile = HashMap<String, MutableSet<Int>>()
@@ -98,6 +97,14 @@ class ProgressSyncManagerRandomizedTest {
                 add(Message(target(), sourcePeer, token, generation, page)); return true
             }
         }
+        /** Hands queued frames to their managers WITHOUT draining any lane (their tasks wait in the actors). */
+        fun deliverQueued() {
+            while (true) {
+                val item = synchronized(queue) { if (queue.isEmpty()) null else queue.removeFirst() } ?: return
+                item.target.onProgressPayload(item.peer, item.token, item.generation, item.payload)
+            }
+        }
+
         fun pump(max: Int = 400) {
             var rounds = 0
             while (rounds++ < max) {
@@ -291,5 +298,99 @@ class ProgressSyncManagerRandomizedTest {
         val elapsedMs = (System.nanoTime() - started) / 1_000_000L
         assertEquals(500, seedsRun)
         assertTrue("500 manager seeds must finish in <20s (took ${elapsedMs}ms)", elapsedMs < 20_000L)
+    }
+
+    // ---------- orderings nobody thought of: auto-advance, racing saves, restores, imported ids ----------
+
+    @Test
+    fun randomized_orderings_auto_advance_races_restores_and_imported_ids_converge() {
+        val started = System.nanoTime()
+        var restoreSeeds = 0
+        for (seed in 0 until 500) {
+            val rng = Random(seed.toLong() * 7919L + 5L)
+            val logs = ArrayList<String>()
+            val link = Link()
+            val storeA = FakeStore(10_000)
+            val storeB = FakeStore(20_000, isTv = rng.nextInt(3) == 0) // sometimes a TV: it may import
+            val a = Device(storeA)
+            val b = Device(storeB)
+            link.execs = { a.execs() + b.execs() }
+            a.newManager(link.transport({ b.manager }, "A"), "A", logs)
+            b.newManager(link.transport({ a.manager }, "B"), "B", logs)
+            openSession(link, a, b)
+            var t = 1_000_000L
+            val latest = HashMap<Int, Long>() // episode -> position of the latest dated viewing (true time)
+            var restored = false
+
+            fun play(dev: Device, ep: Int, pos: Long, race: Boolean) {
+                a.now = t; b.now = t
+                val store = dev.store
+                val parent = parentId(store, 0)
+                val eid = episodeId(store, 0, 1, ep)
+                store.data().headers[parent] = ProgressStoredHeader(api(0), url(0), "TvSeries", "Show 0", null, 100L)
+                store.data().resumes[parent] = ProgressStoredResume(parent, eid, ep, 1, t, false)
+                store.data().positions[eid] = ProgressStoredPosition(pos, 300_000L)
+                // race: queued remote entries reach this device's actor BEFORE the hook for the save that
+                // already landed upstream.
+                if (race) link.deliverQueued()
+                dev.manager.onLocalResumeWriteForTest(parent, eid, ep, 1, t)
+                dev.manager.onLocalPosWriteForTest(eid, pos, 300_000L, t + 1L)
+                latest[ep] = pos
+                t += 3_000L
+            }
+
+            repeat(4 + rng.nextInt(7)) {
+                val dev = if (rng.nextBoolean()) a else b
+                val other = if (dev === a) b else a
+                when (rng.nextInt(6)) {
+                    0 -> play(dev, 1 + rng.nextInt(2), 10_000L + rng.nextInt(250_000), race = false)
+                    1 -> play(dev, 1 + rng.nextInt(2), 10_000L + rng.nextInt(250_000), race = true)
+                    2 -> { // auto-advance while the peer's newer entries for the new episode arrive
+                        dev.manager.onPlayerActive(if (rng.nextBoolean()) null else episodeId(dev.store, 0, 1, 1))
+                        play(dev, 1, 100_000L + rng.nextInt(100_000), race = false)
+                        play(dev, 2, 5_000L + rng.nextInt(50_000), race = rng.nextBoolean())
+                        play(other, 2, 120_000L + rng.nextInt(100_000), race = false)
+                        link.pump()
+                        dev.manager.onPlayerClosed()
+                    }
+                    3 -> if (rng.nextInt(4) == 0 && !restored) {
+                        link.pump()
+                        val backup = dev.persistence.latestBackup("main")
+                        if (backup != null && dev.manager.restoreLatestBackup()) {
+                            restored = true
+                            backup.upstream?.let { snap ->
+                                assertEquals(
+                                    "seed $seed: restore returns the captured resumes",
+                                    snap.resumes.map { it.parentId to it.episodeId }.toSet(),
+                                    dev.store.data().resumes.values.map { it.parentId to it.episodeId }.toSet(),
+                                )
+                            }
+                        }
+                    }
+                    4 -> { link.pump(); reconnect(link, a, b, "t${rng.nextInt(1000)}", 1L + rng.nextInt(50)) }
+                    else -> link.pump()
+                }
+            }
+            link.pump()
+            if (!restored) {
+                // A restore is the user's explicit rollback of one device; everything else must converge.
+                reconnect(link, a, b, "final", 99L)
+                link.pump()
+                for (ep in 1..2) {
+                    val pa = storeA.data().positions[episodeId(storeA, 0, 1, ep)]?.positionMs
+                    val pb = storeB.data().positions[episodeId(storeB, 0, 1, ep)]?.positionMs
+                    val want = latest[ep]
+                    if (want != null) {
+                        if (pa != null) assertEquals("seed $seed ep$ep A holds the latest viewing", want, pa)
+                        if (pb != null) assertEquals("seed $seed ep$ep B holds the latest viewing", want, pb)
+                    }
+                }
+            } else restoreSeeds++
+            assertTrue("seed $seed: A never writes B's raw space", storeA.written().none { it in 20_000..29_999 })
+            if (!storeB.isTv) assertTrue("seed $seed: phone B never writes A's raw space", storeB.written().none { it in 10_000..19_999 })
+        }
+        assertTrue("restore path exercised", restoreSeeds > 0)
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+        assertTrue("500 seeds must finish in <20s (took ${elapsedMs}ms)", elapsedMs < 20_000L)
     }
 }

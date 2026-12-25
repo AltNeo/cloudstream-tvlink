@@ -172,7 +172,8 @@ internal class InMemoryProgressPersistence : ProgressPersistence {
         while (ring.size > 3) ring.removeLast()
     }
 
-    override fun latestBackup(profileKey: String): PersistedProgress? = backups[profileKey]?.firstOrNull()
+    override fun latestBackup(profileKey: String): PersistedProgress? =
+        backups[profileKey]?.firstOrNull() ?: firstBackups[profileKey]
 
     override fun backupCount(profileKey: String): Int = backups[profileKey]?.size ?: 0
     override fun hasAnyState(): Boolean = values.isNotEmpty()
