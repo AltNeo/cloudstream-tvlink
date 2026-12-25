@@ -62,6 +62,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalConfiguration
@@ -91,10 +93,13 @@ import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteLimits
 import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteSeek
 import com.lagradost.cloudstream4.compose.CloudStreamThemeAppSettings
 import com.lagradost.cloudstream3.tvlink.TvLink
+import java.lang.ref.WeakReference
 import java.util.Locale
 import java.util.WeakHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
@@ -179,6 +184,7 @@ internal object PlayerMediaText {
         view.visible && view.active && !view.reconnecting && !view.pending
 
     fun episodeNavLine(view: PlayerRemoteView): String? = when {
+        view.pendingEpisodeAction == PlayerEpisodeAction.cancel -> null
         !view.episodeNotice.isNullOrBlank() -> view.episodeNotice
         !view.findingTitle.isNullOrBlank() -> view.findingTitle
         view.countdownSeconds != null -> {
@@ -187,6 +193,12 @@ internal object PlayerMediaText {
         }
         else -> null
     }
+
+    /** Countdown actions disappear at once once Cancel/Play now is in flight. */
+    fun showCountdownRow(view: PlayerRemoteView): Boolean =
+        view.countdownSeconds != null && view.episodeNotice == null && view.findingTitle == null &&
+            view.pendingEpisodeAction != PlayerEpisodeAction.cancel &&
+            view.pendingEpisodeAction != PlayerEpisodeAction.playNow
 
     fun seekTargetBy(view: PlayerRemoteView, deltaMs: Long): Long? {
         val max = when {
@@ -236,6 +248,38 @@ internal object TvLinkBarVisibility {
         destinationId !in hiddenDestinationIds &&
         playerActive &&
         !castActive
+
+    /** The result overlay is below the hidden bottom nav; the holder sits above the nav only when visible. */
+    fun needsBottomInset(restrictToResultPage: Boolean, bottomNavVisible: Boolean): Boolean =
+        restrictToResultPage || !bottomNavVisible
+}
+
+internal data class PhoneBarLayoutState(
+    val owner: WeakReference<ComponentActivity>? = null,
+    val token: Any? = null,
+    val visible: Boolean = false,
+    val topInWindowPx: Int = 0,
+) {
+    override fun toString(): String =
+        "PhoneBarLayoutState(visible=$visible, hasTop=${topInWindowPx > 0})"
+}
+
+/** Shares the measured phone bar top with the handoff overlay so cards sit above the full bar. */
+internal object TvLinkPhoneBarLayout {
+    private val mutable = MutableStateFlow(PhoneBarLayoutState())
+    val state: StateFlow<PhoneBarLayoutState> = mutable
+
+    fun update(activity: ComponentActivity, token: Any, topInWindowPx: Int) {
+        mutable.value = PhoneBarLayoutState(WeakReference(activity), token, visible = true, topInWindowPx = topInWindowPx)
+    }
+
+    fun clear(token: Any) {
+        if (mutable.value.token === token) mutable.value = PhoneBarLayoutState()
+    }
+
+    internal fun resetForTest() {
+        mutable.value = PhoneBarLayoutState()
+    }
 }
 
 private val holderHiddenDestinations = setOf(
@@ -421,24 +465,32 @@ internal fun TvLinkMediaBar(
                 color = MaterialTheme.colorScheme.primary,
                 trackColor = MaterialTheme.colorScheme.surface,
             )
-            if (view.countdownSeconds != null && view.episodeNotice == null && view.findingTitle == null) {
+            if (PlayerMediaText.showCountdownRow(view)) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    OutlinedButton(
-                        onClick = { onEpisodeAction(PlayerEpisodeAction.cancel) },
-                        enabled = PlayerMediaText.canEpisodeAction(view),
-                        modifier = Modifier.heightIn(min = 40.dp),
-                    ) { Text(PlayerMediaText.CANCEL) }
-                    Button(
-                        onClick = { onEpisodeAction(PlayerEpisodeAction.playNow) },
-                        enabled = PlayerMediaText.canEpisodeAction(view),
-                        modifier = Modifier.heightIn(min = 40.dp),
-                    ) { Text(PlayerMediaText.PLAY_NOW) }
+                    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                        OutlinedButton(
+                            onClick = { onEpisodeAction(PlayerEpisodeAction.cancel) },
+                            enabled = PlayerMediaText.canEpisodeAction(view),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Text(PlayerMediaText.CANCEL, maxLines = 1, softWrap = false)
+                        }
+                        Button(
+                            onClick = { onEpisodeAction(PlayerEpisodeAction.playNow) },
+                            enabled = PlayerMediaText.canEpisodeAction(view),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Text(PlayerMediaText.PLAY_NOW, maxLines = 1, softWrap = false)
+                        }
+                    }
                 }
             }
         }
@@ -693,7 +745,7 @@ private fun EpisodeActionSection(
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             )
         }
-        if (view.countdownSeconds != null && view.episodeNotice == null && view.findingTitle == null) {
+        if (PlayerMediaText.showCountdownRow(view)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
@@ -1266,10 +1318,14 @@ private fun PhoneBarContent(
         }
     }
     var destinationId by remember(activity) { mutableStateOf(currentDestinationId(activity)) }
+    var bottomNavVisible by remember(activity) {
+        mutableStateOf(activity.findViewById<View?>(R.id.nav_view)?.visibility == View.VISIBLE)
+    }
     LaunchedEffect(activity, lifecycleStarted) {
         if (!lifecycleStarted) return@LaunchedEffect
         while (true) {
             destinationId = currentDestinationId(activity)
+            bottomNavVisible = activity.findViewById<View?>(R.id.nav_view)?.visibility == View.VISIBLE
             delay(150L)
         }
     }
@@ -1314,10 +1370,22 @@ private fun PhoneBarContent(
             }
         }
     }
+    val barLayoutToken = remember(activity) { Any() }
+    DisposableEffect(activity, showBar) {
+        if (!showBar) TvLinkPhoneBarLayout.clear(barLayoutToken)
+        onDispose { TvLinkPhoneBarLayout.clear(barLayoutToken) }
+    }
     val barContent: @Composable () -> Unit = {
         TvLinkMediaBar(
             view = playerView,
             artwork = artwork,
+            modifier = Modifier.onGloballyPositioned { coordinates ->
+                TvLinkPhoneBarLayout.update(
+                    activity = activity,
+                    token = barLayoutToken,
+                    topInWindowPx = coordinates.positionInWindow().y.roundToInt(),
+                )
+            },
             onTogglePlayPause = {
                 val action = if (playerView.playing) PlayerAction.pause else PlayerAction.play
                 TvLink.sendPhonePlayerAction(action)
@@ -1348,7 +1416,13 @@ private fun PhoneBarContent(
                 }
             }
         } else {
-            barContent()
+            val needInset = TvLinkBarVisibility.needsBottomInset(
+                restrictToResultPage = false,
+                bottomNavVisible = bottomNavVisible,
+            )
+            Box(modifier = if (needInset) Modifier.navigationBarsPadding() else Modifier) {
+                barContent()
+            }
         }
     }
     if (sheetOpen && playerView.visible && (!restrictToResultPage || showBar)) {

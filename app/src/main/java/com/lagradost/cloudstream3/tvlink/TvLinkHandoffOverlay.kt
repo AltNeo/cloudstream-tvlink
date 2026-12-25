@@ -28,14 +28,19 @@ import com.lagradost.cloudstream3.tvlink.handoff.tvTargetLabel
 /** One status line the card shows. Pure so the exact words are unit-testable. */
 internal data class HandoffCardText(val lines: List<String>, val canPlayHere: Boolean)
 
-internal fun handoffCardText(status: TvHandoffStatus, connecting: String? = null, retryable: Boolean = false): HandoffCardText? =
+internal fun handoffCardText(
+    status: TvHandoffStatus,
+    connecting: String? = null,
+    retryable: Boolean = false,
+    mediaBarShowsPlayback: Boolean = false,
+): HandoffCardText? =
     if (connecting != null) HandoffCardText(listOf(HandoffText.connecting(connecting)), false)
     else when (status) {
     TvHandoffStatus.Idle -> null
     is TvHandoffStatus.Sending -> HandoffCardText(
         listOf(HandoffText.sending(status.tvName)), false,
     )
-    is TvHandoffStatus.Playing -> HandoffCardText(
+    is TvHandoffStatus.Playing -> if (mediaBarShowsPlayback) null else HandoffCardText(
         listOf(HandoffText.playing(status.tvName)), false,
     )
     is TvHandoffStatus.CantPlay -> HandoffCardText(
@@ -43,6 +48,23 @@ internal fun handoffCardText(status: TvHandoffStatus, connecting: String? = null
         status.canPlayHere,
     )
     TvHandoffStatus.Declined -> HandoffCardText(listOf(BindingConsentText.DECLINED), false)
+}
+
+/**
+ * Computes extra bottom padding so the card sits above the full phone bar (including the
+ * countdown row), never over it. [barTopPx] is the media bar's measured top in window pixels.
+ */
+internal object HandoffCardPlacement {
+    fun extraBottomPaddingPx(
+        hostBottomPx: Int,
+        barTopPx: Int?,
+        safeBottomPx: Int,
+        basePaddingPx: Int,
+        gapPx: Int,
+    ): Int {
+        if (barTopPx == null || hostBottomPx <= barTopPx) return 0
+        return (hostBottomPx - barTopPx + gapPx - safeBottomPx - basePaddingPx).coerceAtLeast(0)
+    }
 }
 
 /**
@@ -57,9 +79,15 @@ internal fun TvLinkHandoffOverlay(
     onPlayHere: () -> Unit,
     onClear: () -> Unit,
     onRetry: () -> Unit = {},
+    mediaBarShowsPlayback: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     if (!state.visible) return
+    val picker = state.picker
+    val card = if (picker == null) {
+        handoffCardText(state.status, state.connecting, state.retryable, mediaBarShowsPlayback)
+    } else null
+    if (picker == null && card == null && state.notice == null) return
     BackHandler(onBack = onClear)
     Box(modifier = modifier.safeDrawingPadding().padding(12.dp), contentAlignment = Alignment.BottomCenter) {
         Surface(
@@ -72,7 +100,6 @@ internal fun TvLinkHandoffOverlay(
                 state.notice?.let { notice ->
                     Text(notice, style = MaterialTheme.typography.bodyMedium)
                 }
-                val picker = state.picker
                 if (picker != null) {
                     Text(HandoffText.PICKER_TITLE, style = MaterialTheme.typography.titleMedium)
                     picker.rows.forEach { row ->
@@ -88,7 +115,6 @@ internal fun TvLinkHandoffOverlay(
                         Text(BindingConsentText.CANCEL)
                     }
                 } else {
-                    val card = handoffCardText(state.status, state.connecting, state.retryable)
                     if (card != null) {
                         Column(
                             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },

@@ -32,6 +32,18 @@ class PlayerEpisodeUiTest {
             EPISODE_UNREACHABLE_TEXT,
             PlayerMediaText.episodeNavLine(base.copy(episodeNotice = EPISODE_UNREACHABLE_TEXT)),
         )
+        // Cancel/Play now hides the countdown row and line immediately on the phone.
+        val countdown = base.copy(countdownSeconds = 9, pendingEpisodeAction = null)
+        assertTrue(PlayerMediaText.showCountdownRow(countdown))
+        assertFalse(PlayerMediaText.showCountdownRow(
+            countdown.copy(pendingEpisodeAction = com.lagradost.cloudstream3.lanlink.wire.PlayerEpisodeAction.cancel),
+        ))
+        assertFalse(PlayerMediaText.showCountdownRow(
+            countdown.copy(pendingEpisodeAction = com.lagradost.cloudstream3.lanlink.wire.PlayerEpisodeAction.playNow),
+        ))
+        assertNull(PlayerMediaText.episodeNavLine(
+            countdown.copy(pendingEpisodeAction = com.lagradost.cloudstream3.lanlink.wire.PlayerEpisodeAction.cancel),
+        ))
     }
 
     @Test
