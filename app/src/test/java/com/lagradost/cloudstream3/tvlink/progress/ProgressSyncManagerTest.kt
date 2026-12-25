@@ -157,6 +157,7 @@ class ProgressSyncManagerTest {
             link.mainThread = Thread.currentThread()
         }
         val homeRefreshesA = java.util.concurrent.atomic.AtomicInteger()
+        val homeRefreshesB = java.util.concurrent.atomic.AtomicInteger()
         val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
         var now = 1_000_000L
         var managerA: TvLinkProgressSyncManager? = null
@@ -184,6 +185,7 @@ class ProgressSyncManagerTest {
                 clock = { now + bSkew },
                 log = { logs += "B:$it" },
                 actor = actorB, lane = laneB,
+                refreshHome = { homeRefreshesB.incrementAndGet() },
             )
         }
 
@@ -1093,11 +1095,20 @@ class ProgressSyncManagerTest {
         assertEquals(-1001, rig.portB.resumes[-202]?.episodeId)
         // Simulate what an older build left behind: the store lost the entry although the state has it.
         rig.portB.resumes.clear(); rig.portB.positions.clear()
+        rig.actorB.drain(advanceMs = 3_000L)
+        val before = rig.homeRefreshesB.get()
         rig.managerARef.onProgressSessionClosed("peer", "tok", 1L); rig.managerBRef.onProgressSessionClosed("peer", "tok", 1L)
         rig.managerARef.onProgressSessionOpened("peer", "tok2", 2L); rig.managerBRef.onProgressSessionOpened("peer", "tok2", 2L)
         rig.link.pump()
         assertEquals("card healed", -1001, rig.portB.resumes[-202]?.episodeId)
         assertEquals("position healed", 60_000L, rig.portB.positions[-1001]?.positionMs)
+        rig.actorB.drain(advanceMs = 3_000L)
+        assertEquals("Home refreshes once after a heal that wrote", before + 1, rig.homeRefreshesB.get())
+        // A second open with nothing left to heal does not refresh again.
+        rig.managerBRef.onProgressSessionClosed("peer", "tok2", 2L)
+        rig.managerBRef.onProgressSessionOpened("peer", "tok3", 3L)
+        rig.link.pump(); rig.actorB.drain(advanceMs = 3_000L)
+        assertEquals("no refresh when nothing was healed", before + 1, rig.homeRefreshesB.get())
     }
 
     @Test

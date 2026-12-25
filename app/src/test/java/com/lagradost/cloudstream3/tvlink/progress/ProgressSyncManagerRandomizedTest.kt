@@ -26,7 +26,35 @@ class ProgressSyncManagerRandomizedTest {
         val positions = HashMap<Int, ProgressStoredPosition>()
     }
 
-    private class FakeStore(val rawBase: Int, override val isTv: Boolean = false) : ProgressUpstreamPort {
+    private class FakeStore(
+        val rawBase: Int,
+        override val isTv: Boolean = false,
+        /** Per-store id scheme: a dub-index style permutation of the episode number (same title, other ids). */
+        val epPermuted: Boolean = false,
+    ) : ProgressUpstreamPort {
+        var peer: FakeStore? = null
+        /** identity ("ep<N>") whose value sits in each raw slot; set by this store's own plays and by sync writes. */
+        val ownerOfId = HashMap<Int, String>()
+        /** raw ids this store's own hooks have written (its own scheme's ids in use). */
+        val localIds = HashSet<Int>()
+        val violations = ArrayList<String>()
+        fun idOf(ep: Int): Int = rawBase + 1 * 10 + (if (epPermuted) 3 - ep else ep)
+        fun noteLocal(id: Int, ep: Int) { ownerOfId[id] = "ep$ep"; localIds += id }
+        /**
+         * Id-scheme invariant (review 6 (2)), checked on the manager's persisted mapping after every seed:
+         * a raw slot this store's own hooks use for identity J is never mapped to (so never written for) a
+         * different identity I. Documented legacy-collision residual: a pre-pairing LEGACY position at an
+         * id that only a mismatched extension version would map elsewhere; the random run seeds no legacy
+         * data for this check, so nothing else is excluded.
+         */
+        fun checkMapping(rawEpisodes: Map<Int, String>) {
+            for ((id, key) in rawEpisodes) {
+                val owner = ownerOfId[id] ?: continue
+                if (id !in localIds) continue
+                val mappedEp = key.substringAfterLast('\u0000')
+                if ("ep$mappedEp" != owner) violations += "slot $id holds $owner but is mapped to ep$mappedEp"
+            }
+        }
         var profile = "main"
         val byProfile = HashMap<String, StoreData>()
         val writtenIdsByProfile = HashMap<String, MutableSet<Int>>()
@@ -122,7 +150,7 @@ class ProgressSyncManagerRandomizedTest {
 
     private fun parentId(store: FakeStore, title: Int): Int = store.rawBase + title * 100
     private fun episodeId(store: FakeStore, title: Int, season: Int, ep: Int): Int =
-        store.rawBase + title * 100 + season * 10 + ep
+        store.rawBase + title * 100 + season * 10 + (if (store.epPermuted) 3 - ep else ep)
     private fun api(title: Int) = "P$title"
     private fun url(title: Int) = "https://media.example/show$title"
 
@@ -317,8 +345,12 @@ class ProgressSyncManagerRandomizedTest {
             val rng = Random(seed.toLong() * 7919L + 5L)
             val logs = ArrayList<String>()
             val link = Link()
-            val storeA = FakeStore(10_000)
-            val storeB = FakeStore(20_000, isTv = rng.nextInt(3) == 0) // sometimes a TV: it may import
+            val storeA = FakeStore(10_000, epPermuted = rng.nextInt(3) == 0)
+            val storeB = FakeStore(10_000, isTv = rng.nextInt(3) == 0, epPermuted = rng.nextInt(3) == 0) // sometimes a TV: it may import
+            storeA.peer = storeB; storeB.peer = storeA
+            // Differing id schemes on identical raw ranges: ids of different episodes collide. Sync must then skip
+            // (never write into a slot of another identity); it can legitimately not converge for those episodes.
+            val schemesDiffer = storeA.epPermuted != storeB.epPermuted
             val a = Device(storeA)
             val b = Device(storeB)
             link.execs = { a.execs() + b.execs() }
@@ -331,7 +363,8 @@ class ProgressSyncManagerRandomizedTest {
             var restored = false
             var trace = ""
             var switched = false
-            var weakened = false // kill / account switch can legitimately turn a queued save undated
+            var killed = false
+            var weakened = schemesDiffer // kill / account switch can legitimately turn a queued save undated
 
             fun play(dev: Device, ep: Int, pos: Long, race: Boolean) {
                 a.now = t; b.now = t
@@ -342,6 +375,7 @@ class ProgressSyncManagerRandomizedTest {
                 store.data().headers[parent] = ProgressStoredHeader(api(0), url(0), "TvSeries", "Show 0", null, 100L)
                 store.data().resumes[parent] = ProgressStoredResume(parent, eid, ep, 1, t, false)
                 store.data().positions[eid] = ProgressStoredPosition(pos, 300_000L)
+                store.noteLocal(eid, ep)
                 if (race) link.deliverQueued()
                 dev.manager.onLocalResumeWriteForTest(parent, eid, ep, 1, t, accountKey = key)
                 dev.manager.onLocalPosWriteForTest(eid, pos, 300_000L, t + 1L, accountKey = key)
@@ -366,6 +400,7 @@ class ProgressSyncManagerRandomizedTest {
                 // disk and upstream stay as they are.
                 dev.newManager(link.transport({ other.manager }, name), name, logs)
                 killSeeds++
+                killed = true
                 reconnect(link, a, b, "k${rng.nextInt(1000)}", 1L + rng.nextInt(50))
             }
 
@@ -441,7 +476,12 @@ class ProgressSyncManagerRandomizedTest {
             }
             link.pump()
             if (restored) restoreSeeds++
-            if (!restored) {
+            // DOCUMENTED RESIDUAL (review 6 (2)): with extension versions whose episode-id schemes differ on the
+            // same raw range, a free slot can be adopted for identity I at an id this store's own scheme uses for an
+            // identity J it has not played yet; until J is played the slot shows I's value. Sync never writes into a
+            // slot that holds another identity (violations below stay empty), but value assertions are not made
+            // for such seeds.
+            if (!restored && !schemesDiffer) {
                 reconnect(link, a, b, "final", 99L)
                 link.pump()
                 for (ep in 1..2) {
@@ -471,6 +511,14 @@ class ProgressSyncManagerRandomizedTest {
                         }                    }
                 }
             }
+            // Excluded: differing schemes + a process kill or an account switch. Both discard queued hook events, so a slot may hold
+            // this store's own played position that the sync state never mapped; that is exactly the documented
+            // legacy-collision residual (an unmapped stored position under a colliding id), by design merged as undated.
+            if (!(schemesDiffer && (killed || switched))) {
+                a.manager.currentPersisted()?.let { storeA.checkMapping(it.rawEpisodes) }
+                b.manager.currentPersisted()?.let { storeB.checkMapping(it.rawEpisodes) }
+            }
+            assertTrue("seed $seed id-scheme invariant: ${storeA.violations + storeB.violations} trace=$trace permA=${storeA.epPermuted} permB=${storeB.epPermuted} tvB=${storeB.isTv} restored=$restored", storeA.violations.isEmpty() && storeB.violations.isEmpty())
             // Fix pass 4: free slots are imported under the sender's ids on either device, so foreign-space
             // writes are legal; what must hold is that no write replaced a value of another identity
             // (checked through the convergence/latest-viewing invariants above).

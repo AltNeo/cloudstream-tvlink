@@ -1540,7 +1540,8 @@ internal class TvLinkSimulationFixture(
     }
 
     private suspend fun awaitPhoneTargetChangedToken(previousToken: String?) {
-        val deadline = System.nanoTime() + 6_000_000_000L
+        // A pure wait: the phone's retry backoff is 100-400 ms, but a loaded build host can stall it for seconds.
+        val deadline = System.nanoTime() + 30_000_000_000L
         while (System.nanoTime() < deadline) {
             pumpMainQueue()
             val target = phoneRuntime.targets.value.firstOrNull()

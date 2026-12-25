@@ -75,6 +75,8 @@ internal class TvLinkProgressSyncManager(
     @Volatile private var playerAttached = false
     private var lastPlayingSaveMs = Long.MIN_VALUE / 2
     private var restoreMode = false
+    /** Set when a heal pass really wrote to the store (a card/position that was missing): Home refreshes once. */
+    private var healWrote = false
     private companion object { const val PLAYING_SAVE_MS = 5_000L }
     @Volatile private var attachedEpisodeHint: Int? = null
     private var persistPending = false
@@ -158,6 +160,7 @@ internal class TvLinkProgressSyncManager(
             else -> reconcileLoadedLocked(key, loaded, fingerprint)
         }
         val healed = try { healLocked(resolved) } catch (_: Throwable) { resolved }
+        if (healWrote) { healWrote = false; homePending = true; scheduleHomeRefreshLocked() }
         data = healed
         loadedProfileKey = key
         persistence.save(key, healed)
@@ -770,6 +773,7 @@ internal class TvLinkProgressSyncManager(
             var opened = ensureDataLocked() ?: return@execute
             val key = loadedProfileKey ?: return@execute
             val healedOnOpen = try { healLocked(opened) } catch (_: Throwable) { opened }
+            if (healWrote) { healWrote = false; homePending = true; scheduleHomeRefreshLocked() }
             if (healedOnOpen != opened) { persistLocked(healedOnOpen, now = true); opened = healedOnOpen }
             attachedEpisodeHint?.takeIf { playerAttached && it != 0 }?.let { id ->
                 activeRawEpisodeId = id
@@ -1355,10 +1359,18 @@ internal class TvLinkProgressSyncManager(
         )
         if (nextState.cards[cardKey] != current.state.cards[cardKey] || needsUpstream) {
             headerWrite?.let { header ->
-                if (localParentKnown) TvLinkProgressHooks.suppressHooks { port.writeHeader(parentId, header) }
+                val hadHeader = heal && (try { port.readHeader(parentId) } catch (_: Throwable) { null }) != null
+                if (localParentKnown && !hadHeader) {
+                    TvLinkProgressHooks.suppressHooks { port.writeHeader(parentId, header) }
+                    if (heal) healWrote = true
+                }
             }
             val winning = nextState.cards[cardKey]
-            if (winning != null && !winning.finishedRemoved && localParentKnown && localEpisodeId != null) {
+            val storedResume = if (heal && localEpisodeId != null) try { port.readResume(parentId) } catch (_: Throwable) { null } else null
+            val resumeAlreadyThere = storedResume != null && storedResume.episodeId == localEpisodeId &&
+                winning != null && storedResume.updateTime == winning.timeMs
+            if (winning != null && !winning.finishedRemoved && localParentKnown && localEpisodeId != null && !resumeAlreadyThere) {
+                if (heal) healWrote = true
                 TvLinkProgressHooks.suppressHooks {
                     port.writeResume(
                         ProgressStoredResume(
@@ -1377,6 +1389,7 @@ internal class TvLinkProgressSyncManager(
                 nextState.positions[epKey]?.let { pos ->
                     val stored = try { port.readPosition(localEpisodeId) } catch (_: Throwable) { null }
                     if (stored == null || stored.positionMs != pos.positionMs || stored.durationMs != pos.durationMs) {
+                        if (heal) healWrote = true
                         TvLinkProgressHooks.suppressHooks {
                             port.writePosition(localEpisodeId, pos.positionMs, pos.durationMs)
                         }
@@ -1503,6 +1516,7 @@ internal class TvLinkProgressSyncManager(
                 nextState.positions[epKey]?.let { winning ->
                     val stored = try { port.readPosition(localEpisodeId) } catch (_: Throwable) { null }
                     if (stored == null || stored.positionMs != winning.positionMs || stored.durationMs != winning.durationMs) {
+                        if (heal) healWrote = true
                         TvLinkProgressHooks.suppressHooks {
                             port.writePosition(localEpisodeId, winning.positionMs, winning.durationMs)
                         }
