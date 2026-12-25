@@ -43,6 +43,15 @@ data class ProfileBindingSessionContext(
             eligibleLocalHost &&
             localAuthorized
 
+    /** Existing matching approved binding path: consent host foreground is not required. */
+    fun canSendWithBinding(): Boolean =
+        isValid() &&
+            pinned &&
+            authenticated &&
+            playGranted &&
+            localAuthorized &&
+            localProfile?.locked == false
+
     fun matchesBoundSession(peerId: String, token: String, generation: Long): Boolean =
         authenticatedPeerId == peerId && sessionToken == token && sessionGeneration == generation
 

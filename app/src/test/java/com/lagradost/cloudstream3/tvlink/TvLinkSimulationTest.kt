@@ -385,6 +385,7 @@ class TvLinkSimulationTest {
         var lockRef: Lock? = null
         try {
             fixture.start()
+            fixture.seedApprovedPhoneBinding()
             val lock = Lock(fixture).also { lockRef = it }
             val token = requireNotNull(fixture.phoneTarget).sessionToken
             lock.controller.onFinding("Living Room TV") // tap on "Play on <TV>"; upstream starts resolving links
@@ -395,7 +396,7 @@ class TvLinkSimulationTest {
             assertTrue(lock.controller.model.value.finding)
             assertEquals(0, lock.stops.get())
 
-            fixture.sendAndAwaitPlaying(episode(), listOf(link()), operationId = "op-find") // links arrived
+            fixture.sendAndAwaitPlaying(episode(id = -2002, episodeNumber = 2), listOf(link()), operationId = "op-find") // links arrived
             until(what = "live") { lock.controller.model.value.starting == null }
             assertEquals(token, fixture.phoneTarget?.sessionToken)
             fixture.sendPhoneAction(PlayerAction.pause)
@@ -407,11 +408,40 @@ class TvLinkSimulationTest {
     }
 
     @Test
+    fun consent_refused_while_locked_without_existing_binding() = runBlocking<Unit> {
+        val fixture = TvLinkSimulationFixture(folder.newFolder())
+        var lockRef: Lock? = null
+        try {
+            fixture.start()
+            val lock = Lock(fixture).also { lockRef = it }
+            lock.controller.onFinding("Living Room TV")
+            until(what = "service+hold at the tap") { lock.starts.get() == 1 && lock.holding }
+            fixture.setPhoneForeground(false)
+            advancePlayback(fixture, 5_000L)
+            val failure = try {
+                fixture.sendToTv(episode(), listOf(link()), operationId = "op-consent-locked")
+                null
+            } catch (error: AssertionError) {
+                error
+            }
+            assertTrue("expected NOT_READY refusal, got $failure", failure?.message?.contains("NOT_READY") == true)
+            assertNull(fixture.phoneWiring.backend.bindingConsentPrompt())
+            assertTrue(
+                fixture.phoneWiring.backend.consentState.value is
+                    com.lagradost.cloudstream3.tvlink.ProfileBindingConsentUiState.Idle,
+            )
+        } finally {
+            lockRef?.close(); fixture.close()
+        }
+    }
+
+    @Test
     fun send_then_lock_at_once_keeps_session_and_ends_in_a_controllable_player() = runBlocking<Unit> {
         val fixture = TvLinkSimulationFixture(folder.newFolder())
         var lockRef: Lock? = null
         try {
             fixture.start()
+            fixture.seedApprovedPhoneBinding()
             val lock = Lock(fixture).also { lockRef = it }
             val token = requireNotNull(fixture.phoneTarget).sessionToken
             val send = kotlinx.coroutines.GlobalScope.async {

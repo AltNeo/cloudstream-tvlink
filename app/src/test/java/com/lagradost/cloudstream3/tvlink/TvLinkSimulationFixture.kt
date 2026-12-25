@@ -996,6 +996,7 @@ internal class TvLinkSimulationFixture(
 
     private var phoneBindingStore: ProfileBindingStore = ProfileBindingStore(phoneBindingDir)
     private var tvBindingStore: ProfileBindingStore = ProfileBindingStore(tvBindingDir)
+    @Volatile private var phoneHostEligible: Boolean = false
     private var phoneScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var phoneStateSink = kotlinx.coroutines.flow.MutableStateFlow(TvLinkPhoneState())
     private var phonePlayerSink = kotlinx.coroutines.flow.MutableStateFlow(PlayerRemoteView())
@@ -1275,7 +1276,7 @@ internal class TvLinkSimulationFixture(
                     pinned = true,
                     authenticated = true,
                     playGranted = true,
-                    eligibleLocalHost = true,
+                    eligibleLocalHost = phoneHostEligible,
                     localAuthorized = true,
                     localProfile = ProfileSnapshot(2, "Phone Profile"),
                     localDeviceName = phoneDeviceName,
@@ -1307,6 +1308,7 @@ internal class TvLinkSimulationFixture(
         }
         controller.start()
         com.lagradost.cloudstream3.tvlink.lockscreen.TvLinkEpisodeNavRegistry.nav = controller
+        phoneHostEligible = true
         runtime.setForeground(true)
     }
 
@@ -1485,7 +1487,33 @@ internal class TvLinkSimulationFixture(
     fun closeTvPlayer() { tvBridge?.closePlayer() }
 
     fun setPhoneForeground(foreground: Boolean) {
+        phoneHostEligible = foreground
         phoneRuntime.setForeground(foreground)
+    }
+
+    /** Seeds an already-approved binding matching the fixture profiles (for locked-phone tests). */
+    fun seedApprovedPhoneBinding() {
+        val requestId = "seed-request"
+        val bindingId = ProfileBindingStore.newBindingId()
+        val decision = com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision(
+            requestId = requestId,
+            approved = true,
+            bindingId = bindingId,
+        )
+        val tvSeenPhone = requireNotNull(tvStateStore.peers().firstOrNull()).deviceId
+        for ((store, peer) in listOf(phoneBindingStore to tvDeviceId, tvBindingStore to tvSeenPhone)) {
+            require(
+                store.recordApprovedBinding(
+                    authenticatedPeerId = peer,
+                    requestId = requestId,
+                    bindingId = bindingId,
+                    phoneProfile = ProfileSnapshot(2, "Phone Profile"),
+                    tvProfile = ProfileSnapshot(4, "Living Room Profile"),
+                    phoneDecision = decision,
+                    tvDecision = decision,
+                ),
+            ) { "seed binding failed" }
+        }
     }
 
     fun sendPhoneAction(action: com.lagradost.cloudstream3.lanlink.wire.PlayerAction, arg: Long? = null) {
