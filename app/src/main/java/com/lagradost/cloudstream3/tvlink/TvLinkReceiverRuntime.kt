@@ -123,7 +123,6 @@ internal class TvLinkReceiverRuntime(
     private var currentOffer: ByteArray? = null
     private var currentOfferExpiresAtMillis = 0L
     private var pairingScreenVisible = false
-    private val transports = HashSet<NoiseTransport>()
     private val sockets = HashSet<TvLinkSocket>()
     private val dispatchGate: ReceiverDispatchAuthorization =
         dispatchAuthorizationForTest?.invoke(::isPinned) ?: receiverDispatchAuthorization(::isPinned)
@@ -364,7 +363,6 @@ internal class TvLinkReceiverRuntime(
                         }
                     }
                     dispatchGate.registerAuthenticatedSession(gateAuthorization, liveSession, peerId)
-                    transports += live
                     val entry = LiveSession(liveSession, peerId, peerStaticKey, live, socket, attempt)
                     liveSessions[liveSession] = entry
                     liveEntry = entry
@@ -430,7 +428,6 @@ internal class TvLinkReceiverRuntime(
             liveEntry?.let { closeLiveSession(it) }
             reader?.cancel(true)
             transport?.let { live ->
-                synchronized(lock) { transports.remove(live) }
                 // Once a LiveSession exists only its closer frees the transport (under the writer lock, after
                 // the writer left); touching it here could zero the keys under a writer.
                 if (liveEntry == null) closeQuietly(live)
@@ -739,7 +736,6 @@ internal class TvLinkReceiverRuntime(
     fun stop() {
         val ownedListener: TvLinkReceiverListener?
         val ownedSockets: List<TvLinkSocket>
-        val ownedTransports: List<NoiseTransport>
         val ownedAcceptor: ExecutorService?
         val ownedWorkers: ExecutorService?
         val ownedAlarms: Timer?
@@ -755,8 +751,6 @@ internal class TvLinkReceiverRuntime(
             listener = null
             ownedSockets = sockets.toList()
             sockets.clear()
-            ownedTransports = transports.toList()
-            transports.clear()
             invalidateOfferLocked()
             ownedAcceptor = acceptor
             acceptor = null
@@ -769,9 +763,7 @@ internal class TvLinkReceiverRuntime(
         presence.publishPending()
         ownedListener?.close()
         ownedSockets.forEach(::closeQuietly)
-        // Transports of live sessions were released by closeLiveSession's closer above; only the rest is freed here.
-        val liveTransports = ownedSessions.map { it.transport }.toSet()
-        ownedTransports.filterNot { it in liveTransports }.forEach(::closeQuietly)
+        // A live session's transport is freed only by its closer (closeLiveSession above); no other set holds it.
         pairingWindow.close()
         ownedAlarms?.cancel()
         ownedAcceptor?.shutdownNow()
