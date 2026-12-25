@@ -12,6 +12,7 @@ import com.lagradost.cloudstream3.tvlink.TvLinkPhoneTarget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.After
@@ -163,5 +164,51 @@ class RemoteUnitTest {
         assertEquals(EditPick.OnlyDescendant, TvEditResolver.pick(false, false, 1))
         assertEquals(EditPick.None, TvEditResolver.pick(false, false, 2))
         assertEquals(EditPick.None, TvEditResolver.pick(false, false, 0))
+    }
+
+    private fun <T> waitFor(what: String, ms: Long = 3_000, f: () -> T?): T {
+        val end = System.currentTimeMillis() + ms
+        while (System.currentTimeMillis() < end) { f()?.let { return it }; Thread.sleep(5) }
+        throw AssertionError("timeout: $what")
+    }
+
+    @Test fun every_phone_send_runs_off_the_caller_thread_in_order_and_dispose_releases_the_key() {
+        val caller = Thread.currentThread()
+        val threads = java.util.concurrent.CopyOnWriteArrayList<Thread>()
+        val sent = java.util.concurrent.CopyOnWriteArrayList<Any>()
+        val worker = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "send-lane") }
+        val targets = MutableStateFlow(listOf(tvA))
+        val c = PhoneRemoteController(
+            scope, targets, { p, _ -> threads += Thread.currentThread(); sent += p; true },
+            debounceMs = 1, beatMs = 10_000,
+            sendContext = worker.asCoroutineDispatcher(),
+        ).also { it.start() }
+        c.onStatus(tvA, RemoteStatus(1, true, edit = RemoteEdit(1, text = "")))
+        c.keyDown(RemoteKeyCode.right)
+        c.releaseHeld() // what closing the screen does
+        c.setText("hi"); c.submit()
+        waitFor("all sent") { if (sent.size >= 4) true else null }
+        assertTrue(threads.none { it === caller })
+        assertTrue(threads.all { it.name == "send-lane" })
+        assertEquals(listOf("down", "up"), sent.filterIsInstance<com.lagradost.cloudstream3.lanlink.wire.RemoteKey>().map { it.phase.name })
+        assertTrue(sent[0] is com.lagradost.cloudstream3.lanlink.wire.RemoteKey)
+        assertEquals(null, c.state.value.heldKey)
+        worker.shutdownNow()
+    }
+
+    @Test fun tv_status_sender_is_off_thread_latest_wins() {
+        val caller = Thread.currentThread()
+        val gate = java.util.concurrent.CountDownLatch(1)
+        val got = java.util.concurrent.CopyOnWriteArrayList<Int>()
+        val threads = java.util.concurrent.CopyOnWriteArrayList<Thread>()
+        val s = LatestWinsSender<Int>()
+        s.offer("k", 1) { threads += Thread.currentThread(); gate.await(); got += it; true }
+        waitFor("worker started") { if (threads.isNotEmpty()) true else null }
+        s.offer("k", 2) { got += it; true }
+        s.offer("k", 3) { got += it; true }
+        gate.countDown()
+        waitFor("delivered") { if (got.size >= 2) true else null }
+        assertTrue(threads.none { it === caller })
+        assertEquals(listOf(1, 3), got.toList()) // in order, the stale 2 replaced by 3
     }
 }

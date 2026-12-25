@@ -27,6 +27,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -114,6 +115,8 @@ internal fun TvLinkRemoteDialog(tvName: String, onDismiss: () -> Unit) {
         delay(3_000L)
         waited = true
     }
+    // Closing the screen mid-hold must release the key (queued off the main thread by the controller).
+    DisposableEffect(controller) { onDispose { controller.releaseHeld() } }
     // Re-evaluate "heard from the TV recently" while the TV is unconfirmed.
     var tick by remember { mutableStateOf(0) }
     LaunchedEffect(state.supported) {

@@ -47,6 +47,8 @@ internal class PhoneRemoteController(
     private val adoptQuietMs: Long = 1_500L,
     /** Debounce/heartbeat wait; injectable so simulations can run on a virtual clock. */
     private val sleep: suspend (Long) -> Unit = { delay(it) },
+    /** Where socket writes run: never the main thread. One consumer awaits each send, so order holds. */
+    private val sendContext: kotlin.coroutines.CoroutineContext = kotlinx.coroutines.Dispatchers.IO,
 ) {
     private val mutable = MutableStateFlow(PhoneRemoteState())
     val state: StateFlow<PhoneRemoteState> = mutable
@@ -71,7 +73,7 @@ internal class PhoneRemoteController(
             for ((payload, target) in outbox) {
                 // Never fire on a different session than the one the user acted on.
                 if (!sameSession(current, target)) continue
-                try { send(payload, target) } catch (_: Throwable) { }
+                try { kotlinx.coroutines.withContext(sendContext) { send(payload, target) } } catch (_: Throwable) { }
             }
         }
         scope.launch {
@@ -181,6 +183,12 @@ internal class PhoneRemoteController(
             val target = current ?: return
             outbox.trySend(RemoteKey(++ks, key, RemoteKeyPhase.up) to target)
         }
+    }
+
+    /** Screen closed (or composition disposed) while a key is held: release it now. */
+    fun releaseHeld() {
+        val key = mutable.value.heldKey ?: return
+        keyUp(key)
     }
 
     fun tap(key: RemoteKeyCode) { keyDown(key); keyUp(key) }
