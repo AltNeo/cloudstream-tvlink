@@ -838,6 +838,30 @@ internal class SimTvPlayerBridge(
     }
 }
 
+/** Fake upstream DataStore for progress sync; any touch from the designated main thread throws. */
+internal class SimProgressStore(
+    override val isTv: Boolean,
+    private val guard: () -> Unit,
+) : com.lagradost.cloudstream3.tvlink.progress.ProgressUpstreamPort {
+    val headers = ConcurrentHashMap<Int, com.lagradost.cloudstream3.tvlink.progress.ProgressStoredHeader>()
+    val resumes = ConcurrentHashMap<Int, com.lagradost.cloudstream3.tvlink.progress.ProgressStoredResume>()
+    val positions = ConcurrentHashMap<Int, com.lagradost.cloudstream3.tvlink.progress.ProgressStoredPosition>()
+    override fun currentProfileKey(): String { guard(); return "main" }
+    override fun hasExtension(apiName: String): Boolean { guard(); return true }
+    override fun readHeader(parentId: Int): com.lagradost.cloudstream3.tvlink.progress.ProgressStoredHeader? { guard(); return headers[parentId] }
+    override fun readHeaderBackup(parentId: Int): com.lagradost.cloudstream3.tvlink.progress.ProgressStoredHeader? { guard(); return null }
+    override fun writeHeader(parentId: Int, header: com.lagradost.cloudstream3.tvlink.progress.ProgressStoredHeader) { guard(); headers[parentId] = header }
+    override fun readResumeIds(): List<Int> { guard(); return resumes.keys.toList() }
+    override fun readResume(parentId: Int): com.lagradost.cloudstream3.tvlink.progress.ProgressStoredResume? { guard(); return resumes[parentId] }
+    override fun writeResume(resume: com.lagradost.cloudstream3.tvlink.progress.ProgressStoredResume) { guard(); resumes[resume.parentId] = resume }
+    override fun removeResume(parentId: Int) { guard(); resumes.remove(parentId) }
+    override fun readPosition(episodeId: Int): com.lagradost.cloudstream3.tvlink.progress.ProgressStoredPosition? { guard(); return positions[episodeId] }
+    override fun writePosition(episodeId: Int, positionMs: Long, durationMs: Long) {
+        guard(); positions[episodeId] = com.lagradost.cloudstream3.tvlink.progress.ProgressStoredPosition(positionMs, durationMs)
+    }
+    override fun dubKey(parentId: Int): String? { guard(); return null }
+}
+
 /** Fake focused text field on the TV. */
 internal class SimEdit(
     override var password: Boolean = false,
@@ -1004,6 +1028,17 @@ internal class TvLinkSimulationFixture(
     private var tvRemote: TvRemoteCore<ReceiverSessionTransport>? = null
     lateinit var phoneRemote: com.lagradost.cloudstream3.tvlink.remote.PhoneRemoteController
         private set
+    /** Set before [start] to run the real progress-sync managers over the real session wiring. */
+    var withProgress = false
+    val phoneProgressStore = SimProgressStore(isTv = false) { guardNotMain("progress store (phone)") }
+    val tvProgressStore = SimProgressStore(isTv = true) { guardNotMain("progress store (tv)") }
+    var phoneProgress: com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressSyncManager? = null
+        private set
+    var tvProgress: com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressSyncManager? = null
+        private set
+    private fun guardNotMain(what: String) {
+        if (Thread.currentThread() === designatedMainThread) throw IllegalStateException("$what touched on the main thread")
+    }
     @Volatile internal var tvSession: ReceiverSessionTransport? = null
         private set
     private var receiverAuth: ReceiverLiveAuthorization? = null
@@ -1144,6 +1179,31 @@ internal class TvLinkSimulationFixture(
         )
         bridge.attachEpisodePort(port)
         receiverPort = port
+        if (withProgress) {
+            val manager = com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressSyncManager(
+                port = tvProgressStore,
+                persistence = com.lagradost.cloudstream3.tvlink.progress.InMemoryProgressPersistence(),
+                transport = object : com.lagradost.cloudstream3.tvlink.progress.ProgressSyncTransport {
+                    override fun sendClock(peerId: String, token: String, generation: Long, clock: com.lagradost.cloudstream3.lanlink.wire.ProgressClock): Boolean {
+                        guardNotMain("progress socket send (tv)"); return port.sendProgressPayload(peerId, token, generation, clock)
+                    }
+                    override fun sendSummaryPage(peerId: String, token: String, generation: Long, page: com.lagradost.cloudstream3.lanlink.wire.ProgressSummaryPage): Boolean {
+                        guardNotMain("progress socket send (tv)"); return port.sendProgressPayload(peerId, token, generation, page)
+                    }
+                    override fun sendRequestPage(peerId: String, token: String, generation: Long, page: com.lagradost.cloudstream3.lanlink.wire.ProgressRequestPage): Boolean {
+                        guardNotMain("progress socket send (tv)"); return port.sendProgressPayload(peerId, token, generation, page)
+                    }
+                    override fun sendEntryPage(peerId: String, token: String, generation: Long, page: com.lagradost.cloudstream3.lanlink.wire.ProgressEntryPage): Boolean {
+                        guardNotMain("progress socket send (tv)"); return port.sendProgressPayload(peerId, token, generation, page)
+                    }
+                },
+                authorizePeer = { _, _ -> true },
+                debounceMs = 50L,
+                retryMs = 300L,
+            )
+            port.setProgressSyncHook(manager)
+            tvProgress = manager
+        }
         startTvRuntime(bindPort = tvPortNumber, reusePort = port, auth = auth)
     }
 
@@ -1244,10 +1304,34 @@ internal class TvLinkSimulationFixture(
             log = { TvLinkLog.log(it) },
         )
         phoneController = controller
+        var progressRuntime: TvLinkPhoneRuntime? = null
+        val progressManager = if (!withProgress) null else com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressSyncManager(
+            port = phoneProgressStore,
+            persistence = com.lagradost.cloudstream3.tvlink.progress.InMemoryProgressPersistence(),
+            transport = object : com.lagradost.cloudstream3.tvlink.progress.ProgressSyncTransport {
+                override fun sendClock(peerId: String, token: String, generation: Long, clock: com.lagradost.cloudstream3.lanlink.wire.ProgressClock): Boolean {
+                    guardNotMain("progress socket send (phone)"); return progressRuntime?.sendProgressPayloadBlocking(peerId, token, generation, clock) ?: false
+                }
+                override fun sendSummaryPage(peerId: String, token: String, generation: Long, page: com.lagradost.cloudstream3.lanlink.wire.ProgressSummaryPage): Boolean {
+                    guardNotMain("progress socket send (phone)"); return progressRuntime?.sendProgressPayloadBlocking(peerId, token, generation, page) ?: false
+                }
+                override fun sendRequestPage(peerId: String, token: String, generation: Long, page: com.lagradost.cloudstream3.lanlink.wire.ProgressRequestPage): Boolean {
+                    guardNotMain("progress socket send (phone)"); return progressRuntime?.sendProgressPayloadBlocking(peerId, token, generation, page) ?: false
+                }
+                override fun sendEntryPage(peerId: String, token: String, generation: Long, page: com.lagradost.cloudstream3.lanlink.wire.ProgressEntryPage): Boolean {
+                    guardNotMain("progress socket send (phone)"); return progressRuntime?.sendProgressPayloadBlocking(peerId, token, generation, page) ?: false
+                }
+            },
+            authorizePeer = { _, _ -> true },
+            debounceMs = 50L,
+            retryMs = 300L,
+        )
+        phoneProgress = progressManager
         val runtime = productionTvLinkPhoneRuntime(
             state = phoneObserved,
             noise = phoneNoise,
             ioDispatcher = Dispatchers.IO,
+            progressSyncHook = progressManager,
             discoveryHints = discoveryEndpointHints(),
             phoneStateSink = stateSink,
             initialRetryMillis = 100L,
@@ -1259,6 +1343,7 @@ internal class TvLinkSimulationFixture(
             sessionKeepAliveEnabled = keepAliveEnabled,
         )
         phoneRuntime = runtime
+        progressRuntime = runtime
         val wiring = createProductionPhoneHandoff(
             runtime = runtime,
             state = phoneObserved,

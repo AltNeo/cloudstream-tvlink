@@ -1,0 +1,91 @@
+package com.lagradost.cloudstream3.tvlink
+
+import com.lagradost.cloudstream3.tvlink.progress.ProgressStoredHeader
+import com.lagradost.cloudstream3.tvlink.progress.ProgressStoredPosition
+import com.lagradost.cloudstream3.tvlink.progress.ProgressStoredResume
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.rules.Timeout
+
+/**
+ * Real session wiring (TvLinkReceiverSessionPort + phone runtime + noise sockets) with the real progress
+ * managers over fake DataStores. Any store or socket touch on the designated main thread throws.
+ */
+class TvLinkProgressSimulationTest {
+    @get:Rule val timeout: Timeout = Timeout.seconds(60)
+    @get:Rule val folder = TemporaryFolder()
+
+    private suspend fun until(timeoutMs: Long = 8_000L, what: String, cond: () -> Boolean) {
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        while (!cond()) {
+            if (System.nanoTime() >= deadline) throw AssertionError("timeout: $what")
+            delay(10)
+        }
+    }
+
+    private fun header(url: String) = ProgressStoredHeader("P", url, "TvSeries", "Placeholder Show", null, 100L)
+    private val urlX = "https://media.example/showx"
+    private val urlY = "https://media.example/showy"
+
+    @Test
+    fun different_data_on_both_sides_converges_both_directions_and_after_a_reconnect() = runBlocking<Unit> {
+        val f = TvLinkSimulationFixture(folder.newFolder())
+        try {
+            f.withProgress = true
+            val phone = f.phoneProgressStore
+            val tv = f.tvProgressStore
+            // Same show X under different local ids on each device; Y only on the phone.
+            phone.headers[100] = header(urlX); tv.headers[900] = header(urlX); phone.headers[200] = header(urlY)
+            phone.resumes[100] = ProgressStoredResume(100, 1002, 2, 1, 4_000L, false)
+            tv.resumes[900] = ProgressStoredResume(900, 5002, 2, 1, 6_000L, false)
+            phone.resumes[200] = ProgressStoredResume(200, 2001, 1, 1, 3_000L, false)
+            phone.positions[1002] = ProgressStoredPosition(50_000L, 300_000L)
+            tv.positions[5002] = ProgressStoredPosition(90_000L, 300_000L)
+            phone.positions[2001] = ProgressStoredPosition(10_000L, 300_000L)
+            f.start()
+
+            // Initial round: farther undated position wins, newest card wins, the TV imports the phone-only card.
+            until(what = "initial convergence") {
+                phone.positions[1002]?.positionMs == 90_000L && tv.resumes.values.any { it.episode == 1 && it.season == 1 }
+            }
+            assertEquals(90_000L, tv.positions[5002]?.positionMs)
+            assertTrue("newest card time carried over (offset-converted)", kotlin.math.abs((phone.resumes[100]?.updateTime ?: 0L) - 6_000L) < 1_000L)
+
+            // Phone -> TV: a dated viewing on the phone.
+            phone.positions[1002] = ProgressStoredPosition(120_000L, 300_000L)
+            f.phoneProgress!!.onLocalPosWriteForTest(1002, 120_000L, 300_000L, System.currentTimeMillis())
+            until(what = "phone->tv") { tv.positions[5002]?.positionMs == 120_000L }
+
+            // TV -> phone: a later rewatch from the start on the TV wins (latest viewing, not farthest).
+            delay(2_200L)
+            tv.positions[5002] = ProgressStoredPosition(30_000L, 300_000L)
+            f.tvProgress!!.onLocalPosWriteForTest(5002, 30_000L, 300_000L, System.currentTimeMillis())
+            until(what = "tv->phone") { phone.positions[1002]?.positionMs == 30_000L }
+
+            // Link loss: both sides change while apart.
+            f.takeLinkDown()
+            delay(2_200L)
+            phone.positions[1002] = ProgressStoredPosition(60_000L, 300_000L)
+            f.phoneProgress!!.onLocalPosWriteForTest(1002, 60_000L, 300_000L, System.currentTimeMillis())
+            tv.resumes.entries.firstOrNull { it.value.episode == 1 }?.key?.let { id ->
+                tv.resumes.remove(id)
+                f.tvProgress!!.onLocalResumeRemovedForTest(id, finishedByPlayer = true, nowMs = System.currentTimeMillis())
+            }
+            delay(2_200L)
+            f.restoreLink()
+            until(what = "converged after reconnect") {
+                tv.positions[5002]?.positionMs == 60_000L && phone.resumes[200] == null
+            }
+            assertNull("finishing synced as a removal", phone.resumes[200])
+            assertNotNull(phone.resumes[100])
+            assertTrue(f.logMessages.none { it.contains("media.example") || it.contains("Placeholder") })
+        } finally { f.close() }
+    }
+}
