@@ -47,8 +47,11 @@ internal data class ProgressStoredPosition(val positionMs: Long, val durationMs:
 
 internal interface ProgressUpstreamPort {
     val isTv: Boolean
+    /** Same selected account index the upstream DataStore writes with. */
+    fun currentProfileKey(): String?
     fun hasExtension(apiName: String): Boolean
     fun readHeader(parentId: Int): ProgressStoredHeader?
+    fun readHeaderBackup(parentId: Int): ProgressStoredHeader?
     fun writeHeader(parentId: Int, header: ProgressStoredHeader)
     fun readResumeIds(): List<Int>
     fun readResume(parentId: Int): ProgressStoredResume?
@@ -64,6 +67,7 @@ internal data class PersistedCardInfo(
     val apiName: String,
     val url: String,
     val parentId: Int,
+    val localParentKnown: Boolean = false,
     val typeName: String,
     val name: String,
     val poster: String?,
@@ -76,9 +80,12 @@ internal data class PersistedEpisodeInfo(
     val url: String,
     val dubKey: String?,
     val parentId: Int,
-    val episodeId: Int,
+    /** Local raw id known from an actual local hook; null means remote-only/unverified. */
+    val episodeId: Int? = null,
     val episode: Int,
     val season: Int?,
+    /** Opaque remote wire id; only included in wire entries, never trusted as a local key. */
+    val remoteEpisodeId: Int? = null,
 )
 
 @Serializable
@@ -99,11 +106,14 @@ internal data class PersistedProgress(
     val rawEpisodes: Map<Int, String> = emptyMap(),
     val rawParents: Map<Int, String> = emptyMap(),
     val pendingPositions: Map<Int, PendingPosition> = emptyMap(),
+    val rawManualRemoved: Map<Int, Long> = emptyMap(),
 )
 
 internal interface ProgressPersistence {
     fun load(profileKey: String): PersistedProgress?
     fun save(profileKey: String, value: PersistedProgress)
+    fun saveFirstBackup(profileKey: String, value: PersistedProgress)
+    fun firstBackup(profileKey: String): PersistedProgress?
     fun saveBackup(profileKey: String, value: PersistedProgress)
     fun latestBackup(profileKey: String): PersistedProgress?
     fun backupCount(profileKey: String): Int
@@ -111,6 +121,7 @@ internal interface ProgressPersistence {
 
 internal class InMemoryProgressPersistence : ProgressPersistence {
     private val values = HashMap<String, PersistedProgress>()
+    private val firstBackups = HashMap<String, PersistedProgress>()
     private val backups = HashMap<String, ArrayDeque<PersistedProgress>>()
 
     override fun load(profileKey: String): PersistedProgress? = values[profileKey]
@@ -118,6 +129,12 @@ internal class InMemoryProgressPersistence : ProgressPersistence {
     override fun save(profileKey: String, value: PersistedProgress) {
         values[profileKey] = value
     }
+
+    override fun saveFirstBackup(profileKey: String, value: PersistedProgress) {
+        firstBackups.putIfAbsent(profileKey, value)
+    }
+
+    override fun firstBackup(profileKey: String): PersistedProgress? = firstBackups[profileKey]
 
     override fun saveBackup(profileKey: String, value: PersistedProgress) {
         val ring = backups.getOrPut(profileKey) { ArrayDeque() }
@@ -214,6 +231,7 @@ internal object TvLinkProgressHooks {
         updateTime: Long?,
     ) {
         if (isSuppressed()) return
+        lastPosWrite.remove()
         val now = System.currentTimeMillis()
         listener?.onLocalResumeWrite(parentId, episodeId, episode, season, updateTime, now)
     }

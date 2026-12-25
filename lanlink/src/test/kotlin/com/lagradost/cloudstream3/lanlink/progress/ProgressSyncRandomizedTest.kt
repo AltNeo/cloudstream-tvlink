@@ -16,7 +16,7 @@ class ProgressSyncRandomizedTest {
     private data class RefCard(val episodeKey: String?, val timeMs: Long, val finishedRemoved: Boolean)
     private data class RefPos(val positionMs: Long, val durationMs: Long, val timeMs: Long, val dated: Boolean)
 
-    private class RefDevice(val skewMs: Long) {
+    private class RefDevice(var skewMs: Long) {
         val cards = HashMap<String, RefCard>()
         val positions = HashMap<String, RefPos>()
         val manualRemoved = HashMap<String, Long>()
@@ -48,7 +48,7 @@ class ProgressSyncRandomizedTest {
 
         fun applyCard(card: String, value: RefCard) {
             if (card == activeCard || (value.episodeKey != null && value.episodeKey == activeEpisode)) {
-                deferredCards[card] = value
+                deferredCards[card] = mergeCard(deferredCards[card], value)!!
                 return
             }
             val removed = manualRemoved[card]
@@ -61,7 +61,7 @@ class ProgressSyncRandomizedTest {
 
         fun applyPos(ep: String, value: RefPos) {
             if (ep == activeEpisode) {
-                deferredPositions[ep] = value
+                deferredPositions[ep] = mergePos(deferredPositions[ep], value)!!
                 return
             }
             positions[ep] = mergePos(positions[ep], value)!!
@@ -112,7 +112,7 @@ class ProgressSyncRandomizedTest {
         }
     }
 
-    private class ImplDevice(val skewMs: Long, var state: ProgressSyncState = ProgressSyncState()) {
+    private class ImplDevice(var skewMs: Long, var state: ProgressSyncState = ProgressSyncState()) {
         fun localNow(trueNow: Long): Long = trueNow + skewMs
         fun visibleCards() = state.cards.values
             .filter { !it.finishedRemoved }
@@ -223,6 +223,7 @@ class ProgressSyncRandomizedTest {
             val latestDated = HashMap<String, Pair<Long, Long>>()
             val maxUndated = HashMap<String, Long>()
             val manualByDevice = listOf(HashMap<String, Long>(), HashMap<String, Long>())
+            val manualEver = HashSet<String>()
             val latestViewingByCard = HashMap<String, Long>()
             repeat(14) { step ->
                 trueNow += 3_000L + rng.nextInt(2_500)
@@ -264,6 +265,7 @@ class ProgressSyncRandomizedTest {
                         dev.state = dev.state.localManualRemove(card, now)
                         ref.localManualRemove(card, now)
                         manualByDevice[deviceIndex][card] = trueNow
+                        manualEver += card
                     }
                 }
                 if (rng.nextInt(6) == 0) {
@@ -276,6 +278,17 @@ class ProgressSyncRandomizedTest {
                         dev.state = dev.state.clearActive()
                         ref.clearActive()
                     }
+                }
+                if (step == 6) {
+                    // Clock jump mid-session: both devices get fresh offsets on the next summary.
+                    a.skewMs += 300_000L + rng.nextInt(900_001)
+                    refA.skewMs = a.skewMs
+                    b.skewMs += 300_000L + rng.nextInt(900_001)
+                    refB.skewMs = b.skewMs
+                    // A wall-clock jump starts a new epoch; latest-viewing assertions apply to
+                    // saves recorded in the new epoch (convergence/reference still cover all).
+                    latestDated.clear()
+                    manualByDevice.forEach { it.clear() }
                 }
                 if (step == 4 || step == 9) {
                     implSync(a, b, trueNow, rng, dirtyPages = false)
@@ -296,7 +309,7 @@ class ProgressSyncRandomizedTest {
             val aCards = a.visibleCards()
             val bCards = b.visibleCards()
             for (card in (aCards.keys + bCards.keys)) {
-                val manuallyRemoved = manualByDevice.any { it.containsKey(card) }
+                val manuallyRemoved = card in manualEver
                 if (!manuallyRemoved) {
                     assertEquals("card converges seed=$seed card=$card", aCards[card], bCards[card])
                 }
@@ -436,4 +449,43 @@ class ProgressSyncRandomizedTest {
         assertEquals(-600_000L, offsetBehind)
         assertEquals(localNow, progressConvertRemoteTime(localNow - 600_000L, offsetBehind, localNow))
     }
+    @Test
+    fun legacy_untracked_position_is_seeded_undated_and_never_replaced_by_newer_dated_remote() {
+        val base = 6_000_000L
+        // The adapter seeds a legacy PosDur (farther) as an undated record before merging.
+        val seeded = ProgressSyncState().applyRemote(
+            ProgressRemoteEntry.Position(PositionRecord("Legacy", 2_400_000L, 3_000_000L, 0L, dated = false)),
+        )
+        val merged = seeded.applyRemote(
+            ProgressRemoteEntry.Position(PositionRecord("Legacy", 120_000L, 300_000L, base, dated = true)),
+        )
+        assertEquals(2_400_000L, merged.positions["Legacy"]?.positionMs)
+        assertFalse("legacy untracked position stays undated", merged.positions["Legacy"]!!.dated)
+        // An undated incoming value also cannot replace the farther legacy position.
+        val second = merged.applyRemote(
+            ProgressRemoteEntry.Position(PositionRecord("Legacy", 10_000L, 300_000L, 0L, dated = false)),
+        )
+        assertEquals(2_400_000L, second.positions["Legacy"]?.positionMs)
+    }
+
+    @Test
+    fun clock_offset_can_change_mid_session_without_rejecting_or_losing_newer_viewing() {
+        val base = 7_000_000L
+        val offsetBefore = progressClockOffset(peerSentAtMs = base, localReceivedAtMs = base)
+        val oldLocal = base
+        val afterJump = base + 500_000L
+        val offsetAfter = progressClockOffset(peerSentAtMs = afterJump, localReceivedAtMs = base + 500_000L)
+        assertEquals(0L, offsetBefore)
+        assertEquals(0L, offsetAfter)
+        val converted = progressConvertRemoteTime(afterJump + 10_000L, offsetAfter, base + 500_000L)
+        assertEquals(base + 500_000L, converted)
+        val clean = ProgressSyncState().localPosition("E", 50_000L, 300_000L, oldLocal, dated = true)
+            .applyRemote(
+                ProgressRemoteEntry.Position(
+                    PositionRecord("E", 30_000L, 300_000L, converted, dated = true),
+                ),
+            )
+        assertEquals(30_000L, clean.positions["E"]?.positionMs)
+    }
+
 }

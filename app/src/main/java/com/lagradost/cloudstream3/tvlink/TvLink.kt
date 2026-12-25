@@ -252,7 +252,10 @@ internal object TvLink {
             (activity as? MainActivity)?.let { TvLinkPlayerBridge.attachHost(it) }
         }
         if (role == TvLinkUiRole.PHONE) {
-            (activity as? MainActivity)?.let { TvLinkMediaBarHost.attach(it) }
+            (activity as? MainActivity)?.let {
+                TvLinkMediaBarHost.attach(it)
+                com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressRuntime.attachPhoneHost(it)
+            }
         }
         if (shouldStart) initializeState(appContext)
     }
@@ -369,6 +372,24 @@ internal object TvLink {
                         phoneNameProvider = { peerId -> receiverState?.peer(peerId)?.name },
                     ).also { port ->
                         TvLinkPlayerBridge.attachEpisodePort(port)
+                        val progressManager = com.lagradost.cloudstream3.tvlink.progress.createProductionProgressManager(
+                            isTv = true,
+                            transport = object : com.lagradost.cloudstream3.tvlink.progress.ProgressSyncTransport {
+                                override fun sendClock(peerId: String, token: String, generation: Long, clock: com.lagradost.cloudstream3.lanlink.wire.ProgressClock): Boolean =
+                                    port.sendProgressPayload(peerId, token, generation, clock)
+                                override fun sendSummaryPage(peerId: String, token: String, generation: Long, page: com.lagradost.cloudstream3.lanlink.wire.ProgressSummaryPage): Boolean =
+                                    port.sendProgressPayload(peerId, token, generation, page)
+                                override fun sendRequestPage(peerId: String, token: String, generation: Long, page: com.lagradost.cloudstream3.lanlink.wire.ProgressRequestPage): Boolean =
+                                    port.sendProgressPayload(peerId, token, generation, page)
+                                override fun sendEntryPage(peerId: String, token: String, generation: Long, page: com.lagradost.cloudstream3.lanlink.wire.ProgressEntryPage): Boolean =
+                                    port.sendProgressPayload(peerId, token, generation, page)
+                            },
+                            authorizePeer = { peerId, profile ->
+                                progressProfileAuthorized(bindingStore, peerId, profile, isTv = true)
+                            },
+                        )
+                        port.setProgressSyncHook(progressManager)
+                        com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressRuntime.install(progressManager, isTv = true)
                         ioScope.launch {
                             port.prompt.collect { receiverOwnedPromptFlow.value = it }
                         }
@@ -402,15 +423,35 @@ internal object TvLink {
             return
         }
         if (runtimeRole != TvLinkUiRole.PHONE) return
+        val bindingStore = phoneBindingStore
+        var phoneRuntimeRef: TvLinkPhoneRuntime? = null
+        val progressManager = com.lagradost.cloudstream3.tvlink.progress.createProductionProgressManager(
+            isTv = false,
+            transport = object : com.lagradost.cloudstream3.tvlink.progress.ProgressSyncTransport {
+                override fun sendClock(peerId: String, token: String, generation: Long, clock: com.lagradost.cloudstream3.lanlink.wire.ProgressClock): Boolean =
+                    phoneRuntimeRef?.sendProgressPayloadBlocking(peerId, token, generation, clock) ?: false
+                override fun sendSummaryPage(peerId: String, token: String, generation: Long, page: com.lagradost.cloudstream3.lanlink.wire.ProgressSummaryPage): Boolean =
+                    phoneRuntimeRef?.sendProgressPayloadBlocking(peerId, token, generation, page) ?: false
+                override fun sendRequestPage(peerId: String, token: String, generation: Long, page: com.lagradost.cloudstream3.lanlink.wire.ProgressRequestPage): Boolean =
+                    phoneRuntimeRef?.sendProgressPayloadBlocking(peerId, token, generation, page) ?: false
+                override fun sendEntryPage(peerId: String, token: String, generation: Long, page: com.lagradost.cloudstream3.lanlink.wire.ProgressEntryPage): Boolean =
+                    phoneRuntimeRef?.sendProgressPayloadBlocking(peerId, token, generation, page) ?: false
+            },
+            authorizePeer = { peerId, profile ->
+                progressProfileAuthorized(bindingStore, peerId, profile, isTv = false)
+            },
+        )
+        com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressRuntime.install(progressManager, isTv = false)
         val phone = productionTvLinkPhoneRuntime(
             state = state,
             noise = noise,
             discoveryHints = discoveryHints,
             phoneStateSink = phoneStateFlow,
             localDeviceName = { TvLinkDeviceName.phone(appContext) },
+            progressSyncHook = progressManager,
         )
+        phoneRuntimeRef = phone
         phoneRuntime = phone
-        val bindingStore = phoneBindingStore
         TvLinkPhoneBridge.install(phone, bindingStore)
         phoneActionsDeferred.complete(phone)
         val playerController = TvLinkPlayerController(
@@ -676,6 +717,24 @@ internal object TvLink {
         if (runtimeRole != TvLinkUiRole.TV || host == ReceiverHost.OTHER) return false
         if (!accountAuthorized()) return false
         return receiverAuthorization.current() != null
+    }
+
+    private fun progressProfileAuthorized(
+        bindingStore: ProfileBindingStore?,
+        peerId: String,
+        profile: String,
+        isTv: Boolean,
+    ): Boolean = try {
+        val binding = bindingStore?.bindingFor(peerId) ?: return false
+        val account = DataStoreHelper.getCurrentAccount() ?: return false
+        if (account.lockPin != null || profile != account.keyIndex.toString()) return false
+        if (isTv) {
+            binding.tvAccountKeyIndex == account.keyIndex && binding.tvProfileName == account.name
+        } else {
+            binding.phoneAccountKeyIndex == account.keyIndex && binding.phoneProfileName == account.name
+        }
+    } catch (_: Throwable) {
+        false
     }
 
     private fun accountAuthorized(): Boolean = try {

@@ -1,0 +1,269 @@
+package com.lagradost.cloudstream3.tvlink.progress
+
+import com.lagradost.cloudstream3.lanlink.wire.ProgressClock
+import com.lagradost.cloudstream3.lanlink.wire.ProgressEntryPage
+import com.lagradost.cloudstream3.lanlink.wire.ProgressRequestPage
+import com.lagradost.cloudstream3.lanlink.wire.ProgressSummaryPage
+import java.util.ArrayDeque
+import java.util.Random
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Second small randomized test over the app-level manager with two fake stores whose raw IDs
+ * differ. Focus: raw-id isolation, profile switch, kill while deferred, unresolvable removals,
+ * legacy untracked positions and mid-session clock jumps. 500 seeds, deterministic, fast.
+ */
+class ProgressSyncManagerRandomizedTest {
+    private class StoreData {
+        val headers = HashMap<Int, ProgressStoredHeader>()
+        val backupHeaders = HashMap<Int, ProgressStoredHeader>()
+        val resumes = HashMap<Int, ProgressStoredResume>()
+        val positions = HashMap<Int, ProgressStoredPosition>()
+    }
+
+    private class FakeStore(val rawBase: Int) : ProgressUpstreamPort {
+        override val isTv: Boolean = false
+        var profile = "main"
+        val byProfile = HashMap<String, StoreData>()
+        val writtenIdsByProfile = HashMap<String, MutableSet<Int>>()
+        fun data(profileName: String = profile): StoreData = byProfile.getOrPut(profileName) { StoreData() }
+        fun written(profileName: String = profile): MutableSet<Int> =
+            writtenIdsByProfile.getOrPut(profileName) { HashSet() }
+
+        override fun currentProfileKey(): String = profile
+        override fun hasExtension(apiName: String): Boolean = true
+        override fun readHeader(parentId: Int): ProgressStoredHeader? = data().headers[parentId]
+        override fun readHeaderBackup(parentId: Int): ProgressStoredHeader? = data().backupHeaders[parentId]
+        override fun writeHeader(parentId: Int, header: ProgressStoredHeader) {
+            written() += parentId
+            data().headers[parentId] = header
+        }
+        override fun readResumeIds(): List<Int> = data().resumes.keys.toList()
+        override fun readResume(parentId: Int): ProgressStoredResume? = data().resumes[parentId]
+        override fun writeResume(resume: ProgressStoredResume) {
+            written() += resume.parentId
+            data().resumes[resume.parentId] = resume
+        }
+        override fun removeResume(parentId: Int) {
+            written() += parentId
+            data().resumes.remove(parentId)
+        }
+        override fun readPosition(episodeId: Int): ProgressStoredPosition? = data().positions[episodeId]
+        override fun writePosition(episodeId: Int, positionMs: Long, durationMs: Long) {
+            written() += episodeId
+            data().positions[episodeId] = ProgressStoredPosition(positionMs, durationMs)
+        }
+        override fun dubKey(parentId: Int): String? = null
+    }
+
+    private class Link {
+        private data class Message(
+            val target: ProgressSyncTvHook,
+            val peer: String,
+            val token: String,
+            val generation: Long,
+            val payload: Any,
+        )
+        private val queue = ArrayDeque<Message>()
+        fun transport(target: () -> ProgressSyncTvHook, sourcePeer: String): ProgressSyncTransport = object : ProgressSyncTransport {
+            override fun sendClock(peerId: String, token: String, generation: Long, clock: ProgressClock): Boolean {
+                queue += Message(target(), sourcePeer, token, generation, clock); return true
+            }
+            override fun sendSummaryPage(peerId: String, token: String, generation: Long, page: ProgressSummaryPage): Boolean {
+                queue += Message(target(), sourcePeer, token, generation, page); return true
+            }
+            override fun sendRequestPage(peerId: String, token: String, generation: Long, page: ProgressRequestPage): Boolean {
+                queue += Message(target(), sourcePeer, token, generation, page); return true
+            }
+            override fun sendEntryPage(peerId: String, token: String, generation: Long, page: ProgressEntryPage): Boolean {
+                queue += Message(target(), sourcePeer, token, generation, page); return true
+            }
+        }
+        fun pump(max: Int = 400) {
+            var count = 0
+            while (queue.isNotEmpty() && count++ < max) {
+                val item = queue.removeFirst()
+                item.target.onProgressPayload(item.peer, item.token, item.generation, item.payload)
+            }
+        }
+    }
+
+    private fun parentId(store: FakeStore, title: Int): Int = store.rawBase + title * 100
+    private fun episodeId(store: FakeStore, title: Int, season: Int, ep: Int): Int =
+        store.rawBase + title * 100 + season * 10 + ep
+    private fun api(title: Int) = "P$title"
+    private fun url(title: Int) = "https://media.example/show$title"
+
+    private class Device(
+        val store: FakeStore,
+        val persistence: InMemoryProgressPersistence = InMemoryProgressPersistence(),
+        var skewMs: Long = 0L,
+        var now: Long = 1_000_000L,
+    ) {
+        lateinit var manager: TvLinkProgressSyncManager
+        fun clock(): Long = now + skewMs
+        fun newManager(transport: ProgressSyncTransport, peer: String, log: MutableList<String>): TvLinkProgressSyncManager {
+            val created = TvLinkProgressSyncManager(
+                port = store,
+                persistence = persistence,
+                transport = transport,
+                authorizePeer = { _, _ -> true },
+                clock = { clock() },
+                log = { log += "$peer:$it" },
+            )
+            manager = created
+            return created
+        }
+    }
+
+    private fun seedLocal(
+        device: Device,
+        title: Int,
+        season: Int = 1,
+        ep: Int = 1,
+        positionMs: Long = 10_000L,
+        atMs: Long = 1_000L,
+        withPosition: Boolean = true,
+        withResume: Boolean = true,
+        rawParentOverride: Int? = null,
+    ) {
+        val parent = rawParentOverride ?: parentId(device.store, title)
+        val episode = episodeId(device.store, title, season, ep)
+        device.store.data().headers[parent] = ProgressStoredHeader(
+            api(title), url(title), "TvSeries", "Show $title", null, 100L,
+        )
+        if (withResume) {
+            device.manager.onLocalResumeWriteForTest(parent, episode, ep, season, atMs)
+            device.store.data().resumes[parent] = ProgressStoredResume(parent, episode, ep, season, atMs, false)
+        }
+        if (withPosition) {
+            device.manager.onLocalPosWriteForTest(episode, positionMs, 300_000L, atMs + 1L)
+            device.store.data().positions[episode] = ProgressStoredPosition(positionMs, 300_000L)
+        }
+    }
+
+    private fun openSession(link: Link, a: Device, b: Device, token: String = "t1", gen: Long = 1L) {
+        a.manager.onProgressSessionOpened("B", token, gen)
+        b.manager.onProgressSessionOpened("A", token, gen)
+        link.pump()
+    }
+
+    private fun reconnect(link: Link, a: Device, b: Device, token: String, gen: Long) {
+        a.manager.onProgressSessionClosed("B", "t1", 1L)
+        b.manager.onProgressSessionClosed("A", "t1", 1L)
+        openSession(link, a, b, token, gen)
+    }
+
+    @Test
+    fun randomized_manager_scenarios_keep_raw_ids_profiles_deferred_and_tombstones_safe() {
+        var seedsRun = 0
+        val started = System.nanoTime()
+        val logs = ArrayList<String>()
+        for (seed in 0 until 500) {
+            val rng = Random(seed.toLong() * 3571L + 13L)
+            val link = Link()
+            val storeA = FakeStore(10_000)
+            val storeB = FakeStore(20_000)
+            val a = Device(storeA, skewMs = rng.nextInt(1_200_001).toLong() - 600_000L)
+            val b = Device(storeB, skewMs = rng.nextInt(1_200_001).toLong() - 600_000L)
+            var trueNow = 1_000_000L
+            a.now = trueNow
+            b.now = trueNow
+            a.newManager(link.transport({ b.manager }, "A"), "A", logs)
+            b.newManager(link.transport({ a.manager }, "B"), "B", logs)
+            openSession(link, a, b)
+
+            // Local ops with differing raw IDs on each device.
+            val title = rng.nextInt(3)
+            trueNow += 4_000L; a.now = trueNow; b.now = trueNow
+            seedLocal(a, title, 1, 1, rng.nextInt(200_000).toLong(), a.clock())
+            trueNow += 4_000L; a.now = trueNow; b.now = trueNow
+            seedLocal(b, title, 1, 1, rng.nextInt(200_000).toLong(), b.clock())
+            link.pump()
+
+            // Legacy untracked farther position is seeded from local upstream before overwrite.
+            val legacyTitle = 3
+            seedLocal(b, legacyTitle, 1, 3, 2_400_000L, b.clock() - 2_000L, withPosition = false)
+            val legacyEpisode = episodeId(storeB, legacyTitle, 1, 3)
+            storeB.data().positions[legacyEpisode] = ProgressStoredPosition(2_400_000L, 3_000_000L)
+            trueNow += 4_000L; a.now = trueNow; b.now = trueNow
+            seedLocal(a, legacyTitle, 1, 3, 120_000L, a.clock())
+            seedLocal(a, legacyTitle, 1, 4, 130_000L, a.clock() + 100L, withPosition = false)
+            link.pump()
+            assertEquals("legacy farther position survives", 2_400_000L, storeB.data().positions[legacyEpisode]?.positionMs)
+
+            // Mid-session clock jump on A + new viewing; offset must refresh before summary.
+            a.skewMs += 600_000L + rng.nextInt(600_000)
+            trueNow += 5_000L; a.now = trueNow; b.now = trueNow
+            val posEpisodeA = episodeId(storeA, title, 1, 1)
+            a.manager.onLocalPosWriteForTest(posEpisodeA, 77_777L, 300_000L, a.clock())
+            storeA.data().positions[posEpisodeA] = ProgressStoredPosition(77_777L, 300_000L)
+            link.pump()
+            assertEquals(
+                "newer position after clock jump reaches peer",
+                77_777L,
+                storeB.data().positions[episodeId(storeB, title, 1, 1)]?.positionMs,
+            )
+            assertTrue("A written ids never use B raw space", storeA.written().none { it in 20_000..29_999 })
+            assertTrue("B written ids never use A raw space", storeB.written().none { it in 10_000..19_999 })
+
+            // Kill while deferred: B active, A sends newer position; restart B flushes to its own store.
+            val killEpisodeA = episodeId(storeA, title, 1, 1)
+            val killEpisodeB = episodeId(storeB, title, 1, 1)
+            b.manager.onPlayerActive(killEpisodeB)
+            trueNow += 5_000L; a.now = trueNow; b.now = trueNow
+            a.manager.onLocalPosWriteForTest(killEpisodeA, 150_000L, 300_000L, a.clock())
+            storeA.data().positions[killEpisodeA] = ProgressStoredPosition(150_000L, 300_000L)
+            link.pump()
+            assertEquals("deferred while B plays", 77_777L, storeB.data().positions[killEpisodeB]?.positionMs)
+            val restarted = b.newManager(link.transport({ a.manager }, "B"), "B", logs)
+            assertNotNull(restarted.currentState())
+            assertEquals("restart flushes deferred value", 150_000L, storeB.data().positions[killEpisodeB]?.positionMs)
+            assertEquals(150_000L, restarted.currentState()?.positions?.values?.firstOrNull {
+                it.positionMs == 150_000L
+            }?.positionMs)
+            b.manager.onPlayerClosed()
+            link.pump()
+
+            // Unresolvable hand removal: B remembers raw parent for old remote card; A's card must not return.
+            val removalTitle = 4
+            val remoteParent = parentId(storeA, removalTitle)
+            trueNow += 6_000L; a.now = trueNow; b.now = trueNow
+            val removalAt = b.clock()
+            b.manager.onLocalResumeRemovedForTest(remoteParent, finishedByPlayer = false, nowMs = removalAt)
+            seedLocal(a, removalTitle, 1, 1, 10_000L, atMs = a.clock() - 5_000L, rawParentOverride = remoteParent)
+            link.pump()
+            val removedCardKey = progressCardKey(api(removalTitle), url(removalTitle))
+            val reappeared = b.manager.currentState()?.cards?.get(removedCardKey)
+            assertTrue("removed card did not reappear", reappeared == null || reappeared.finishedRemoved)
+
+            // Profile switch: main data stays isolated from alt profile; sessions reload cleanly.
+            val mainResumesA = storeA.byProfile["main"]?.resumes?.toMap().orEmpty()
+            val mainHeadersB = storeB.byProfile["main"]?.headers?.toMap().orEmpty()
+            storeA.profile = "alt"
+            storeB.profile = "alt"
+            trueNow += 20_000L; a.now = trueNow; b.now = trueNow
+            openSession(link, a, b, token = "alt-$seed", gen = 2L)
+            seedLocal(a, 0, 2, 1, 60_000L, a.clock())
+            trueNow += 4_000L; a.now = trueNow; b.now = trueNow
+            seedLocal(b, 0, 2, 1, 30_000L, b.clock())
+            link.pump()
+            assertEquals("main profile resumes untouched", mainResumesA, storeA.byProfile["main"]?.resumes?.toMap().orEmpty())
+            assertEquals("main profile headers untouched", mainHeadersB, storeB.byProfile["main"]?.headers?.toMap().orEmpty())
+            assertTrue("alt writes never use main raw ids", storeA.written("alt").none { it in 20_000..29_999 })
+            storeA.profile = "main"
+            storeB.profile = "main"
+            openSession(link, a, b, token = "main-$seed", gen = 3L)
+            assertNotNull(storeA.byProfile["main"]?.resumes?.get(parentId(storeA, title)))
+            seedsRun++
+        }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+        assertEquals(500, seedsRun)
+        assertTrue("500 manager seeds must finish in <20s (took ${elapsedMs}ms)", elapsedMs < 20_000L)
+    }
+}

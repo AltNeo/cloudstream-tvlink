@@ -105,6 +105,18 @@ internal class ReceiverSessionTransport(
     fun sendKeepAlive(): Boolean =
         encodeAndSend { WireCodec.keepAliveEnvelope(sequence.incrementAndGet()) }
 
+    fun sendProgressClock(clock: com.lagradost.cloudstream3.lanlink.wire.ProgressClock): Boolean =
+        encodeAndSend { WireCodec.progressClockEnvelope(clock, sequence.incrementAndGet()) }
+
+    fun sendProgressSummaryPage(page: com.lagradost.cloudstream3.lanlink.wire.ProgressSummaryPage): Boolean =
+        encodeAndSend { WireCodec.progressSummaryPageEnvelope(page, sequence.incrementAndGet()) }
+
+    fun sendProgressRequestPage(page: com.lagradost.cloudstream3.lanlink.wire.ProgressRequestPage): Boolean =
+        encodeAndSend { WireCodec.progressRequestPageEnvelope(page, sequence.incrementAndGet()) }
+
+    fun sendProgressEntryPage(page: com.lagradost.cloudstream3.lanlink.wire.ProgressEntryPage): Boolean =
+        encodeAndSend { WireCodec.progressEntryPageEnvelope(page, sequence.incrementAndGet()) }
+
     /** Returns true only on the first close transition. */
     fun markClosed(): Boolean = synchronized(lock) {
         if (closed) false else {

@@ -192,10 +192,32 @@ internal class TvLinkReceiverSessionPort(
     private var lastConsent: ProfileBindingConsentUiState = ProfileBindingConsentUiState.Idle
     private var ticker: ScheduledFuture<*>? = null
     @Volatile private var episodeNavHook: TvEpisodeNavTvHook? = null
+    @Volatile private var progressSyncHook: com.lagradost.cloudstream3.tvlink.progress.ProgressSyncTvHook? = null
 
     fun setEpisodeNavHook(hook: TvEpisodeNavTvHook?) {
         episodeNavHook = hook
     }
+
+    fun setProgressSyncHook(hook: com.lagradost.cloudstream3.tvlink.progress.ProgressSyncTvHook?) {
+        progressSyncHook = hook
+    }
+
+    fun sendProgressPayload(peerId: String, token: String, generation: Long, payload: Any): Boolean {
+        val session = cwSessionById(peerId, token, generation) ?: return false
+        return when (payload) {
+            is com.lagradost.cloudstream3.lanlink.wire.ProgressClock -> session.sendProgressClock(payload)
+            is com.lagradost.cloudstream3.lanlink.wire.ProgressSummaryPage -> session.sendProgressSummaryPage(payload)
+            is com.lagradost.cloudstream3.lanlink.wire.ProgressRequestPage -> session.sendProgressRequestPage(payload)
+            is com.lagradost.cloudstream3.lanlink.wire.ProgressEntryPage -> session.sendProgressEntryPage(payload)
+            else -> false
+        }
+    }
+
+    private fun cwSessionById(peerId: String, token: String, generation: Long): ReceiverSessionTransport? =
+        sessionById.values.firstOrNull {
+            it.authenticatedPeerId == peerId && it.sessionToken == token &&
+                it.sessionGeneration == generation && it.isLive()
+        }
 
     init {
         ticker = try {
@@ -311,6 +333,13 @@ internal class TvLinkReceiverSessionPort(
         } catch (error: Throwable) {
             TvLinkFailureLog.log("player-session-open", error)
         }
+        try {
+            progressSyncHook?.onProgressSessionOpened(
+                session.authenticatedPeerId, session.sessionToken, session.sessionGeneration,
+            )
+        } catch (error: Throwable) {
+            TvLinkFailureLog.log("progress-session-open", error)
+        }
         submit { refreshContext(session); publishProjection() }
     }
 
@@ -324,6 +353,13 @@ internal class TvLinkReceiverSessionPort(
             continueWatchingHook?.onContinueWatchingSessionEnded(session)
         } catch (error: Throwable) {
             TvLinkFailureLog.log("cw-session-close", error)
+        }
+        try {
+            progressSyncHook?.onProgressSessionClosed(
+                session.authenticatedPeerId, session.sessionToken, session.sessionGeneration,
+            )
+        } catch (error: Throwable) {
+            TvLinkFailureLog.log("progress-session-close", error)
         }
         submit {
             val origin = sessionOrigin(session) ?: return@submit
@@ -339,6 +375,22 @@ internal class TvLinkReceiverSessionPort(
     }
 
     override fun onPayload(session: ReceiverSessionTransport, payload: Any): Boolean {
+        if (payload is com.lagradost.cloudstream3.lanlink.wire.ProgressClock ||
+            payload is com.lagradost.cloudstream3.lanlink.wire.ProgressSummaryPage ||
+            payload is com.lagradost.cloudstream3.lanlink.wire.ProgressRequestPage ||
+            payload is com.lagradost.cloudstream3.lanlink.wire.ProgressEntryPage
+        ) {
+            if (!session.isLive()) return true
+            try {
+                progressSyncHook?.onProgressPayload(
+                    session.authenticatedPeerId, session.sessionToken,
+                    session.sessionGeneration, payload,
+                )
+            } catch (error: Throwable) {
+                TvLinkFailureLog.log("progress-payload", error)
+            }
+            return true
+        }
         if (payload is PlayerCommand) {
             if (!session.isLive() || !session.authorizeControl()) {
                 TvLinkLog.log("player-command drop reason=unauthorized")

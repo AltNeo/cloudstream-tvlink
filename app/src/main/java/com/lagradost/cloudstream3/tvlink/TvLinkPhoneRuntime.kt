@@ -78,6 +78,7 @@ internal class TvLinkPhoneRuntime(
     private val localDeviceName: () -> String = { TvLinkDeviceName.FALLBACK },
     private val sessionSchedulerFactory: (() -> PhoneDeadlineScheduler)? = null,
     private val sessionKeepAliveEnabled: Boolean = true,
+    private val progressSyncHook: com.lagradost.cloudstream3.tvlink.progress.ProgressSyncPhoneHook? = null,
 ) : TvLinkPairingActions, TvLinkPhoneActions, TvLinkPhoneLiveGateway, AutoCloseable {
     private val mutablePhoneState = phoneStateSink
     override val phoneState: StateFlow<TvLinkPhoneState> = mutablePhoneState
@@ -583,6 +584,33 @@ internal class TvLinkPhoneRuntime(
         return session.sendEnvelope(build)
     }
 
+    internal fun sendProgressPayloadBlocking(
+        expectedPeerId: String,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+        payload: Any,
+    ): Boolean {
+        val localId = localDeviceId() ?: return false
+        return sendEnvelopeBlocking(
+            expectedPeerId,
+            localId,
+            expectedSessionToken,
+            expectedSessionGeneration,
+        ) { sequence ->
+            when (payload) {
+                is com.lagradost.cloudstream3.lanlink.wire.ProgressClock ->
+                    WireCodec.progressClockEnvelope(payload, sequence)
+                is com.lagradost.cloudstream3.lanlink.wire.ProgressSummaryPage ->
+                    WireCodec.progressSummaryPageEnvelope(payload, sequence)
+                is com.lagradost.cloudstream3.lanlink.wire.ProgressRequestPage ->
+                    WireCodec.progressRequestPageEnvelope(payload, sequence)
+                is com.lagradost.cloudstream3.lanlink.wire.ProgressEntryPage ->
+                    WireCodec.progressEntryPageEnvelope(payload, sequence)
+                else -> throw IllegalArgumentException("not progress")
+            }
+        }
+    }
+
     private fun publishTargetLocked(session: LiveSession?) {
         mutableTargets.value = if (session == null) {
             emptyList()
@@ -948,6 +976,10 @@ internal class TvLinkPhoneRuntime(
         }
         previous?.close()
         session.startMonitor()
+        try {
+            progressSyncHook?.onProgressSessionOpened(peerId, session.sessionToken, session.sessionGeneration)
+        } catch (_: Throwable) {
+        }
         return session
     }
 
@@ -1000,8 +1032,13 @@ internal class TvLinkPhoneRuntime(
 
     private fun onSessionEnded(session: LiveSession) {
         var restart = false
+        var ended = false
+        val endedPeer = session.peerId
+        val endedToken = session.sessionToken
+        val endedGeneration = session.sessionGeneration
         synchronized(lock) {
             if (closed || liveSession !== session) return
+            ended = true
             liveSession = null
             publishTargetLocked(null)
             val peerId = targetPeerId
@@ -1015,6 +1052,12 @@ internal class TvLinkPhoneRuntime(
                 mutablePhoneState.value = TvLinkPhoneState(TvLinkPhoneStatus.UNAVAILABLE, null, null)
             }
             restart = active && peerId != null && state.peer(peerId) != null
+        }
+        if (ended) {
+            try {
+                progressSyncHook?.onProgressSessionClosed(endedPeer, endedToken, endedGeneration)
+            } catch (_: Throwable) {
+            }
         }
         if (restart) startForegroundLoopIfNeeded()
     }
@@ -1319,6 +1362,17 @@ internal class TvLinkPhoneRuntime(
         }
 
         private fun deliverInbound(payload: Any) {
+            if (payload is com.lagradost.cloudstream3.lanlink.wire.ProgressClock ||
+                payload is com.lagradost.cloudstream3.lanlink.wire.ProgressSummaryPage ||
+                payload is com.lagradost.cloudstream3.lanlink.wire.ProgressRequestPage ||
+                payload is com.lagradost.cloudstream3.lanlink.wire.ProgressEntryPage
+            ) {
+                try {
+                    progressSyncHook?.onProgressPayload(peerId, sessionToken, sessionGeneration, payload)
+                } catch (_: Throwable) {
+                }
+                return
+            }
             val inbound = when (payload) {
                 is HandoffStatus -> TvLinkPhoneInbound.Status(payload)
                 is ProfileBindingQuote -> TvLinkPhoneInbound.Quote(payload)
@@ -1479,6 +1533,7 @@ internal fun productionTvLinkPhoneRuntime(
     localDeviceName: () -> String = { TvLinkDeviceName.FALLBACK },
     sessionSchedulerFactory: (() -> PhoneDeadlineScheduler)? = null,
     sessionKeepAliveEnabled: Boolean = true,
+    progressSyncHook: com.lagradost.cloudstream3.tvlink.progress.ProgressSyncPhoneHook? = null,
 ): TvLinkPhoneRuntime = TvLinkPhoneRuntime(
     state,
     noise,
@@ -1490,6 +1545,7 @@ internal fun productionTvLinkPhoneRuntime(
     localDeviceName,
     sessionSchedulerFactory,
     sessionKeepAliveEnabled,
+    progressSyncHook,
 )
 
 private class RealtimePhonePairingScheduler : PhoneDeadlineScheduler {
