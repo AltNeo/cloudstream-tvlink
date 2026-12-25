@@ -35,6 +35,27 @@ class TvLinkProgressSimulationTest {
     private val urlY = "https://media.example/showy"
 
     @Test
+    fun every_phone_progress_session_is_closed_exactly_once_across_link_loss_and_restore() = runBlocking<Unit> {
+        val f = TvLinkSimulationFixture(folder.newFolder())
+        try {
+            f.withProgress = true
+            f.start()
+            until(what = "first session opened") { f.phoneProgressOpened.isNotEmpty() }
+            repeat(2) {
+                f.takeLinkDown()
+                f.restoreLink()
+            }
+            until(what = "reopened") { f.phoneProgressOpened.size >= 3 }
+            val closed = f.phoneProgressClosed.toList()
+            assertEquals("no session is closed twice", closed.size, closed.toSet().size)
+            val open = f.phoneProgressOpened.toSet() - closed.toSet()
+            assertTrue("at most the live session is still open (was $open)", open.size <= 1)
+        } finally {
+            f.close()
+        }
+    }
+
+    @Test
     fun different_data_on_both_sides_converges_both_directions_and_after_a_reconnect() = runBlocking<Unit> {
         val f = TvLinkSimulationFixture(folder.newFolder())
         try {

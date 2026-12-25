@@ -300,12 +300,16 @@ class ProgressSyncManagerRandomizedTest {
         assertTrue("500 manager seeds must finish in <20s (took ${elapsedMs}ms)", elapsedMs < 20_000L)
     }
 
-    // ---------- orderings nobody thought of: auto-advance, racing saves, restores, imported ids ----------
+    // ---------- orderings nobody thought of: auto-advance, racing saves, restores, imported ids,
+    // ---------- process kills, account switches with queued events, finish vs hand removal ----------
 
     @Test
     fun randomized_orderings_auto_advance_races_restores_and_imported_ids_converge() {
         val started = System.nanoTime()
         var restoreSeeds = 0
+        var killSeeds = 0
+        var switchSeeds = 0
+        var removalChecks = 0
         for (seed in 0 until 500) {
             val rng = Random(seed.toLong() * 7919L + 5L)
             val logs = ArrayList<String>()
@@ -320,29 +324,43 @@ class ProgressSyncManagerRandomizedTest {
             openSession(link, a, b)
             var t = 1_000_000L
             val latest = HashMap<Int, Long>() // episode -> position of the latest dated viewing (true time)
+            val everPlayed = HashMap<Int, MutableSet<Long>>()
             var restored = false
+            var trace = ""
+            var weakened = false // kill / account switch can legitimately turn a queued save undated
 
             fun play(dev: Device, ep: Int, pos: Long, race: Boolean) {
                 a.now = t; b.now = t
                 val store = dev.store
+                val key = store.profile
                 val parent = parentId(store, 0)
                 val eid = episodeId(store, 0, 1, ep)
                 store.data().headers[parent] = ProgressStoredHeader(api(0), url(0), "TvSeries", "Show 0", null, 100L)
                 store.data().resumes[parent] = ProgressStoredResume(parent, eid, ep, 1, t, false)
                 store.data().positions[eid] = ProgressStoredPosition(pos, 300_000L)
-                // race: queued remote entries reach this device's actor BEFORE the hook for the save that
-                // already landed upstream.
                 if (race) link.deliverQueued()
-                dev.manager.onLocalResumeWriteForTest(parent, eid, ep, 1, t)
-                dev.manager.onLocalPosWriteForTest(eid, pos, 300_000L, t + 1L)
+                dev.manager.onLocalResumeWriteForTest(parent, eid, ep, 1, t, accountKey = key)
+                dev.manager.onLocalPosWriteForTest(eid, pos, 300_000L, t + 1L, accountKey = key)
                 latest[ep] = pos
+                everPlayed.getOrPut(ep) { HashSet() }.add(pos)
                 t += 3_000L
+            }
+
+            fun kill(dev: Device) {
+                val other = if (dev === a) b else a
+                val name = if (dev === a) "A" else "B"
+                // Whatever sat in the actor queue or the debounce is gone; disk and upstream stay as they are.
+                dev.newManager(link.transport({ other.manager }, name), name, logs)
+                weakened = true
+                killSeeds++
+                reconnect(link, a, b, "k${rng.nextInt(1000)}", 1L + rng.nextInt(50))
             }
 
             repeat(4 + rng.nextInt(7)) {
                 val dev = if (rng.nextBoolean()) a else b
                 val other = if (dev === a) b else a
-                when (rng.nextInt(6)) {
+                val opN = rng.nextInt(9); trace += "${if (dev === a) 'A' else 'B'}$opN@$t "
+                when (opN) {
                     0 -> play(dev, 1 + rng.nextInt(2), 10_000L + rng.nextInt(250_000), race = false)
                     1 -> play(dev, 1 + rng.nextInt(2), 10_000L + rng.nextInt(250_000), race = true)
                     2 -> { // auto-advance while the peer's newer entries for the new episode arrive
@@ -368,28 +386,84 @@ class ProgressSyncManagerRandomizedTest {
                         }
                     }
                     4 -> { link.pump(); reconnect(link, a, b, "t${rng.nextInt(1000)}", 1L + rng.nextInt(50)) }
+                    5 -> kill(dev) // process kill at any point
+                    6 -> { // account switch while events for the old account are still queued
+                        play(dev, 1 + rng.nextInt(2), 10_000L + rng.nextInt(250_000), race = false)
+                        dev.store.profile = "alt"
+                        link.pump()
+                        dev.store.profile = "main"
+                        link.pump()
+                        weakened = true
+                        switchSeeds++
+                        val alt = dev.store.byProfile["alt"]
+                        assertTrue(
+                            "seed $seed: the alt account never receives the main account's data",
+                            alt == null || (alt.positions.isEmpty() && alt.resumes.isEmpty()),
+                        )
+                    }
+                    7 -> { // finish (>= 90 %, upstream dropped the card) vs hand removal
+                        link.pump()
+                        val devParent = parentId(dev.store, 0)
+                        val otherParent = parentId(other.store, 0)
+                        val had = !other.store.isTv && !dev.store.isTv &&
+                            dev.store.data().resumes[devParent] != null && other.store.data().resumes[otherParent] != null
+                        val finished = rng.nextBoolean()
+                        a.now = t; b.now = t
+                        dev.store.data().resumes.remove(devParent)
+                        if (rng.nextBoolean()) link.deliverQueued()
+                        dev.manager.onLocalResumeRemovedForTest(devParent, finished, t, accountKey = dev.store.profile)
+                        t += 3_000L
+                        link.pump()
+                        reconnect(link, a, b, "r${rng.nextInt(1000)}", 1L + rng.nextInt(50))
+                        link.pump()
+                        if (had && !weakened) {
+                            removalChecks++
+                            assertNull("seed $seed: a removed/finished card does not come back on its own device", dev.store.data().resumes[devParent])
+                            if (finished) assertNull("seed $seed: finishing syncs", other.store.data().resumes[otherParent])
+                            else assertNotNull("seed $seed: hand removal stays local", other.store.data().resumes[otherParent])
+                        }
+                    }
                     else -> link.pump()
                 }
             }
             link.pump()
+            if (restored) restoreSeeds++
             if (!restored) {
-                // A restore is the user's explicit rollback of one device; everything else must converge.
                 reconnect(link, a, b, "final", 99L)
                 link.pump()
                 for (ep in 1..2) {
                     val pa = storeA.data().positions[episodeId(storeA, 0, 1, ep)]?.positionMs
                     val pb = storeB.data().positions[episodeId(storeB, 0, 1, ep)]?.positionMs
-                    val want = latest[ep]
-                    if (want != null) {
+                    val want = latest[ep] ?: continue
+                    if (!weakened) {
                         if (pa != null) assertEquals("seed $seed ep$ep A holds the latest viewing", want, pa)
                         if (pb != null) assertEquals("seed $seed ep$ep B holds the latest viewing", want, pb)
-                    }
+                    } else {
+                        // A kill or an account switch may turn a queued save undated; still never invented
+                        // values, and both devices agree.
+                        val seen = everPlayed[ep].orEmpty()
+                        if (pa != null) assertTrue("seed $seed ep$ep A holds a played value", pa in seen)
+                        if (pb != null) assertTrue("seed $seed ep$ep B holds a played value", pb in seen)
+                        // Upstream may keep a farther value on purpose (never overwritten); the synced
+                        // models must agree.
+                        val pa2 = a.manager.currentPersisted()?.state?.positions.orEmpty()
+                        val pb2 = b.manager.currentPersisted()?.state?.positions.orEmpty()
+                        for (k in pa2.keys + pb2.keys) {
+                            val x = pa2[k]; val y = pb2[k]
+                            if (x == null || y == null || x.positionMs == y.positionMs) continue
+                            // ruling 3: a dated value never replaces a farther UNDATED one, so a
+                            // difference is legal only while one side is undated.
+                            assertTrue("seed $seed synced state converged $trace $x vs $y", !x.dated || !y.dated)
+                        }                    }
                 }
-            } else restoreSeeds++
+            }
             assertTrue("seed $seed: A never writes B's raw space", storeA.written().none { it in 20_000..29_999 })
             if (!storeB.isTv) assertTrue("seed $seed: phone B never writes A's raw space", storeB.written().none { it in 10_000..19_999 })
         }
         assertTrue("restore path exercised", restoreSeeds > 0)
+        assertTrue("kill path exercised", killSeeds > 0)
+        assertTrue("account switch exercised", switchSeeds > 0)
+        assertTrue("removal checks exercised", removalChecks > 0)
         val elapsedMs = (System.nanoTime() - started) / 1_000_000L
         assertTrue("500 seeds must finish in <20s (took ${elapsedMs}ms)", elapsedMs < 20_000L)
     }

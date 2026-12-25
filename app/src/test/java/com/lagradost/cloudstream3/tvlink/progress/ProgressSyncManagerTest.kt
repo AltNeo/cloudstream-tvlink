@@ -936,6 +936,7 @@ class ProgressSyncManagerTest {
         rig.managerARef.onLocalResumeRemovedForTest(-202, finishedByPlayer = true, nowMs = 9_000L)
         rig.link.pump()
         assertTrue("finish is not a local tombstone", rig.managerARef.currentState()!!.manualRemoved.isEmpty())
+        assertTrue("nor a raw tombstone", rig.managerARef.currentPersisted()!!.rawManualRemoved.isEmpty())
         assertNull("the finish synced to the other device", rig.portB.resumes[-202])
     }
 
@@ -964,12 +965,26 @@ class ProgressSyncManagerTest {
         rig.managerA = rig.managerARef; rig.managerB = rig.managerBRef
         rig.link.failAll = true
         rig.managerARef.onProgressSessionOpened("peer", "tok", 1L)
-        repeat(4) { rig.actorA.drain(advanceMs = 5_000L); rig.laneA.drain(); rig.actorA.drain() }
-        assertEquals("three tries then it stops", 0, rig.actorA.pendingTimers())
+        fun round() { rig.actorA.drain(advanceMs = 5_000L); rig.laneA.drain(); rig.actorA.drain() }
+        round(); round() // attempts 1 and 2 fail
         rig.link.failAll = false
-        rig.managerARef.onLocalPosWriteForTest(-1001, 40_000L, 300_000L, 3_000L)
-        rig.actorA.drain(advanceMs = 2_000L); rig.laneA.drain()
-        assertTrue("next trigger restarts the round", rig.link.sentSummaryPages > 0)
+        round() // the third try goes through without any new trigger
+        assertTrue("third try delivered", rig.link.sentSummaryPages > 0)
+
+        val rig2 = Rig()
+        rig2.portA.seed()
+        rig2.managerARef.let { } // keep lazy order explicit
+        rig2.managerARef.onLocalResumeWriteForTest(-202, -1001, 2, 1, 2_000L)
+        rig2.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 2_000L, false)
+        rig2.managerA = rig2.managerARef; rig2.managerB = rig2.managerBRef
+        rig2.link.failAll = true
+        rig2.managerARef.onProgressSessionOpened("peer", "tok", 1L)
+        repeat(5) { rig2.actorA.drain(advanceMs = 5_000L); rig2.laneA.drain(); rig2.actorA.drain() }
+        assertEquals("three tries then it stops", 0, rig2.actorA.pendingTimers())
+        rig2.link.failAll = false
+        rig2.managerARef.onLocalPosWriteForTest(-1001, 40_000L, 300_000L, 3_000L)
+        rig2.actorA.drain(advanceMs = 2_000L); rig2.laneA.drain()
+        assertTrue("next trigger restarts the round", rig2.link.sentSummaryPages > 0)
     }
 
     @Test

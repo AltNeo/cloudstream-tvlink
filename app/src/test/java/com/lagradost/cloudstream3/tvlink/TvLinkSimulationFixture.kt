@@ -1035,6 +1035,20 @@ internal class TvLinkSimulationFixture(
     val tvProgressStore = SimProgressStore(isTv = true) { guardNotMain("progress store (tv)") }
     var phoneProgress: com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressSyncManager? = null
         private set
+    /** Phone-side progress session opens/closes by token (close-exactly-once check). */
+    val phoneProgressOpened = java.util.Collections.synchronizedList(ArrayList<String>())
+    val phoneProgressClosed = java.util.Collections.synchronizedList(ArrayList<String>())
+    private fun countingHook(real: com.lagradost.cloudstream3.tvlink.progress.ProgressSyncPhoneHook) =
+        object : com.lagradost.cloudstream3.tvlink.progress.ProgressSyncPhoneHook {
+            override fun onProgressSessionOpened(peerId: String, token: String, generation: Long) {
+                phoneProgressOpened += token; real.onProgressSessionOpened(peerId, token, generation)
+            }
+            override fun onProgressSessionClosed(peerId: String, token: String, generation: Long) {
+                phoneProgressClosed += token; real.onProgressSessionClosed(peerId, token, generation)
+            }
+            override fun onProgressPayload(peerId: String, token: String, generation: Long, payload: Any): Boolean =
+                real.onProgressPayload(peerId, token, generation, payload)
+        }
     var tvProgress: com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressSyncManager? = null
         private set
     private fun guardNotMain(what: String) {
@@ -1332,7 +1346,7 @@ internal class TvLinkSimulationFixture(
             state = phoneObserved,
             noise = phoneNoise,
             ioDispatcher = Dispatchers.IO,
-            progressSyncHook = progressManager,
+            progressSyncHook = progressManager?.let { real -> countingHook(real) },
             discoveryHints = discoveryEndpointHints(),
             phoneStateSink = stateSink,
             initialRetryMillis = 100L,
