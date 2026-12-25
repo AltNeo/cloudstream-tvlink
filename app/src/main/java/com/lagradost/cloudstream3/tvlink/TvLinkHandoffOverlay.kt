@@ -50,6 +50,15 @@ internal fun handoffCardText(
     TvHandoffStatus.Declined -> HandoffCardText(listOf(BindingConsentText.DECLINED), false)
 }
 
+/** No TV Link card over a local player; only a failure for a send started from there may show. */
+internal fun handoffOverlayVisible(state: HandoffUiState, localPlayerOpen: Boolean): Boolean {
+    if (!state.visible) return false
+    if (!localPlayerOpen) return true
+    return state.startedInLocalPlayer &&
+        state.picker == null &&
+        state.status is TvHandoffStatus.CantPlay
+}
+
 /**
  * Computes extra bottom padding so the card sits above the full phone bar (including the
  * countdown row), never over it. [barTopPx] is the media bar's measured top in window pixels.
@@ -80,9 +89,10 @@ internal fun TvLinkHandoffOverlay(
     onClear: () -> Unit,
     onRetry: () -> Unit = {},
     mediaBarShowsPlayback: Boolean = false,
+    localPlayerOpen: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    if (!state.visible) return
+    if (!handoffOverlayVisible(state, localPlayerOpen)) return
     val picker = state.picker
     val card = if (picker == null) {
         handoffCardText(state.status, state.connecting, state.retryable, mediaBarShowsPlayback)

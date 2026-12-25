@@ -87,6 +87,25 @@ internal class LockscreenPolicy(
     }
 }
 
+/** Media-session / notification-card decision while another phone player has focus. */
+internal data class LockscreenMediaMode(
+    val sessionActive: Boolean,
+    val remoteVolume: Boolean,
+    val mediaCardVisible: Boolean,
+)
+
+internal object LockscreenMediaPolicy {
+    fun blocked(localPlayerOpen: Boolean, localMusicActive: Boolean, castActive: Boolean): Boolean =
+        localPlayerOpen || localMusicActive || castActive
+
+    fun mode(localPlayerOpen: Boolean, localMusicActive: Boolean, castActive: Boolean): LockscreenMediaMode =
+        if (blocked(localPlayerOpen, localMusicActive, castActive)) {
+            LockscreenMediaMode(sessionActive = false, remoteVolume = false, mediaCardVisible = false)
+        } else {
+            LockscreenMediaMode(sessionActive = true, remoteVolume = true, mediaCardVisible = true)
+        }
+}
+
 /** 1B calls [expectNext] while it searches for the next episode, so the TV-closed gap is extended. */
 internal object LockscreenKeep {
     @Volatile var untilMs: Long = 0L

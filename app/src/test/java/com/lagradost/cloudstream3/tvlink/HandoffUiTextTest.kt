@@ -2,8 +2,11 @@ package com.lagradost.cloudstream3.tvlink
 
 import com.lagradost.cloudstream3.tvlink.handoff.HandoffFailure
 import com.lagradost.cloudstream3.tvlink.handoff.HandoffText
+import com.lagradost.cloudstream3.tvlink.handoff.HandoffUiState
 import com.lagradost.cloudstream3.tvlink.handoff.DroppedSource
 import com.lagradost.cloudstream3.tvlink.handoff.TvHandoffStatus
+import com.lagradost.cloudstream3.tvlink.handoff.TvPicker
+import com.lagradost.cloudstream3.tvlink.handoff.TvTarget
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -179,6 +182,37 @@ class HandoffUiTextTest {
                 gapPx = gap,
             ),
         )
+    }
+
+    @Test
+    fun no_tv_link_card_over_local_player_except_local_send_failure() {
+        val playing = HandoffUiState(
+            status = TvHandoffStatus.Playing("Living Room TV"),
+            startedInLocalPlayer = true,
+        )
+        val sending = HandoffUiState(
+            status = TvHandoffStatus.Sending("Living Room TV"),
+            startedInLocalPlayer = true,
+        )
+        val failureLocal = HandoffUiState(
+            status = TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.BUSY),
+            startedInLocalPlayer = true,
+        )
+        val failureOther = HandoffUiState(
+            status = TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.BUSY),
+            startedInLocalPlayer = false,
+        )
+        val picker = HandoffUiState(
+            picker = TvPicker(listOf(com.lagradost.cloudstream3.tvlink.handoff.TvTarget("p", "Living Room TV", true, true))),
+            startedInLocalPlayer = true,
+        )
+        assertTrue(handoffOverlayVisible(playing, localPlayerOpen = false))
+        assertFalse("success hidden over local player", handoffOverlayVisible(playing, localPlayerOpen = true))
+        assertFalse("sending hidden over local player", handoffOverlayVisible(sending, localPlayerOpen = true))
+        assertFalse("picker hidden over local player", handoffOverlayVisible(picker, localPlayerOpen = true))
+        assertFalse("older failure hidden over local player", handoffOverlayVisible(failureOther, localPlayerOpen = true))
+        assertTrue("failure of a send started locally stays", handoffOverlayVisible(failureLocal, localPlayerOpen = true))
+        assertTrue(handoffOverlayVisible(failureOther, localPlayerOpen = false))
     }
 
 }
