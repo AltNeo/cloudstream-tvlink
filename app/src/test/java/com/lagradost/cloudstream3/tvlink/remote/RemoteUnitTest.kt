@@ -59,7 +59,15 @@ class RemoteUnitTest {
         val base = PhoneRemoteState(linked = true, supported = true, front = true)
         assertEquals(RemoteScreenText.READY, RemoteScreenText.status(base, true))
         assertEquals(RemoteScreenText.OPEN_APP, RemoteScreenText.status(base.copy(front = false), true))
-        assertEquals(RemoteScreenText.NOT_CONNECTED, RemoteScreenText.status(PhoneRemoteState(), true))
+        assertEquals(8_000L, RemoteScreenText.LINK_LOST_GRACE_MS)
+        val lost = PhoneRemoteState()
+        assertEquals(RemoteScreenText.WAITING, RemoteScreenText.status(lost, false))
+        assertEquals(RemoteScreenText.OPEN_APP, RemoteScreenText.status(lost, true))
+        assertEquals(
+            RemoteScreenText.WAITING,
+            RemoteScreenText.status(lost, waitedForStatus = true, waitedForLink = false),
+        )
+        assertEquals(RemoteScreenText.OPEN_APP, RemoteScreenText.status(base.copy(linked = false), true))
         assertEquals(RemoteScreenText.NEEDS_UPDATE, RemoteScreenText.status(base.copy(supported = false), true))
         assertTrue(RemoteScreenText.status(base.copy(supported = false), false).contains("Connecting"))
         assertEquals("Search", RemoteScreenText.submitLabel("search"))
@@ -224,7 +232,11 @@ class RemoteUnitTest {
         assertTrue(c.state.value.linked)
         targets.value = emptyList()
         assertTrue(c.state.value.reconnecting)
-        assertEquals(RemoteScreenText.WAITING, RemoteScreenText.status(c.state.value, true))
+        assertEquals(RemoteScreenText.WAITING, RemoteScreenText.status(c.state.value, false))
+        assertEquals(
+            RemoteScreenText.OPEN_APP,
+            RemoteScreenText.status(c.state.value, waitedForStatus = true, waitedForLink = true),
+        )
         targets.value = listOf(tvB)
         assertTrue(c.state.value.linked)
         assertFalse(c.state.value.reconnecting)
