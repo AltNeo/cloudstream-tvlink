@@ -151,4 +151,28 @@ class TvLinkBarVisibilityTest {
         assertFalse(TvLinkBarVisibility.needsBottomInset(restrictToResultPage = false, bottomNavVisible = true))
     }
 
+    @Test
+    fun local_player_hides_media_bar_in_holder_and_result_overlay() {
+        assertFalse(
+            TvLinkBarVisibility.showInHolder(
+                isPhoneRole = true,
+                destinationId = R.id.navigation_home,
+                hiddenDestinationIds = hidden,
+                playerActive = true,
+                castActive = false,
+                localPlayerOpen = true,
+            ),
+        )
+        assertFalse(
+            TvLinkBarVisibility.showOnResultPage(
+                isPhoneRole = true,
+                destinationId = resultDestination,
+                resultPhoneDestinationId = resultDestination,
+                playerActive = true,
+                castActive = false,
+                localPlayerOpen = true,
+            ),
+        )
+    }
+
 }

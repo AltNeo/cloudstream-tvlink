@@ -1057,6 +1057,62 @@ class TvLinkSimulationTest {
     }
 
     @Test
+    fun local_player_open_keeps_tv_link_prefetch_and_countdown_working() = runBlocking<Unit> {
+        val response = cwSeriesResponse()
+        val fixture = TvLinkSimulationFixture(folder.newFolder(), tvPlayerDurationMs = 300_000L)
+        try {
+            installFakeCwProvider(fixture, response)
+            fixture.seedHeader(
+                headerId = response.getId(),
+                url = response.url,
+                name = response.name,
+                type = com.lagradost.cloudstream3.lanlink.wire.WireMediaType.TvSeries,
+            )
+            fixture.start()
+            val ep2 = cwEpisode(response, 1, 2, index = 1)
+            val siblings = listOf(cwEpisode(response, 1, 1, index = 0), cwEpisode(response, 1, 3, index = 2))
+            fixture.sendAndAwaitPlaying(ep2, listOf(link()), operationId = "op-local-player", siblings = siblings)
+            val token = requireNotNull(fixture.phoneTarget).sessionToken
+
+            fixture.setLocalPlayerOpen(true)
+            assertTrue(TvLinkLocalPlayer.open.value)
+            // TV Link session/commands still work while the local player owns media keys.
+            fixture.sendPhoneAction(PlayerAction.pause)
+            fixture.awaitPhoneView(5_000L) { !it.playing && it.active }
+            fixture.sendPhoneAction(PlayerAction.play)
+            fixture.awaitPhoneView(5_000L) { it.playing && it.active }
+
+            advancePlayback(fixture, 210_000L, stepMs = 15_000L)
+            awaitStaged(fixture)
+            fixture.signalTvEnded()
+            fixture.awaitPhoneView(5_000L) { it.countdownSeconds != null }
+            assertNotNull("TV countdown keeps running with local player open", fixture.episodeUi.countdownSeconds)
+            assertEquals("same TV link session", token, fixture.phoneTarget?.sessionToken)
+
+            val localMode = com.lagradost.cloudstream3.tvlink.lockscreen.LockscreenMediaPolicy.mode(
+                localPlayerOpen = true,
+                localMusicActive = false,
+                castActive = false,
+            )
+            assertFalse(localMode.sessionActive)
+            assertFalse(localMode.remoteVolume)
+            assertFalse(localMode.mediaCardVisible)
+
+            fixture.setLocalPlayerOpen(false)
+            assertFalse(TvLinkLocalPlayer.open.value)
+            val tvMode = com.lagradost.cloudstream3.tvlink.lockscreen.LockscreenMediaPolicy.mode(
+                localPlayerOpen = false,
+                localMusicActive = false,
+                castActive = false,
+            )
+            assertTrue(tvMode.sessionActive)
+            assertTrue(tvMode.remoteVolume)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
     fun staged_episode_plays_when_phone_process_is_gone() = runBlocking<Unit> {
         val response = cwSeriesResponse()
         val fixture = TvLinkSimulationFixture(folder.newFolder(), tvPlayerDurationMs = 300_000L)

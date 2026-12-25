@@ -80,4 +80,26 @@ class LockscreenRenderTest {
         assertTrue(askNotificationOnce(30, false, false, { error("no") }, { marked++ }))
         assertEquals(1, marked)
     }
+    @Test
+    fun local_player_open_releases_media_session_remote_volume_and_second_card() {
+        val local = LockscreenMediaPolicy.mode(
+            localPlayerOpen = true,
+            localMusicActive = false,
+            castActive = false,
+        )
+        assertFalse(local.sessionActive)
+        assertFalse(local.remoteVolume)
+        assertFalse(local.mediaCardVisible)
+
+        // Paused/muted local player still blocks (flag, not audio activity).
+        assertTrue(LockscreenMediaPolicy.blocked(true, false, false))
+        assertTrue(LockscreenMediaPolicy.blocked(false, true, false))
+        assertTrue(LockscreenMediaPolicy.blocked(false, false, true))
+
+        val tv = LockscreenMediaPolicy.mode(false, false, false)
+        assertTrue(tv.sessionActive)
+        assertTrue(tv.remoteVolume)
+        assertTrue(tv.mediaCardVisible)
+    }
+
 }

@@ -26,6 +26,7 @@ import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteView
 import com.lagradost.cloudstream3.lanlink.wire.PlayerAction
 import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteSeek
 import com.lagradost.cloudstream3.tvlink.TvLink
+import com.lagradost.cloudstream3.tvlink.TvLinkLocalPlayer
 import com.lagradost.cloudstream3.tvlink.TvLinkLog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -60,13 +61,13 @@ class TvLinkPhoneService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        if (!localBusy()) createSession()
         val model = TvLink.lockscreenModel().value
         foregroundOk = startAsForeground(buildNotification(model, null))
         if (!foregroundOk) {
             stopSelf()
             return
         }
-        createSession()
         registerNetwork()
         scope.launch {
             // Re-evaluate local music / Cast regularly, not only on state changes.
@@ -74,6 +75,9 @@ class TvLinkPhoneService : Service() {
                 delay(15_000L)
                 render(TvLink.lockscreenModel().value)
             }
+        }
+        scope.launch {
+            TvLinkLocalPlayer.open.collect { render(TvLink.lockscreenModel().value) }
         }
         job = scope.launch {
             val navs = TvLinkEpisodeNavRegistry.navFlow.flatMapLatest { n -> n.version.map { n } }
@@ -141,8 +145,11 @@ class TvLinkPhoneService : Service() {
         TvLink.sendPhonePlayerAction(PlayerAction.seekTo, clamped)
     }
 
-    private fun localBusy(): Boolean =
-        (getSystemService(AUDIO_SERVICE) as? AudioManager)?.isMusicActive == true || TvLink.castActive()
+    private fun localBusy(): Boolean = LockscreenMediaPolicy.blocked(
+        localPlayerOpen = TvLinkLocalPlayer.isOpen,
+        localMusicActive = (getSystemService(AUDIO_SERVICE) as? AudioManager)?.isMusicActive == true,
+        castActive = TvLink.castActive(),
+    )
 
     private fun createSession() {
         if (session != null) return
@@ -292,6 +299,25 @@ class TvLinkPhoneService : Service() {
         val view = model.view
         val nav = TvLinkEpisodeNavRegistry.nav
         val pb = LockscreenPlayback.from(view, nav, model.waiting)
+        if (session == null || localBusy()) {
+            // Give the lock screen/media keys to the local player: no media style, no session.
+            return NotificationCompat.Builder(this, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_baseline_tv_24)
+                .setContentTitle("TV Link")
+                .setContentText("Connected to ${view.tvName.ifBlank { "TV" }}")
+                .setOnlyAlertOnce(true)
+                .setOngoing(true)
+                .setShowWhen(false)
+                .setSilent(true)
+                .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+                .setCategory(NotificationCompat.CATEGORY_SERVICE)
+                .setContentIntent(
+                    packageManager.getLaunchIntentForPackage(packageName)?.let {
+                        PendingIntent.getActivity(this, 0, it, PI_FLAGS)
+                    },
+                )
+                .build()
+        }
         val b = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_baseline_tv_24)
             .setContentTitle(view.title ?: "TV Link")

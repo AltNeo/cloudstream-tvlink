@@ -45,6 +45,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -93,6 +94,7 @@ import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteLimits
 import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteSeek
 import com.lagradost.cloudstream4.compose.CloudStreamThemeAppSettings
 import com.lagradost.cloudstream3.tvlink.TvLink
+import com.lagradost.cloudstream3.tvlink.TvLinkLocalPlayer
 import java.lang.ref.WeakReference
 import java.util.Locale
 import java.util.WeakHashMap
@@ -232,10 +234,12 @@ internal object TvLinkBarVisibility {
         resultPhoneDestinationId: Int,
         playerActive: Boolean,
         castActive: Boolean,
+        localPlayerOpen: Boolean = false,
     ): Boolean = isPhoneRole &&
         destinationId == resultPhoneDestinationId &&
         playerActive &&
-        !castActive
+        !castActive &&
+        !localPlayerOpen
 
     fun showInHolder(
         isPhoneRole: Boolean,
@@ -243,11 +247,13 @@ internal object TvLinkBarVisibility {
         hiddenDestinationIds: Set<Int>,
         playerActive: Boolean,
         castActive: Boolean,
+        localPlayerOpen: Boolean = false,
     ): Boolean = isPhoneRole &&
         destinationId != null &&
         destinationId !in hiddenDestinationIds &&
         playerActive &&
-        !castActive
+        !castActive &&
+        !localPlayerOpen
 
     /** The result overlay is below the hidden bottom nav; the holder sits above the nav only when visible. */
     fun needsBottomInset(restrictToResultPage: Boolean, bottomNavVisible: Boolean): Boolean =
@@ -1303,6 +1309,7 @@ private fun PhoneBarContent(
         // StateFlow immediately replays the newest snapshot when resumed/started.
         TvLink.phonePlayerState.collect { playerView = it }
     }
+    val localPlayerOpen by TvLinkLocalPlayer.open.collectAsState()
     var castActive by remember(activity) { mutableStateOf(castIsActive(activity)) }
     var sheetOpen by rememberSaveable { mutableStateOf(false) }
     val artwork by produceState<ImageBitmap?>(initialValue = null, playerView.artworkBase64) {
@@ -1336,6 +1343,7 @@ private fun PhoneBarContent(
             resultPhoneDestinationId = R.id.navigation_results_phone,
             playerActive = playerView.visible,
             castActive = castActive,
+            localPlayerOpen = localPlayerOpen,
         )
     } else {
         TvLinkBarVisibility.showInHolder(
@@ -1344,10 +1352,11 @@ private fun PhoneBarContent(
             hiddenDestinationIds = holderHiddenDestinations,
             playerActive = playerView.visible,
             castActive = castActive,
+            localPlayerOpen = localPlayerOpen,
         )
     }
-    LaunchedEffect(playerView.visible, castActive, showBar, restrictToResultPage) {
-        if (!playerView.visible || castActive || (restrictToResultPage && !showBar)) {
+    LaunchedEffect(playerView.visible, castActive, showBar, restrictToResultPage, localPlayerOpen) {
+        if (!playerView.visible || castActive || localPlayerOpen || (restrictToResultPage && !showBar)) {
             sheetOpen = false
         }
     }
@@ -1394,7 +1403,7 @@ private fun PhoneBarContent(
             onOpenRemote = { sheetOpen = true },
         )
     }
-    if (showBar) {
+    if (showBar && !localPlayerOpen) {
         if (restrictToResultPage) {
             // nav_view is hidden on navigation_results_phone; the fragment root applies the
             // system-bar bottom inset, so this overlay and result_main_holder padding share the
@@ -1425,7 +1434,7 @@ private fun PhoneBarContent(
             }
         }
     }
-    if (sheetOpen && playerView.visible && (!restrictToResultPage || showBar)) {
+    if (sheetOpen && !localPlayerOpen && playerView.visible && (!restrictToResultPage || showBar)) {
         TvLinkPlayerSheet(
             view = playerView,
             artwork = artwork,

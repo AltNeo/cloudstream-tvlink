@@ -1491,6 +1491,10 @@ internal class TvLinkSimulationFixture(
         phoneRuntime.setForeground(foreground)
     }
 
+    fun setLocalPlayerOpen(open: Boolean) {
+        com.lagradost.cloudstream3.tvlink.TvLinkLocalPlayer.setForTest(open)
+    }
+
     /** Seeds an already-approved binding matching the fixture profiles (for locked-phone tests). */
     fun seedApprovedPhoneBinding() {
         val requestId = "seed-request"
@@ -1570,6 +1574,7 @@ internal class TvLinkSimulationFixture(
     private fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
 
     override fun close() {
+        try { com.lagradost.cloudstream3.tvlink.TvLinkLocalPlayer.resetForTest() } catch (_: Throwable) {}
         try {
             if (::phoneController.isInitialized &&
                 com.lagradost.cloudstream3.tvlink.lockscreen.TvLinkEpisodeNavRegistry.nav === phoneController

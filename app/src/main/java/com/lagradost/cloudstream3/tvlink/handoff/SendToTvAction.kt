@@ -4,6 +4,7 @@ import android.content.Context
 import com.lagradost.cloudstream3.actions.VideoClickAction
 import com.lagradost.cloudstream3.tvlink.BindingConsentText
 import com.lagradost.cloudstream3.tvlink.TvLinkFailureLog
+import com.lagradost.cloudstream3.tvlink.TvLinkLocalPlayer
 import com.lagradost.cloudstream3.tvlink.TvLinkLog
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.result.LinkLoadingResult
@@ -13,6 +14,7 @@ import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import com.lagradost.cloudstream3.utils.txt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
@@ -146,6 +148,8 @@ internal object HandoffText {
             .sortedBy { it.name }
 }
 
+internal const val HANDOFF_PLAYING_CARD_MS = 4_000L
+
 /** Choosing among several paired TVs. Every paired row is enabled; readiness explains offline/grant. */
 internal data class TvPicker(val rows: List<TvTarget>)
 
@@ -167,6 +171,8 @@ internal data class HandoffUiState(
     val connecting: String? = null,
     /** True only for a connect failure with a held request; Retry starts a fresh operation. */
     val retryable: Boolean = false,
+    /** Captured when this operation began; used for the local-player failure exception. */
+    val startedInLocalPlayer: Boolean = false,
 ) {
     val visible: Boolean get() = picker != null || status != TvHandoffStatus.Idle || notice != null || connecting != null
 }
@@ -181,6 +187,8 @@ internal data class HandoffUiState(
 internal class SendToTvController(
     private val backend: TvLinkHandoffBackend,
     private val scope: CoroutineScope,
+    private val localPlayerOpen: () -> Boolean = { TvLinkLocalPlayer.isOpen },
+    private val playingCardMs: Long = HANDOFF_PLAYING_CARD_MS,
     /** Explicit user choice only: the host plays the request on the phone. Never called automatically. */
     private val playHere: (SendToTvRequest) -> Unit,
 ) {
@@ -191,6 +199,8 @@ internal class SendToTvController(
     private var terminal = false
     private var held: SendToTvRequest? = null
     private var sendJob: Job? = null
+    private var playingHideJob: Job? = null
+    private var startedInLocalPlayer = false
     private var lastTvName: String = "TV"
     private var activePeerId: String? = null
     private var connectingPeerId: String? = null
@@ -223,7 +233,8 @@ internal class SendToTvController(
             return
         }
         invalidate()
-        mutable.value = HandoffUiState()
+        startedInLocalPlayer = localPlayerOpen()
+        mutable.value = HandoffUiState(startedInLocalPlayer = startedInLocalPlayer)
         currentOp = request.operationId
         held = request
         val targets = backend.targets.value
@@ -236,7 +247,10 @@ internal class SendToTvController(
         when {
             paired.isEmpty() -> fail(HandoffFailure.DISCONNECTED, canPlayHere = true)
             paired.size == 1 -> send(paired[0], request)
-            else -> mutable.value = HandoffUiState(picker = TvPicker(paired))
+            else -> mutable.value = HandoffUiState(
+                picker = TvPicker(paired),
+                startedInLocalPlayer = startedInLocalPlayer,
+            )
         }
     }
 
@@ -249,14 +263,16 @@ internal class SendToTvController(
         val target = backend.targets.value.firstOrNull { it.peerId == peerId && it.paired }
         if (target == null) {
             invalidate()
-            mutable.value = HandoffUiState()
+            startedInLocalPlayer = localPlayerOpen()
+            mutable.value = HandoffUiState(startedInLocalPlayer = startedInLocalPlayer)
             currentOp = request.operationId
             held = request
             fail(HandoffFailure.DISCONNECTED, canPlayHere = true)
             return
         }
         invalidate()
-        mutable.value = HandoffUiState()
+        startedInLocalPlayer = localPlayerOpen()
+        mutable.value = HandoffUiState(startedInLocalPlayer = startedInLocalPlayer)
         currentOp = request.operationId
         held = request
         send(target, request)
@@ -271,7 +287,8 @@ internal class SendToTvController(
         val target = backend.targets.value.firstOrNull { it.peerId == peer && it.paired }
         val fresh = SendToTvRequest(old.episode, old.links, old.subtitles, siblings = old.siblings)
         invalidate()
-        mutable.value = HandoffUiState()
+        startedInLocalPlayer = localPlayerOpen()
+        mutable.value = HandoffUiState(startedInLocalPlayer = startedInLocalPlayer)
         currentOp = fresh.operationId
         held = fresh
         if (target == null) {
@@ -316,9 +333,12 @@ internal class SendToTvController(
             sendJob?.cancel()
         }
         sendJob = null
+        playingHideJob?.cancel()
+        playingHideJob = null
         currentOp = null
         terminal = false
         held = null
+        startedInLocalPlayer = false
         activePeerId = null
         connectingPeerId = null
     }
@@ -337,10 +357,17 @@ internal class SendToTvController(
         }
         if (!target.ready) {
             connectingPeerId = target.peerId
-            mutable.value = HandoffUiState(status = TvHandoffStatus.Sending(lastTvName), connecting = lastTvName)
+            mutable.value = HandoffUiState(
+                status = TvHandoffStatus.Sending(lastTvName),
+                connecting = lastTvName,
+                startedInLocalPlayer = startedInLocalPlayer,
+            )
         } else {
             connectingPeerId = null
-            mutable.value = HandoffUiState(status = TvHandoffStatus.Sending(lastTvName))
+            mutable.value = HandoffUiState(
+                status = TvHandoffStatus.Sending(lastTvName),
+                startedInLocalPlayer = startedInLocalPlayer,
+            )
         }
         val op = request.operationId
         sendJob = scope.launch {
@@ -365,6 +392,7 @@ internal class SendToTvController(
                 mutable.value = HandoffUiState(
                     status = status,
                     connecting = connectingPeerId?.let { lastTvName },
+                    startedInLocalPlayer = startedInLocalPlayer,
                 )
             }
             is TvHandoffStatus.Playing -> finish(status, keepRequest = false)
@@ -384,7 +412,24 @@ internal class SendToTvController(
             status = status,
             retryable = status is TvHandoffStatus.CantPlay &&
                 status.failure == HandoffFailure.CONNECT_FAILED && held != null,
+            startedInLocalPlayer = startedInLocalPlayer,
         )
+        if (status is TvHandoffStatus.Playing) {
+            val playingOp = currentOp
+            playingHideJob?.cancel()
+            playingHideJob = scope.launch {
+                delay(playingCardMs)
+                if (currentOp == playingOp && terminal && mutable.value.status is TvHandoffStatus.Playing) {
+                    currentOp = null
+                    terminal = false
+                    connectingPeerId = null
+                    held = null
+                    startedInLocalPlayer = false
+                    activePeerId = null
+                    mutable.value = HandoffUiState()
+                }
+            }
+        }
     }
 
     private fun fail(failure: HandoffFailure, canPlayHere: Boolean) {

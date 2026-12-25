@@ -26,7 +26,9 @@ import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.unit.dp
+import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
+import androidx.fragment.app.FragmentManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.navigation.NavOptions
@@ -310,6 +312,7 @@ internal fun TvLinkHandoffHostContent(
             onDismiss = com.lagradost.cloudstream3.tvlink.remote.TvLinkRemoteHost::close,
         )
     }
+    val localPlayerOpen by TvLinkLocalPlayer.open.collectAsState()
     val barLayout by com.lagradost.cloudstream3.tvlink.player.TvLinkPhoneBarLayout.state.collectAsState()
     var hostBottomPx by remember { mutableStateOf(0) }
     val density = LocalDensity.current
@@ -341,6 +344,7 @@ internal fun TvLinkHandoffHostContent(
                     onRetry = parts.controller::retry,
                     onClear = parts.controller::clear,
                     mediaBarShowsPlayback = barVisibleForActivity,
+                    localPlayerOpen = localPlayerOpen,
                     modifier = Modifier.padding(bottom = extraBottomDp),
                 )
             }
@@ -420,6 +424,7 @@ private val IDLE_REVISION: StateFlow<Int> = MutableStateFlow(0)
  */
 internal object TvLinkHandoffHost {
     private val mounted = WeakHashMap<ComponentActivity, ComposeView>()
+    private val playerCallbacks = WeakHashMap<ComponentActivity, FragmentManager.FragmentLifecycleCallbacks>()
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val consentExecutor: Executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "tvlink-host-consent").apply { isDaemon = true }
@@ -445,6 +450,36 @@ internal object TvLinkHandoffHost {
             }
         }
         mounted[activity] = view
+        if (role == TvLinkUiRole.PHONE) {
+            val fm = (activity as? FragmentActivity)?.supportFragmentManager
+            if (fm != null) {
+                val callbacks = object : FragmentManager.FragmentLifecycleCallbacks() {
+                    override fun onFragmentViewCreated(
+                        fm: FragmentManager,
+                        f: Fragment,
+                        v: android.view.View,
+                        savedInstanceState: android.os.Bundle?,
+                    ) {
+                        if (f is GeneratorPlayer) TvLinkLocalPlayer.onPlayerOpened(activity, f)
+                    }
+
+                    override fun onFragmentViewDestroyed(fm: FragmentManager, f: Fragment) {
+                        if (f is GeneratorPlayer) TvLinkLocalPlayer.onPlayerClosed(activity, f)
+                    }
+
+                    override fun onFragmentDestroyed(fm: FragmentManager, f: Fragment) {
+                        if (f is GeneratorPlayer) TvLinkLocalPlayer.onPlayerClosed(activity, f)
+                    }
+                }
+                fm.registerFragmentLifecycleCallbacks(callbacks, true)
+                playerCallbacks[activity] = callbacks
+                fun scan(fragment: Fragment) {
+                    if (fragment is GeneratorPlayer) TvLinkLocalPlayer.onPlayerOpened(activity, fragment)
+                    fragment.childFragmentManager.fragments.forEach(::scan)
+                }
+                fm.fragments.forEach(::scan)
+            }
+        }
         activity.lifecycle.addObserver(object : LifecycleEventObserver {
             override fun onStateChanged(source: androidx.lifecycle.LifecycleOwner, event: Lifecycle.Event) {
                 when (event) {
@@ -484,6 +519,11 @@ internal object TvLinkHandoffHost {
     }
 
     private fun detach(activity: ComponentActivity) {
+        playerCallbacks.remove(activity)?.let { callbacks ->
+            (activity as? FragmentActivity)?.supportFragmentManager
+                ?.unregisterFragmentLifecycleCallbacks(callbacks)
+        }
+        TvLinkLocalPlayer.clearHost(activity)
         val view = mounted.remove(activity) ?: return
         view.disposeComposition()
         (view.parent as? ViewGroup)?.removeView(view)
@@ -499,7 +539,7 @@ internal object TvLinkHandoffHost {
                 logHostFailure("awaitHandoffBackend", error)
                 return@launch // runtime failed to initialize: no Send to TV
             }
-            val controller = SendToTvController(backend, appScope, ::playHereLocally)
+            val controller = SendToTvController(backend, appScope, playHere = ::playHereLocally)
             registerOnce(VideoClickActionHolder.allVideoClickActions, SendToTvAction(controller))
             val phoneBackend = backend as? TvLinkPhoneHandoff
             val consent = phoneBackend?.let { b ->

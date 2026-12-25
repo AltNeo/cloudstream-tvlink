@@ -248,6 +248,55 @@ class TvLinkHandoffHostTest {
     }
 
     @Test
+    fun playing_success_card_auto_hides_after_timeout() {
+        val backend = FakeBackend()
+        backend.targets.value = listOf(TvTarget("peer-a", "Living Room TV", ready = true, playGranted = true))
+        val controller = SendToTvController(backend, scope, playingCardMs = 20L) {}
+        controller.begin(
+            SendToTvRequest(
+                episode = fixtureEpisode(),
+                links = listOf(fixtureLink()),
+                subtitles = emptyList(),
+                operationId = "op-playing-hide",
+            ),
+        )
+        val op = backend.lastOp!!
+        backend.status.value = TvHandoffUpdate(op, TvHandoffStatus.Playing("Living Room TV"))
+        assertTrue(controller.state.value.visible)
+        val deadline = System.currentTimeMillis() + 2_000L
+        while (controller.state.value.visible && System.currentTimeMillis() < deadline) Thread.sleep(5)
+        assertFalse("success card auto-hides", controller.state.value.visible)
+        assertEquals(TvHandoffStatus.Idle, controller.state.value.status)
+    }
+
+    @Test
+    fun send_started_in_local_player_keeps_only_its_failure_text() {
+        val backend = FakeBackend()
+        backend.targets.value = listOf(TvTarget("peer-a", "Living Room TV", ready = true, playGranted = true))
+        val controller = SendToTvController(backend, scope, localPlayerOpen = { true }) {}
+        controller.begin(
+            SendToTvRequest(
+                episode = fixtureEpisode(),
+                links = listOf(fixtureLink()),
+                subtitles = emptyList(),
+                operationId = "op-local-send",
+            ),
+        )
+        val op = backend.lastOp!!
+        backend.status.value = TvHandoffUpdate(op, TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.BUSY))
+        val failed = controller.state.value
+        assertTrue(failed.startedInLocalPlayer)
+        assertTrue(handoffOverlayVisible(failed, localPlayerOpen = true))
+        assertFalse(
+            "success from local player is still hidden",
+            handoffOverlayVisible(
+                failed.copy(status = TvHandoffStatus.Playing("Living Room TV")),
+                localPlayerOpen = true,
+            ),
+        )
+    }
+
+    @Test
     fun session_end_clear_leaves_no_stale_overlay_and_late_status_cannot_revive_it() {
         val backend = FakeBackend()
         backend.targets.value = listOf(TvTarget("peer-a", "Living Room TV", ready = true, playGranted = true))
