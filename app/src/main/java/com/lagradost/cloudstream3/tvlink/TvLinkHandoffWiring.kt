@@ -1,10 +1,15 @@
 package com.lagradost.cloudstream3.tvlink
 
+import com.lagradost.cloudstream3.lanlink.wire.Handoff
 import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerEpisodeCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionCommand
+import com.lagradost.cloudstream3.lanlink.wire.ProfileBindingRef
 import com.lagradost.cloudstream3.lanlink.wire.PlayerVolumeCommand
 import com.lagradost.cloudstream3.tvlink.handoff.HeaderCachePort
 import com.lagradost.cloudstream3.tvlink.handoff.HeaderCacheWriter
+import com.lagradost.cloudstream3.tvlink.handoff.WireMapper
+import com.lagradost.cloudstream3.tvlink.handoff.isPhoneResumePositionEligible
 import com.lagradost.cloudstream3.tvlink.handoff.PhoneResumePositionStore
 import com.lagradost.cloudstream3.tvlink.handoff.UpstreamPhoneResumePositionStore
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingSessionContext
@@ -18,8 +23,12 @@ import com.lagradost.cloudstream3.tvlink.player.PhonePlayerObserver
 import com.lagradost.cloudstream3.tvlink.player.PlayerRuntimeSessionSync
 import com.lagradost.cloudstream3.tvlink.player.PlayerSessionCoordinator
 import com.lagradost.cloudstream3.tvlink.player.toPlayerRemoteSession
+import com.lagradost.cloudstream3.tvlink.cw.ContinueWatchingPhoneBackend
 import com.lagradost.cloudstream3.tvlink.cw.ContinueWatchingPhoneResolver
+import com.lagradost.cloudstream3.tvlink.cw.CwResolvedPlayback
 import com.lagradost.cloudstream3.tvlink.cw.ContinueWatchingTvHook
+import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.tvlink.handoff.TvTarget
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -44,6 +53,10 @@ internal fun createProductionPhoneHandoff(
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     phoneResumePositionStore: PhoneResumePositionStore = UpstreamPhoneResumePositionStore,
     playerObserver: PhonePlayerObserver? = null,
+    cwHasExtension: (String) -> Boolean = ContinueWatchingPhoneBackend::hasExtension,
+    cwLoadResponse: suspend (String, String) -> LoadResponse? = ContinueWatchingPhoneBackend::loadResponse,
+    cwResolvePlayback: suspend (LoadResponse, ResultEpisode) -> CwResolvedPlayback? =
+        ContinueWatchingPhoneBackend::resolvePlayback,
 ): ProductionPhoneHandoffWiring {
     val adapter = PhoneLiveHandoffAdapter(runtime) { target -> contextForTarget(target) }
     val backend = TvLinkPhoneHandoff(
@@ -74,6 +87,69 @@ internal fun createProductionPhoneHandoff(
         sendHandoff = { peerId, request -> backend.send(peerId, request) },
         currentTarget = { runtime.targets.value.firstOrNull() },
         profileFor = { target -> contextForTarget(target)?.localProfile },
+        hasExtension = cwHasExtension,
+        loadResponse = cwLoadResponse,
+        resolvePlayback = cwResolvePlayback,
+        prefetchHandoff = { target, request, sendRequest ->
+            val context = contextForTarget(target) ?: return@ContinueWatchingPhoneResolver false
+            val live = runtime.targets.value.firstOrNull()
+            if (live == null || live.peerId != target.peerId ||
+                live.sessionToken != target.sessionToken ||
+                live.sessionGeneration != target.sessionGeneration ||
+                !context.canSendWithBinding()
+            ) return@ContinueWatchingPhoneResolver false
+            val binding = bindingStore.bindingFor(target.peerId)
+                ?: return@ContinueWatchingPhoneResolver false
+            val phoneProfile = context.localProfile ?: return@ContinueWatchingPhoneResolver false
+            if (phoneProfile.locked ||
+                binding.phoneAccountKeyIndex != phoneProfile.accountKeyIndex ||
+                binding.phoneProfileName != phoneProfile.profileName
+            ) return@ContinueWatchingPhoneResolver false
+            val header = sendRequest.headerOverride
+                ?: return@ContinueWatchingPhoneResolver false
+            val stored = try { phoneResumePositionStore.read(sendRequest.episode.id) } catch (_: Throwable) { null }
+            val episode = if (stored != null && isPhoneResumePositionEligible(stored.position, stored.duration)) {
+                sendRequest.episode.copy(position = stored.position, duration = stored.duration)
+            } else {
+                sendRequest.episode.copy(position = 0L)
+            }
+            val raw = WireMapper.map(
+                header = header,
+                episode = episode,
+                links = sendRequest.links,
+                capabilities = capabilities,
+                subtitles = sendRequest.subtitles,
+                siblings = sendRequest.siblings,
+            )
+            val mapped = try { WireMapper.fitBody(raw) } catch (_: Throwable) {
+                return@ContinueWatchingPhoneResolver false
+            }
+            if (mapped.links.isEmpty()) return@ContinueWatchingPhoneResolver false
+            val handoff = Handoff(
+                id = ProfileBindingStore.newBindingId(),
+                leaseGen = 0L,
+                profile = ProfileBindingRef(
+                    phoneAccountKeyIndex = binding.phoneAccountKeyIndex,
+                    tvAccountKeyIndex = binding.tvAccountKeyIndex,
+                    bindingId = binding.bindingId,
+                ),
+                header = mapped.header,
+                episode = mapped.episode,
+                siblings = mapped.siblings.takeIf { it.isNotEmpty() },
+                links = mapped.links,
+                subs = mapped.subs,
+                preferredLink = mapped.preferredLink,
+                startPositionMs = mapped.episode.position,
+                correlationId = request.requestId,
+            )
+            runtime.sendHandoffBlocking(
+                handoff,
+                target.peerId,
+                context.localDeviceId,
+                target.sessionToken,
+                target.sessionGeneration,
+            )
+        },
         clockMs = { System.currentTimeMillis() },
     )
     // All session/lifecycle/profile/target transitions are actor events; no timers outside actor.
@@ -162,6 +238,8 @@ internal fun createProductionReceiverSessionPort(
     onPlayerCommand: (ReceiverSessionTransport, PlayerCommand) -> Unit = { _, _ -> },
     onPlayerOptionCommand: (ReceiverSessionTransport, PlayerOptionCommand) -> Unit = { _, _ -> },
     onPlayerVolumeCommand: (ReceiverSessionTransport, PlayerVolumeCommand) -> Unit = { _, _ -> },
+    onPlayerEpisodeCommand: (ReceiverSessionTransport, PlayerEpisodeCommand) -> Unit = { _, _ -> },
+    onRemotePayload: (ReceiverSessionTransport, Any) -> Unit = { _, _ -> },
     continueWatchingHook: ContinueWatchingTvHook? = null,
     phoneNameProvider: (String) -> String? = { null },
 ): TvLinkReceiverSessionPort = TvLinkReceiverSessionPort(
@@ -176,6 +254,8 @@ internal fun createProductionReceiverSessionPort(
     onPlayerCommand = onPlayerCommand,
     onPlayerOptionCommand = onPlayerOptionCommand,
     onPlayerVolumeCommand = onPlayerVolumeCommand,
+    onPlayerEpisodeCommand = onPlayerEpisodeCommand,
+    onRemotePayload = onRemotePayload,
     continueWatchingHook = continueWatchingHook,
     phoneNameProvider = phoneNameProvider,
 )

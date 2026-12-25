@@ -2,8 +2,11 @@ package com.lagradost.cloudstream3.tvlink
 
 import com.lagradost.cloudstream3.tvlink.handoff.HandoffFailure
 import com.lagradost.cloudstream3.tvlink.handoff.HandoffText
+import com.lagradost.cloudstream3.tvlink.handoff.HandoffUiState
 import com.lagradost.cloudstream3.tvlink.handoff.DroppedSource
 import com.lagradost.cloudstream3.tvlink.handoff.TvHandoffStatus
+import com.lagradost.cloudstream3.tvlink.handoff.TvPicker
+import com.lagradost.cloudstream3.tvlink.handoff.TvTarget
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -85,6 +88,29 @@ class HandoffUiTextTest {
             listOf("Playing on Living Room TV"),
             handoffCardText(TvHandoffStatus.Playing("Living Room TV", drops))!!.lines,
         )
+        // Once the phone media bar shows playback, the success card is redundant.
+        assertEquals(
+            null,
+            handoffCardText(
+                TvHandoffStatus.Playing("Living Room TV", drops),
+                mediaBarShowsPlayback = true,
+            ),
+        )
+        // Other status/failure cards stay visible above the bar.
+        assertEquals(
+            listOf("Sending to Living Room TV..."),
+            handoffCardText(
+                TvHandoffStatus.Sending("Living Room TV", drops),
+                mediaBarShowsPlayback = true,
+            )!!.lines,
+        )
+        assertEquals(
+            listOf("Can't play on Living Room TV", "TV is busy"),
+            handoffCardText(
+                TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.BUSY),
+                mediaBarShowsPlayback = true,
+            )!!.lines,
+        )
         assertEquals(
             listOf("Sending to Living Room TV..."),
             handoffCardText(TvHandoffStatus.Sending("Living Room TV", drops))!!.lines,
@@ -117,4 +143,76 @@ class HandoffUiTextTest {
             HandoffText.reason(HandoffFailure.CONNECT_FAILED, " Living Room TV\n"),
         )
     }
+    @Test
+    fun handoff_card_sits_above_the_full_media_bar_including_countdown_row() {
+        val hostBottom = 2_400
+        val safeBottom = 48
+        val basePadding = 36
+        val gap = 24
+        val barTopWithoutRow = 2_200
+        val barTopWithCountdownRow = 2_050 // row adds height, pushing the bar top up
+
+        val before = HandoffCardPlacement.extraBottomPaddingPx(
+            hostBottomPx = hostBottom,
+            barTopPx = barTopWithoutRow,
+            safeBottomPx = safeBottom,
+            basePaddingPx = basePadding,
+            gapPx = gap,
+        )
+        val after = HandoffCardPlacement.extraBottomPaddingPx(
+            hostBottomPx = hostBottom,
+            barTopPx = barTopWithCountdownRow,
+            safeBottomPx = safeBottom,
+            basePaddingPx = basePadding,
+            gapPx = gap,
+        )
+        assertEquals(150, after - before)
+        assertEquals(
+            barTopWithCountdownRow - gap,
+            hostBottom - (safeBottom + basePadding + after),
+        )
+        // No bar / card lower than top: default safe placement.
+        assertEquals(
+            0,
+            HandoffCardPlacement.extraBottomPaddingPx(
+                hostBottomPx = hostBottom,
+                barTopPx = null,
+                safeBottomPx = safeBottom,
+                basePaddingPx = basePadding,
+                gapPx = gap,
+            ),
+        )
+    }
+
+    @Test
+    fun no_tv_link_card_over_local_player_except_local_send_failure() {
+        val playing = HandoffUiState(
+            status = TvHandoffStatus.Playing("Living Room TV"),
+            startedInLocalPlayer = true,
+        )
+        val sending = HandoffUiState(
+            status = TvHandoffStatus.Sending("Living Room TV"),
+            startedInLocalPlayer = true,
+        )
+        val failureLocal = HandoffUiState(
+            status = TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.BUSY),
+            startedInLocalPlayer = true,
+        )
+        val failureOther = HandoffUiState(
+            status = TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.BUSY),
+            startedInLocalPlayer = false,
+        )
+        val picker = HandoffUiState(
+            picker = TvPicker(listOf(com.lagradost.cloudstream3.tvlink.handoff.TvTarget("p", "Living Room TV", true, true))),
+            startedInLocalPlayer = true,
+        )
+        assertTrue(handoffOverlayVisible(playing, localPlayerOpen = false))
+        assertFalse("success hidden over local player", handoffOverlayVisible(playing, localPlayerOpen = true))
+        assertFalse("sending hidden over local player", handoffOverlayVisible(sending, localPlayerOpen = true))
+        assertFalse("picker hidden over local player", handoffOverlayVisible(picker, localPlayerOpen = true))
+        assertFalse("older failure hidden over local player", handoffOverlayVisible(failureOther, localPlayerOpen = true))
+        assertTrue("failure of a send started locally stays", handoffOverlayVisible(failureLocal, localPlayerOpen = true))
+        assertTrue(handoffOverlayVisible(failureOther, localPlayerOpen = false))
+    }
+
 }

@@ -235,7 +235,7 @@ internal class TvLinkPhoneHandoff(
         } else {
             request.episode
         }
-        val mapped = WireMapper.map(cached, episode, request.links, capabilities, request.subtitles)
+        val mapped = WireMapper.map(cached, episode, request.links, capabilities, request.subtitles, siblings = request.siblings)
         mappedResult(mapped)
         if (mapped.links.isEmpty()) {
             val reason = if (mapped.droppedRules.isNotEmpty()) {
@@ -510,14 +510,17 @@ internal class TvLinkPhoneHandoff(
                     TvLinkLog.log("op=phone-notice class=Notice")
                 }
                 is PhoneLookupBinding -> runEffect(effect) {
-                    val binding = irreversible(effect) { bindingStore.bindingFor(effect.peerId) }
+                    val binding = irreversible(effect, allowWithoutHost = true) { bindingStore.bindingFor(effect.peerId) }
                     PhoneDone.Lookup(binding)
                 }
                 is PhoneNewId -> runEffect(effect) {
-                    val id = when (effect.purpose) {
-                        IdPurpose.CONSENT_REQUEST_ID -> newConsentId()
-                        IdPurpose.HANDOFF_ID -> newHandoffId()
-                        IdPurpose.BINDING_ID -> ProfileBindingStore.newBindingId()
+                    val allowWithoutHost = effect.purpose == IdPurpose.HANDOFF_ID
+                    val id = irreversible(effect, allowWithoutHost = allowWithoutHost) {
+                        when (effect.purpose) {
+                            IdPurpose.CONSENT_REQUEST_ID -> newConsentId()
+                            IdPurpose.HANDOFF_ID -> newHandoffId()
+                            IdPurpose.BINDING_ID -> ProfileBindingStore.newBindingId()
+                        }
                     }
                     PhoneDone.Id(effect.purpose, id)
                 }
@@ -554,7 +557,7 @@ internal class TvLinkPhoneHandoff(
                         profile = effect.profileRef,
                         header = mapped.header,
                         episode = mapped.episode,
-                        siblings = null,
+                        siblings = mapped.siblings.takeIf { it.isNotEmpty() },
                         links = mapped.links,
                         subs = mapped.subs,
                         preferredLink = mapped.preferredLink,
@@ -562,8 +565,8 @@ internal class TvLinkPhoneHandoff(
                         correlationId = effect.request.correlationId,
                     )
                     WireCodec.encode(WireCodec.handoffEnvelope(handoff, sequence = 0L))
-                    val binding = transportBinding(effect.origin, effect.actorOpId)
-                    val ok = irreversible(effect) { transport.sendHandoff(handoff, binding) }
+                    val binding = transportBinding(effect.origin, effect.actorOpId, allowWithoutHost = true)
+                    val ok = irreversible(effect, allowWithoutHost = true) { transport.sendHandoff(handoff, binding) }
                     if (!ok) throw IllegalStateException("handoff-send")
                     val at = clockMillis()
                     PhoneDone.HandoffSent(effect.handoffId, at)
@@ -580,12 +583,13 @@ internal class TvLinkPhoneHandoff(
         }
     }
 
-    private fun transportBinding(origin: ActorOrigin, actorOpId: Long): HandoffTransportBinding {
+    private fun transportBinding(origin: ActorOrigin, actorOpId: Long, allowWithoutHost: Boolean = false): HandoffTransportBinding {
         val session = contextsByOrigin[origin] ?: throw IllegalStateException("no-session")
         val current = currentSession() ?: throw IllegalStateException("closed-session")
+        val allowed = if (allowWithoutHost) current.canSendWithBinding() else current.isConsentEligible()
         check(current.authenticatedPeerId == session.authenticatedPeerId && current.sessionToken == session.sessionToken &&
             current.sessionGeneration == session.sessionGeneration && current.localProfile == session.localProfile &&
-            current.isConsentEligible()) { "stale-session" }
+            allowed) { "stale-session" }
         return HandoffTransportBinding(
             operationToken = actorOpId,
             operationId = actorOpId.toString(),
@@ -612,13 +616,20 @@ internal class TvLinkPhoneHandoff(
             })
     }
 
-    private suspend fun <T> irreversible(effect: PhoneEffect, cleanup: Boolean = false, block: () -> T): T {
+    private suspend fun <T> irreversible(
+        effect: PhoneEffect,
+        cleanup: Boolean = false,
+        allowWithoutHost: Boolean = false,
+        block: () -> T,
+    ): T {
         val lease = core.authorize(effect.origin, effect.actorOpId, cleanup) {
             val captured = contextsByOrigin[effect.origin]
             val current = currentSession()
+            val allowed = current != null &&
+                (if (allowWithoutHost) current.canSendWithBinding() else current.isConsentEligible())
             val exact = captured != null && current != null && current.authenticatedPeerId == captured.authenticatedPeerId &&
                 current.sessionToken == captured.sessionToken && current.sessionGeneration == captured.sessionGeneration &&
-                current.localProfile == captured.localProfile && current.isConsentEligible()
+                current.localProfile == captured.localProfile && allowed
             exact && (cleanup || state.inFlight.containsKey(effect.effectId))
         } ?: error("EndedEffect")
         return core.irreversible(lease, block)
@@ -686,7 +697,7 @@ internal class TvLinkPhoneHandoff(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         pendingSends.forEach { it.cancel() }
-        pendingSends.clear()
+        pendingSends.removeAll(pendingSends.toSet())
         core.close()
         waiters.values.forEach { it.cancel() }
         waiters.clear()

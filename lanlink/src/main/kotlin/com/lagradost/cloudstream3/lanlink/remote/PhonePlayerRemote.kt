@@ -2,6 +2,8 @@ package com.lagradost.cloudstream3.lanlink.remote
 
 import com.lagradost.cloudstream3.lanlink.wire.PlayerAction
 import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerEpisodeAction
+import com.lagradost.cloudstream3.lanlink.wire.PlayerEpisodeCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerOption
 import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionGroup
@@ -60,9 +62,24 @@ data class PlayerRemoteView(
     val pendingOptionId: Long? = null,
     val volume: PlayerVolume? = null,
     val pendingVolumeLevel: Int? = null,
+    val hasPrev: Boolean = false,
+    val hasNext: Boolean = false,
+    val nextTitle: String? = null,
+    val countdownSeconds: Int? = null,
+    val findingTitle: String? = null,
+    val episodeNotice: String? = null,
+    val pendingEpisodeAction: PlayerEpisodeAction? = null,
+    /** TV reports it is prefetching/counting down/finding the next episode. */
+    val expectingNextFromTv: Boolean = false,
 ) {
     val pending: Boolean get() =
-        pendingAction != null || pendingOptionGroup != null || pendingVolumeLevel != null
+        pendingAction != null || pendingOptionGroup != null || pendingVolumeLevel != null ||
+            pendingEpisodeAction != null
+
+    /** True while the TV is expecting/asking for a next episode (keeps lock-screen holds active). */
+    val expectingNext: Boolean get() =
+        expectingNextFromTv || countdownSeconds != null || findingTitle != null ||
+            pendingEpisodeAction != null
 
     fun optionsFor(group: PlayerOptionGroup): List<PlayerOption> = when (group) {
         PlayerOptionGroup.source -> sourceOptions
@@ -126,6 +143,17 @@ data class OutgoingPlayerVolumeCommand(
             "sessionGeneration=$sessionGeneration)"
 }
 
+data class OutgoingPlayerEpisodeCommand(
+    val command: PlayerEpisodeCommand,
+    val peerId: String,
+    val sessionToken: String,
+    val sessionGeneration: Long,
+) {
+    override fun toString(): String =
+        "OutgoingPlayerEpisodeCommand(command=$command, peerPresent=${peerId.isNotBlank()}, " +
+            "sessionGeneration=$sessionGeneration)"
+}
+
 /**
  * Pure phone-side player state machine: exact-session binding, latest snapshot per generation,
  * 5 s pending failure and 10 s reconnect retention. No optimistic state changes.
@@ -158,6 +186,12 @@ class PhonePlayerRemote(
         val level: Int,
     )
 
+    private data class PendingEpisode(
+        val commandId: String,
+        val startedAtMs: Long,
+        val action: PlayerEpisodeAction,
+    )
+
     var view: PlayerRemoteView = PlayerRemoteView()
         private set
 
@@ -168,6 +202,10 @@ class PhonePlayerRemote(
     private var pending: Pending? = null
     private var pendingOption: PendingOption? = null
     private var pendingVolume: PendingVolume? = null
+    private var pendingEpisode: PendingEpisode? = null
+
+    /** Latest-wins: newest volume target waiting for the in-flight one to be confirmed or time out. */
+    private var queuedVolume: Int? = null
     private var latencyCandidate: Pending? = null
     private var pendingConfirmation: PlayerRemoteConfirmation? = null
     private var skippedConfirmation: PlayerAction? = null
@@ -187,6 +225,8 @@ class PhonePlayerRemote(
         pending = null
         pendingOption = null
         pendingVolume = null
+        pendingEpisode = null
+        queuedVolume = null
         latencyCandidate = null
         pendingConfirmation = null
         skippedConfirmation = null
@@ -198,6 +238,7 @@ class PhonePlayerRemote(
             pendingOptionGroup = null,
             pendingOptionId = null,
             pendingVolumeLevel = null,
+            pendingEpisodeAction = null,
             failed = false,
             tvName = next.tvName.ifBlank { view.tvName },
         )
@@ -216,6 +257,8 @@ class PhonePlayerRemote(
         pending = null
         pendingOption = null
         pendingVolume = null
+        pendingEpisode = null
+        queuedVolume = null
         latencyCandidate = null
         pendingConfirmation = null
         skippedConfirmation = null
@@ -230,6 +273,7 @@ class PhonePlayerRemote(
             pendingOptionGroup = null,
             pendingOptionId = null,
             pendingVolumeLevel = null,
+            pendingEpisodeAction = null,
             failed = false,
         )
         if (updated == view) return false
@@ -259,6 +303,7 @@ class PhonePlayerRemote(
         pending = null
         pendingOption = null
         pendingVolume = null
+        pendingEpisode = null
         disconnectDeadlineMs = null
         val candidate = latencyCandidate
         if (candidate != null) {
@@ -321,6 +366,13 @@ class PhonePlayerRemote(
             qualityOptions = snapshot.qualityOptions,
             selectedQualityId = snapshot.selectedQualityId,
             volume = snapshot.volume,
+            hasPrev = snapshot.hasPrev,
+            hasNext = snapshot.hasNext,
+            nextTitle = snapshot.nextTitle,
+            countdownSeconds = snapshot.countdownSeconds,
+            findingTitle = snapshot.findingTitle,
+            episodeNotice = snapshot.episodeNotice,
+            expectingNextFromTv = snapshot.expectingNext,
         )
         if (next == view) return false
         view = next
@@ -329,7 +381,7 @@ class PhonePlayerRemote(
 
     /** True while a deadline or a visible playing bar needs the 250 ms phone ticker. */
     fun needsTicker(): Boolean =
-        pending != null || pendingOption != null || pendingVolume != null ||
+        pending != null || pendingOption != null || pendingVolume != null || pendingEpisode != null ||
             latencyCandidate != null || disconnectDeadlineMs != null ||
             (view.visible && view.playing && !view.reconnecting)
 
@@ -369,6 +421,12 @@ class PhonePlayerRemote(
         if (activeVolume != null && nowMs >= activeVolume.startedAtMs + pendingTimeoutMs) {
             pendingVolume = null
             view = view.copy(pendingVolumeLevel = null, failed = true)
+            changed = true
+        }
+        val activeEpisode = pendingEpisode
+        if (activeEpisode != null && nowMs >= activeEpisode.startedAtMs + pendingTimeoutMs) {
+            pendingEpisode = null
+            view = view.copy(pendingEpisodeAction = null, failed = true)
             changed = true
         }
         val candidate = latencyCandidate
@@ -423,7 +481,7 @@ class PhonePlayerRemote(
         val liveSession = session ?: return null
         val gen = currentGen ?: return null
         if (!view.visible || !view.active || view.reconnecting ||
-            pending != null || pendingOption != null || pendingVolume != null
+            pending != null || pendingOption != null || pendingVolume != null || pendingEpisode != null
         ) return null
         val options = view.optionsFor(group)
         val option = options.firstOrNull { it.id == optionId } ?: return null
@@ -449,11 +507,29 @@ class PhonePlayerRemote(
         )
     }
 
+    /** Newest queued volume target, once the previous command is confirmed or timed out. */
+    fun takeQueuedVolume(nowMs: Long): OutgoingPlayerVolumeCommand? {
+        val level = queuedVolume ?: return null
+        if (pendingVolume != null) return null
+        queuedVolume = null
+        return issueVolumeCommand(level, nowMs)
+    }
+
     fun issueVolumeCommand(level: Int, nowMs: Long): OutgoingPlayerVolumeCommand? {
         val liveSession = session ?: return null
         val gen = currentGen ?: return null
+        if (pendingVolume != null && pending == null && pendingOption == null &&
+            view.visible && view.active && !view.reconnecting
+        ) {
+            val inRange = view.volume?.let { level in it.min..it.max } == true
+            if (inRange) {
+                queuedVolume = level
+                view = view.copy(pendingVolumeLevel = level)
+            }
+            return null
+        }
         if (!view.visible || !view.active || view.reconnecting ||
-            pending != null || pendingOption != null || pendingVolume != null
+            pending != null || pendingOption != null || pendingVolume != null || pendingEpisode != null
         ) return null
         val volume = view.volume ?: return null
         if (level !in volume.min..volume.max || level == volume.level) return null
@@ -478,11 +554,40 @@ class PhonePlayerRemote(
         )
     }
 
+    fun issueEpisodeCommand(action: PlayerEpisodeAction, nowMs: Long): OutgoingPlayerEpisodeCommand? {
+        val liveSession = session ?: return null
+        val gen = currentGen ?: return null
+        if (!view.visible || !view.active || view.reconnecting ||
+            pending != null || pendingOption != null || pendingVolume != null || pendingEpisode != null
+        ) return null
+        when (action) {
+            PlayerEpisodeAction.previous -> if (!view.hasPrev) return null
+            PlayerEpisodeAction.next -> if (!view.hasNext) return null
+            PlayerEpisodeAction.playNow, PlayerEpisodeAction.cancel -> Unit
+        }
+        val command = PlayerEpisodeCommand(id = newId(), playerGen = gen, action = action)
+        pendingEpisode = PendingEpisode(command.id, nowMs, action)
+        view = view.copy(
+            pendingAction = null,
+            pendingOptionGroup = null,
+            pendingOptionId = null,
+            pendingVolumeLevel = null,
+            pendingEpisodeAction = action,
+            failed = false,
+        )
+        return OutgoingPlayerEpisodeCommand(
+            command = command,
+            peerId = liveSession.peerId,
+            sessionToken = liveSession.sessionToken,
+            sessionGeneration = liveSession.sessionGeneration,
+        )
+    }
+
     fun issueCommand(action: PlayerAction, arg: Long?, nowMs: Long): OutgoingPlayerCommand? {
         val liveSession = session ?: return null
         val gen = currentGen ?: return null
         if (!view.visible || !view.active || view.reconnecting ||
-            pending != null || pendingOption != null || pendingVolume != null
+            pending != null || pendingOption != null || pendingVolume != null || pendingEpisode != null
         ) return null
         val normalizedArg: Long? = when (action) {
             PlayerAction.play, PlayerAction.pause -> {

@@ -228,6 +228,29 @@ class GeneratorPlayer : FullScreenPlayer() {
     internal fun remoteSubtitleState(): Pair<Set<SubtitleData>, SubtitleData?> =
         viewModel.state.subtitles to (currentSelectedSubtitles ?: player.getCurrentPreferredSubtitle())
     internal fun remoteSelectSubtitle(subtitle: SubtitleData?): Boolean = setSubtitles(subtitle, false)
+    internal fun remoteEpisodeNav(): com.lagradost.cloudstream3.tvlink.player.EpisodeNeighborInfo {
+        val state = viewModel.state.generatorState
+        val all = (state?.allMeta ?: emptyList<Any>()).filterIsInstance<ResultEpisode>()
+        val index = state?.index ?: 0
+        val current = all.getOrNull(index) ?: currentMeta as? ResultEpisode
+        val prev = all.getOrNull(index - 1)
+        val next = all.getOrNull(index + 1)
+        val key = current?.let {
+            com.lagradost.cloudstream3.tvlink.player.episodeNavKey(it.id, it.seasonIndex, it.season, it.episode)
+        }
+        return com.lagradost.cloudstream3.tvlink.player.EpisodeNeighborInfo(
+            isPhoneSent = viewModel.generator is com.lagradost.cloudstream3.tvlink.handoff.RemoteLinkGenerator,
+            currentKey = key,
+            hasPrev = prev != null,
+            hasNext = next != null,
+            previousTitle = prev?.let { com.lagradost.cloudstream3.tvlink.player.episodeNavTitle(it.season, it.episode, it.name) },
+            nextTitle = next?.let { com.lagradost.cloudstream3.tvlink.player.episodeNavTitle(it.season, it.episode, it.name) },
+        )
+    }
+    internal fun remoteNativePrev() = prevEpisode()
+    internal fun remoteNativeNext() = nextEpisode()
+    internal fun remoteSignalPlaybackEnded(): Boolean =
+        com.lagradost.cloudstream3.tvlink.player.TvEpisodeNavGate.interceptUpstreamNext(this, ended = true)
     // endregion
 
     private fun setSubtitles(subtitle: SubtitleData?, userInitiated: Boolean): Boolean {
@@ -1721,6 +1744,11 @@ class GeneratorPlayer : FullScreenPlayer() {
     }
 
     override fun nextEpisode() {
+        if (com.lagradost.cloudstream3.tvlink.player.TvEpisodeNavGate.interceptUpstreamNext(
+                this,
+                ended = currentPlayerStatus == CSPlayerLoading.IsEnded,
+            )
+        ) return
         if (viewModel.hasNextEpisode() == true) {
             isNextEpisode = true
             releasePlayer()
@@ -1729,6 +1757,7 @@ class GeneratorPlayer : FullScreenPlayer() {
     }
 
     override fun prevEpisode() {
+        if (com.lagradost.cloudstream3.tvlink.player.TvEpisodeNavGate.interceptUpstreamPrev(this)) return
         if (viewModel.hasPrevEpisode() == true) {
             isNextEpisode = true
             releasePlayer()

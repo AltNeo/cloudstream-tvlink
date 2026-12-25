@@ -326,6 +326,12 @@ private fun PhonePairingContent(
                     enabled = controls["reconnect:${peer.id}"] == true,
                 )
                 FocusButton(
+                    text = "Remote",
+                    onClick = { com.lagradost.cloudstream3.tvlink.remote.TvLinkRemoteHost.open(peer.name) },
+                    enabled = state.livePeerId == peer.id && state.liveStatus == TvLinkPhoneStatus.READY,
+                    outlined = true,
+                )
+                FocusButton(
                     text = "Forget",
                     onClick = { dispatch(TvLinkUiEvent.ForgetPeer(peer.id)) },
                     enabled = controls["forget:${peer.id}"] == true,

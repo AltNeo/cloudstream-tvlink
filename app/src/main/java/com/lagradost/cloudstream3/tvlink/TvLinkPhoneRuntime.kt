@@ -20,6 +20,7 @@ import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingRequest
 import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingResult
 import com.lagradost.cloudstream3.lanlink.wire.Hello
 import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerEpisodeCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerVolumeCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
@@ -64,6 +65,8 @@ import java.util.UUID
  * Owns phone pairing and pinned IK reconnect sessions. Ready is published only after the
  * qualified handshake authenticates the pinned TV key and a Hello acknowledgement is validated.
  */
+internal interface PhoneDeadlineScheduler : TransportDeadlineScheduler, AutoCloseable
+
 internal class TvLinkPhoneRuntime(
     private val state: ObservedTvLinkState,
     private val noise: TvLinkReceiverNoise,
@@ -73,6 +76,8 @@ internal class TvLinkPhoneRuntime(
     private val initialRetryMillis: Long = 1_000L,
     private val maxRetryMillis: Long = 30_000L,
     private val localDeviceName: () -> String = { TvLinkDeviceName.FALLBACK },
+    private val sessionSchedulerFactory: (() -> PhoneDeadlineScheduler)? = null,
+    private val sessionKeepAliveEnabled: Boolean = true,
 ) : TvLinkPairingActions, TvLinkPhoneActions, TvLinkPhoneLiveGateway, AutoCloseable {
     private val mutablePhoneState = phoneStateSink
     override val phoneState: StateFlow<TvLinkPhoneState> = mutablePhoneState
@@ -88,6 +93,9 @@ internal class TvLinkPhoneRuntime(
     @Volatile
     private var lastPairFailure: TvLinkPairingFailure = TvLinkPairingFailure.OTHER
     private var foreground = false
+    /** Keeps the link alive while backgrounded (set only during an active TV player session). */
+    private var hold = false
+    private val active: Boolean get() = foreground || hold
     private var notifyCount = 0
     private var targetPeerId: String? = null
     private var generation = 0L
@@ -115,7 +123,7 @@ internal class TvLinkPhoneRuntime(
     }
 
     private suspend fun pairLocked(invite: PairingInvite): String? {
-        val scheduler = RealtimePhonePairingScheduler()
+        val scheduler: PhoneDeadlineScheduler = sessionSchedulerFactory?.invoke() ?: RealtimePhonePairingScheduler()
         var transferred = false
         var persistedPeerId: String? = null
         return try {
@@ -164,8 +172,12 @@ internal class TvLinkPhoneRuntime(
                 // Activation must not revoke a valid foreground pairing or reconnect attempt.
                 this.foreground = true
                 launchLoop = true
+            } else if (hold) {
+                // Active TV player + lockscreen service: keep the session across backgrounding.
+                this.foreground = false
+                launchLoop = false
             } else {
-                // Actual backgrounding always revokes the active connection attempt and session.
+                // Actual backgrounding revokes the active connection attempt and session.
                 this.foreground = false
                 generation++
                 job = reconnectJob.also { reconnectJob = null }
@@ -186,6 +198,62 @@ internal class TvLinkPhoneRuntime(
         if (launchLoop) startForegroundLoopIfNeeded()
     }
 
+    /** Hold the link while backgrounded; releasing while backgrounded performs the old teardown. */
+    internal fun setBackgroundHold(hold: Boolean) {
+        var job: Job? = null
+        var attempt: AttemptHandle? = null
+        var session: LiveSession? = null
+        var launchLoop = false
+        synchronized(lock) {
+            if (closed || this.hold == hold) return
+            this.hold = hold
+            if (hold) {
+                launchLoop = true
+            } else if (!foreground) {
+                generation++
+                job = reconnectJob.also { reconnectJob = null }
+                attempt = activeAttempt.also { activeAttempt = null }
+                session = liveSession.also { liveSession = null }
+                if (session != null) publishTargetLocked(null)
+                mutablePhoneState.value = TvLinkPhoneState(TvLinkPhoneStatus.UNAVAILABLE, targetPeerId, null)
+            }
+        }
+        job?.cancel()
+        attempt?.close()
+        session?.close()
+        if (launchLoop) startForegroundLoopIfNeeded()
+    }
+
+    /**
+     * Network changed. With [replaceLive] (the default network is a different one) the live socket
+     * is stale: drop it and reconnect at once. Otherwise only skip the retry wait when not connected.
+     */
+    internal fun onNetworkChanged(replaceLive: Boolean) {
+        var job: Job? = null
+        var attempt: AttemptHandle? = null
+        var session: LiveSession? = null
+        synchronized(lock) {
+            if (closed || !active) return
+            if (activeAttempt?.isPairing == true) return
+            if (replaceLive) {
+                generation++
+                attempt = activeAttempt.also { activeAttempt = null }
+                session = liveSession.also { liveSession = null }
+                if (session != null) {
+                    publishTargetLocked(null)
+                    mutablePhoneState.value = TvLinkPhoneState(TvLinkPhoneStatus.UNAVAILABLE, targetPeerId, null)
+                }
+            } else if (liveSession != null || activeAttempt != null) {
+                return
+            }
+            job = reconnectJob.also { reconnectJob = null }
+        }
+        job?.cancel()
+        attempt?.close()
+        session?.close()
+        startForegroundLoopIfNeeded()
+    }
+
     override fun setPairedPeerCount(count: Int) {
         var job: Job? = null
         var attempt: AttemptHandle? = null
@@ -194,7 +262,7 @@ internal class TvLinkPhoneRuntime(
         synchronized(lock) {
             notifyCount = count
             if (count > 0) {
-                launchLoop = foreground
+                launchLoop = active
             } else {
                 val pairingActive = activeAttempt?.isPairing == true
                 targetPeerId = null
@@ -438,6 +506,50 @@ internal class TvLinkPhoneRuntime(
         }
     }
 
+    override suspend fun sendPlayerEpisodeCommand(
+        command: PlayerEpisodeCommand,
+        expectedPeerId: String,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean = withContext(ioDispatcher) {
+        val localId = localDeviceId() ?: return@withContext false
+        sendEnvelopeBlocking(
+            expectedPeerId,
+            localId,
+            expectedSessionToken,
+            expectedSessionGeneration,
+        ) { sequence ->
+            WireCodec.playerEpisodeCommandEnvelope(command, sequence)
+        }
+    }
+
+    /** Remote keys/text for the exact live session; dropped (never queued) when it is not current. */
+    internal suspend fun sendRemote(
+        payload: Any,
+        expectedPeerId: String,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean = withContext(ioDispatcher) {
+        val localId = localDeviceId() ?: return@withContext false
+        sendEnvelopeBlocking(
+            expectedPeerId,
+            localId,
+            expectedSessionToken,
+            expectedSessionGeneration,
+        ) { sequence ->
+            when (payload) {
+                is com.lagradost.cloudstream3.lanlink.wire.RemoteKey -> WireCodec.remoteKeyEnvelope(payload, sequence)
+                is com.lagradost.cloudstream3.lanlink.wire.RemoteText -> WireCodec.remoteTextEnvelope(payload, sequence)
+                is com.lagradost.cloudstream3.lanlink.wire.RemoteSubmit -> WireCodec.remoteSubmitEnvelope(payload, sequence)
+                else -> throw IllegalArgumentException("unsupported remote payload")
+            }
+        }
+    }
+
+    /** Every TV -> phone payload of a live session (remote status included), for the remote screen. */
+    @Volatile
+    internal var remoteInboundListener: ((TvLinkPhoneTarget, Any) -> Unit)? = null
+
     override suspend fun sendContinueWatchingResult(
         result: ContinueWatchingResult,
         expectedPeerId: String,
@@ -515,7 +627,7 @@ internal class TvLinkPhoneRuntime(
 
     private fun pairBlocking(
         invite: PairingInvite,
-        scheduler: RealtimePhonePairingScheduler,
+        scheduler: PhoneDeadlineScheduler,
         onSchedulerTransferred: () -> Unit,
         onTrustPersisted: (String) -> Unit,
     ): String? {
@@ -674,7 +786,7 @@ internal class TvLinkPhoneRuntime(
             synchronized(lock) {
                 if (closed) return@withLock false
                 if (automatic) {
-                    if (!foreground || (expectedGeneration != null && generation != expectedGeneration)) {
+                    if (!active || (expectedGeneration != null && generation != expectedGeneration)) {
                         return@withLock false
                     }
                     if (targetPeerId != null && targetPeerId != peerId) return@withLock false
@@ -728,7 +840,7 @@ internal class TvLinkPhoneRuntime(
         val endpoint = validateNumericEndpoint(candidate) ?: return false
         val handle = AttemptHandle(token, isPairing = false)
         if (!registerAttempt(handle)) return false
-        var scheduler: RealtimePhonePairingScheduler? = RealtimePhonePairingScheduler()
+        var scheduler: PhoneDeadlineScheduler? = sessionSchedulerFactory?.invoke() ?: RealtimePhonePairingScheduler()
         var transferredScheduler = false
         var keepLive = false
         var socket: TvLinkSocket? = null
@@ -830,7 +942,7 @@ internal class TvLinkPhoneRuntime(
         socket: TvLinkSocket,
         transport: NoiseTransport,
         readerThread: Thread,
-        scheduler: RealtimePhonePairingScheduler,
+        scheduler: PhoneDeadlineScheduler,
         handle: AttemptHandle,
         token: Long,
     ): LiveSession? {
@@ -871,7 +983,7 @@ internal class TvLinkPhoneRuntime(
         val loopGeneration: Long
         val peerId: String
         synchronized(lock) {
-            if (closed || !foreground) return
+            if (closed || !active) return
             val selected = targetPeerId ?: state.peers().firstOrNull()?.deviceId
             if (selected == null || state.peer(selected) == null) {
                 targetPeerId = null
@@ -898,14 +1010,14 @@ internal class TvLinkPhoneRuntime(
         var attemptIndex = 0
         while (currentCoroutineContext().isActive) {
             val shouldRun = synchronized(lock) {
-                !closed && foreground && generation == loopGeneration && targetPeerId == peerId &&
+                !closed && active && generation == loopGeneration && targetPeerId == peerId &&
                     liveSession?.peerId != peerId && state.peer(peerId) != null
             }
             if (!shouldRun) return
             val connected = performReconnect(peerId, null, automatic = true, expectedGeneration = loopGeneration)
             if (connected) return
             val stillRunning = synchronized(lock) {
-                !closed && foreground && generation == loopGeneration && targetPeerId == peerId
+                !closed && active && generation == loopGeneration && targetPeerId == peerId
             }
             if (!stillRunning) return
             val waitMillis = tvLinkRetryDelayMillis(attemptIndex++, initialRetryMillis, maxRetryMillis)
@@ -929,7 +1041,7 @@ internal class TvLinkPhoneRuntime(
             } else {
                 mutablePhoneState.value = TvLinkPhoneState(TvLinkPhoneStatus.UNAVAILABLE, null, null)
             }
-            restart = foreground && peerId != null && state.peer(peerId) != null
+            restart = active && peerId != null && state.peer(peerId) != null
         }
         if (restart) startForegroundLoopIfNeeded()
     }
@@ -1137,7 +1249,7 @@ internal class TvLinkPhoneRuntime(
         private val socket: TvLinkSocket,
         private val transport: NoiseTransport,
         private val readerThread: Thread,
-        private val scheduler: RealtimePhonePairingScheduler,
+        private val scheduler: PhoneDeadlineScheduler,
         val sessionToken: String,
         val sessionGeneration: Long,
     ) : AutoCloseable {
@@ -1153,10 +1265,21 @@ internal class TvLinkPhoneRuntime(
                 socket.send(ciphertext)
                 true
             },
+            onFatalWriteError = { failFatalSession() },
         )
+
+        private fun failFatalSession() {
+            val alreadyClosed = closed.get()
+            close()
+            if (!alreadyClosed) onSessionEnded(this)
+        }
         private var monitorThread: Thread? = null
-        private val keepAlive = TvLinkSessionKeepAlive(scheduler) {
-            sendEnvelope { sequence -> WireCodec.keepAliveEnvelope(sequence) }
+        private val keepAlive: TvLinkSessionKeepAlive? = if (sessionKeepAliveEnabled) {
+            TvLinkSessionKeepAlive(scheduler) {
+                sendEnvelope { sequence -> WireCodec.keepAliveEnvelope(sequence) }
+            }
+        } else {
+            null
         }
 
         fun sendDisplayName(rawName: String) {
@@ -1173,7 +1296,7 @@ internal class TvLinkPhoneRuntime(
         fun startMonitor() {
             synchronized(monitorLock) {
                 if (closed.get() || monitorThread != null) return
-                keepAlive.start()
+                keepAlive?.start()
                 val thread = Thread(::runMonitor, "tvlink-phone-session-monitor").apply {
                     isDaemon = true
                 }
@@ -1223,6 +1346,16 @@ internal class TvLinkPhoneRuntime(
         }
 
         private fun deliverInbound(payload: Any) {
+            remoteInboundListener?.invoke(
+                TvLinkPhoneTarget(
+                    peerId = peerId,
+                    displayName = state.peer(peerId)?.name,
+                    sessionToken = sessionToken,
+                    sessionGeneration = sessionGeneration,
+                ),
+                payload,
+            )
+            if (payload is com.lagradost.cloudstream3.lanlink.wire.RemoteStatus) return
             val inbound = when (payload) {
                 is HandoffStatus -> TvLinkPhoneInbound.Status(payload)
                 is ProfileBindingQuote -> TvLinkPhoneInbound.Quote(payload)
@@ -1254,7 +1387,7 @@ internal class TvLinkPhoneRuntime(
 
         private fun closeResources() {
             if (!resourcesClosed.compareAndSet(false, true)) return
-            keepAlive.close()
+            keepAlive?.close()
             closeQuietly(socket)
             synchronized(transportLock) { closeQuietly(transport) }
             scheduler.close()
@@ -1381,6 +1514,8 @@ internal fun productionTvLinkPhoneRuntime(
     initialRetryMillis: Long = 1_000L,
     maxRetryMillis: Long = 30_000L,
     localDeviceName: () -> String = { TvLinkDeviceName.FALLBACK },
+    sessionSchedulerFactory: (() -> PhoneDeadlineScheduler)? = null,
+    sessionKeepAliveEnabled: Boolean = true,
 ): TvLinkPhoneRuntime = TvLinkPhoneRuntime(
     state,
     noise,
@@ -1390,9 +1525,11 @@ internal fun productionTvLinkPhoneRuntime(
     initialRetryMillis,
     maxRetryMillis,
     localDeviceName,
+    sessionSchedulerFactory,
+    sessionKeepAliveEnabled,
 )
 
-private class RealtimePhonePairingScheduler : TransportDeadlineScheduler, AutoCloseable {
+private class RealtimePhonePairingScheduler : PhoneDeadlineScheduler {
     private val timer = Timer("tvlink-phone-deadlines", true)
 
     override fun nowNanos(): Long = System.nanoTime()

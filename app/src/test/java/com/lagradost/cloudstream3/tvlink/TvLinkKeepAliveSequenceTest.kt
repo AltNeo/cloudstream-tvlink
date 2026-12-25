@@ -7,6 +7,7 @@ import com.lagradost.cloudstream3.lanlink.wire.WireCodec
 import com.lagradost.cloudstream3.lanlink.wire.WireEnvelope
 import com.lagradost.cloudstream3.lanlink.wire.WireMessage
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -84,4 +85,46 @@ class TvLinkKeepAliveSequenceTest {
         assertEquals(command2, (decodedPhone[2] as WireMessage.Known).payload)
         assertEquals(WireMessage.Ignore, decodedPhone[3])
     }
+    @Test
+    fun outbox_fatal_write_error_closes_session_while_encode_errors_stay_nonfatal() {
+        var closed = false
+        var fatal = 0
+        var writes = 0
+        val failing = TvLinkEnvelopeOutbox(
+            lock = Any(),
+            isClosed = { closed },
+            write = {
+                writes++
+                throw RuntimeException("NetworkOnMainThreadException")
+            },
+            onFatalWriteError = {
+                fatal++
+                closed = true
+            },
+        )
+        assertFalse(failing.send { seq -> WireCodec.keepAliveEnvelope(seq) })
+        assertEquals(1, fatal)
+        assertEquals(1, writes)
+        assertTrue(closed)
+        assertFalse("closed session never writes again", failing.send { seq -> WireCodec.keepAliveEnvelope(seq) })
+        assertEquals(1, writes)
+
+        var encodeFatal = 0
+        var encodeWrites = 0
+        val encodeFailure = TvLinkEnvelopeOutbox(
+            lock = Any(),
+            isClosed = { false },
+            write = {
+                encodeWrites++
+                true
+            },
+            onFatalWriteError = { encodeFatal++ },
+        )
+        assertFalse(encodeFailure.send { throw com.lagradost.cloudstream3.lanlink.wire.WireFormatException("oversize") })
+        assertEquals(0, encodeFatal)
+        assertEquals(0, encodeWrites)
+        assertTrue(encodeFailure.send { seq -> WireCodec.keepAliveEnvelope(seq) })
+        assertEquals(1, encodeWrites)
+    }
+
 }

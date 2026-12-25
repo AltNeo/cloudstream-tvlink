@@ -5,7 +5,10 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -18,9 +21,14 @@ import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.unit.dp
+import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
+import androidx.fragment.app.FragmentManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.navigation.NavOptions
@@ -46,6 +54,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 /* ---------- Pure, unit-tested rules ---------- */
 
@@ -287,7 +296,44 @@ internal fun TvLinkHandoffHostContent(
         consentPromptToShow(consentState, uiRole, resumed, eligible)
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    val remoteName by com.lagradost.cloudstream3.tvlink.remote.TvLinkRemoteHost.tvName.collectAsState()
+    val remoteAvailable = role == TvLinkUiRole.PHONE && TvLink.phoneRemote != null
+    val showRemote = role == TvLinkUiRole.PHONE && resumed &&
+        com.lagradost.cloudstream3.tvlink.remote.TvLinkRemoteVisibility.visible(
+            userRequestedOpen = remoteName != null,
+            tvLinkAvailable = remoteAvailable,
+        )
+    if (role == TvLinkUiRole.PHONE && remoteName != null && !remoteAvailable) {
+        LaunchedEffect(Unit) { com.lagradost.cloudstream3.tvlink.remote.TvLinkRemoteHost.close() }
+    }
+    if (showRemote) {
+        com.lagradost.cloudstream3.tvlink.remote.TvLinkRemoteDialog(
+            tvName = remoteName ?: "TV",
+            onDismiss = com.lagradost.cloudstream3.tvlink.remote.TvLinkRemoteHost::close,
+        )
+    }
+    val localPlayerOpen by TvLinkLocalPlayer.open.collectAsState()
+    val barLayout by com.lagradost.cloudstream3.tvlink.player.TvLinkPhoneBarLayout.state.collectAsState()
+    var hostBottomPx by remember { mutableStateOf(0) }
+    val density = LocalDensity.current
+    val barVisibleForActivity = role == TvLinkUiRole.PHONE &&
+        barLayout.visible && barLayout.owner?.get() === activity
+    val extraBottomPx = if (barVisibleForActivity) {
+        val basePx = with(density) { 12.dp.roundToPx() }
+        val gapPx = with(density) { 8.dp.roundToPx() }
+        val safeBottomPx = WindowInsets.safeDrawing.getBottom(density)
+        com.lagradost.cloudstream3.tvlink.HandoffCardPlacement.extraBottomPaddingPx(
+            hostBottomPx = hostBottomPx,
+            barTopPx = barLayout.topInWindowPx,
+            safeBottomPx = safeBottomPx,
+            basePaddingPx = basePx,
+            gapPx = gapPx,
+        )
+    } else 0
+    val extraBottomDp = with(density) { extraBottomPx.toDp() }
+    Box(modifier = Modifier.fillMaxSize().onGloballyPositioned { coordinates ->
+        hostBottomPx = coordinates.positionInWindow().y.roundToInt() + coordinates.size.height
+    }) {
         phone?.let { parts ->
             val ui by parts.controller.state.collectAsState()
             Box(modifier = Modifier.align(Alignment.BottomCenter)) {
@@ -297,6 +343,9 @@ internal fun TvLinkHandoffHostContent(
                     onPlayHere = parts.controller::playHere,
                     onRetry = parts.controller::retry,
                     onClear = parts.controller::clear,
+                    mediaBarShowsPlayback = barVisibleForActivity,
+                    localPlayerOpen = localPlayerOpen,
+                    modifier = Modifier.padding(bottom = extraBottomDp),
                 )
             }
         }
@@ -375,6 +424,7 @@ private val IDLE_REVISION: StateFlow<Int> = MutableStateFlow(0)
  */
 internal object TvLinkHandoffHost {
     private val mounted = WeakHashMap<ComponentActivity, ComposeView>()
+    private val playerCallbacks = WeakHashMap<ComponentActivity, FragmentManager.FragmentLifecycleCallbacks>()
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val consentExecutor: Executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "tvlink-host-consent").apply { isDaemon = true }
@@ -400,6 +450,36 @@ internal object TvLinkHandoffHost {
             }
         }
         mounted[activity] = view
+        if (role == TvLinkUiRole.PHONE) {
+            val fm = (activity as? FragmentActivity)?.supportFragmentManager
+            if (fm != null) {
+                val callbacks = object : FragmentManager.FragmentLifecycleCallbacks() {
+                    override fun onFragmentViewCreated(
+                        fm: FragmentManager,
+                        f: Fragment,
+                        v: android.view.View,
+                        savedInstanceState: android.os.Bundle?,
+                    ) {
+                        if (f is GeneratorPlayer) TvLinkLocalPlayer.onPlayerOpened(activity, f)
+                    }
+
+                    override fun onFragmentViewDestroyed(fm: FragmentManager, f: Fragment) {
+                        if (f is GeneratorPlayer) TvLinkLocalPlayer.onPlayerClosed(activity, f)
+                    }
+
+                    override fun onFragmentDestroyed(fm: FragmentManager, f: Fragment) {
+                        if (f is GeneratorPlayer) TvLinkLocalPlayer.onPlayerClosed(activity, f)
+                    }
+                }
+                fm.registerFragmentLifecycleCallbacks(callbacks, true)
+                playerCallbacks[activity] = callbacks
+                fun scan(fragment: Fragment) {
+                    if (fragment is GeneratorPlayer) TvLinkLocalPlayer.onPlayerOpened(activity, fragment)
+                    fragment.childFragmentManager.fragments.forEach(::scan)
+                }
+                fm.fragments.forEach(::scan)
+            }
+        }
         activity.lifecycle.addObserver(object : LifecycleEventObserver {
             override fun onStateChanged(source: androidx.lifecycle.LifecycleOwner, event: Lifecycle.Event) {
                 when (event) {
@@ -439,6 +519,11 @@ internal object TvLinkHandoffHost {
     }
 
     private fun detach(activity: ComponentActivity) {
+        playerCallbacks.remove(activity)?.let { callbacks ->
+            (activity as? FragmentActivity)?.supportFragmentManager
+                ?.unregisterFragmentLifecycleCallbacks(callbacks)
+        }
+        TvLinkLocalPlayer.clearHost(activity)
         val view = mounted.remove(activity) ?: return
         view.disposeComposition()
         (view.parent as? ViewGroup)?.removeView(view)
@@ -454,7 +539,7 @@ internal object TvLinkHandoffHost {
                 logHostFailure("awaitHandoffBackend", error)
                 return@launch // runtime failed to initialize: no Send to TV
             }
-            val controller = SendToTvController(backend, appScope, ::playHereLocally)
+            val controller = SendToTvController(backend, appScope, playHere = ::playHereLocally)
             registerOnce(VideoClickActionHolder.allVideoClickActions, SendToTvAction(controller))
             val phoneBackend = backend as? TvLinkPhoneHandoff
             val consent = phoneBackend?.let { b ->

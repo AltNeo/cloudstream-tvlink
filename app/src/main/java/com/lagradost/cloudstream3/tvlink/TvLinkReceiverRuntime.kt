@@ -110,7 +110,10 @@ internal class TvLinkReceiverRuntime(
     private val connectionListenerForTest: (((TvLinkSocket) -> Unit) -> TvLinkReceiverListener)? = null,
     private val dispatchAuthorizationForTest: (((String) -> Boolean) -> ReceiverDispatchAuthorization)? = null,
     private val sessionPort: ReceiverSessionPort? = null,
+    sessionDeadlineScheduler: TransportDeadlineScheduler? = null,
+    private val sessionKeepAliveEnabled: Boolean = true,
 ) : AutoCloseable {
+    private val sessionScheduler: TransportDeadlineScheduler? = sessionDeadlineScheduler
     private val lock = Any()
     private var active = false
     private var acceptor: ExecutorService? = null
@@ -437,20 +440,30 @@ internal class TvLinkReceiverRuntime(
 
     private fun sendEnvelope(live: LiveSession, envelope: WireEnvelope): Boolean {
         if (!live.open) return false
-        val encoded = try {
-            WireCodec.encode(envelope)
-        } catch (_: Exception) {
+        val payload = try {
+            WireCodec.encode(envelope).encodeToByteArray()
+        } catch (_: Throwable) {
+            // Oversize/encode errors happen before encryption and stay non-fatal.
             return false
         }
-        val payload = encoded.encodeToByteArray()
+        var encryptionStarted = false
         return try {
             synchronized(live.transportLock) {
                 if (!live.open) return false
+                encryptionStarted = true
                 val ciphertext = live.transport.writeMessage(payload)
                 live.socket.send(ciphertext)
             }
             true
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
+            if (encryptionStarted) {
+                // A Throwable after writeMessage() started (including main-thread/IO failures)
+                // may have advanced the Noise nonce: close this session at once.
+                try {
+                    closeLiveSession(live)
+                } catch (_: Throwable) {
+                }
+            }
             false
         }
     }
@@ -486,10 +499,12 @@ internal class TvLinkReceiverRuntime(
         val session = live.session
         val transport = live.transport
         val socket = live.socket
-        val keepAlive = TvLinkSessionKeepAlive(scheduler) {
-            live.adapter?.sendKeepAlive() == true
+        if (sessionKeepAliveEnabled) {
+            val keepAlive = TvLinkSessionKeepAlive(sessionScheduler ?: scheduler) {
+                live.adapter?.sendKeepAlive() == true
+            }
+            live.attachKeepAlive(keepAlive)
         }
-        live.attachKeepAlive(keepAlive)
         while (true) {
             val frame = socket.take() ?: return
             val plaintext = synchronized(live.transportLock) {

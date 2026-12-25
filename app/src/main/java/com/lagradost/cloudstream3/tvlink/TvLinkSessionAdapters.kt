@@ -7,6 +7,7 @@ import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingRequest
 import com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingResult
 import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
 import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerEpisodeCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerVolumeCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
@@ -94,6 +95,9 @@ internal class ReceiverSessionTransport(
 
     fun sendPlayerSnapshot(snapshot: PlayerSnapshot): Boolean =
         encodeAndSend { WireCodec.playerSnapshotEnvelope(snapshot, sequence.incrementAndGet()) }
+
+    fun sendRemoteStatus(status: com.lagradost.cloudstream3.lanlink.wire.RemoteStatus): Boolean =
+        encodeAndSend { WireCodec.remoteStatusEnvelope(status, sequence.incrementAndGet()) }
 
     fun sendContinueWatchingRequest(request: ContinueWatchingRequest): Boolean =
         encodeAndSend { WireCodec.continueWatchingRequestEnvelope(request, sequence.incrementAndGet()) }
@@ -193,6 +197,12 @@ interface TvLinkPhoneLiveGateway {
         expectedSessionToken: String,
         expectedSessionGeneration: Long,
     ): Boolean = false
+    suspend fun sendPlayerEpisodeCommand(
+        command: PlayerEpisodeCommand,
+        expectedPeerId: String,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean
     fun disconnect()
 }
 

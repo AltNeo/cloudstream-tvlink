@@ -8,6 +8,7 @@ import com.lagradost.cloudstream3.lanlink.wire.HandoffReason
 import com.lagradost.cloudstream3.lanlink.wire.HandoffState
 import com.lagradost.cloudstream3.lanlink.wire.HandoffStatus
 import com.lagradost.cloudstream3.lanlink.wire.PlayerCommand
+import com.lagradost.cloudstream3.lanlink.wire.PlayerEpisodeCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerOptionCommand
 import com.lagradost.cloudstream3.lanlink.wire.PlayerSnapshot
 import com.lagradost.cloudstream3.lanlink.wire.PlayerVolumeCommand
@@ -19,6 +20,7 @@ import com.lagradost.cloudstream3.tvlink.handoff.ActorOrigin
 import com.lagradost.cloudstream3.tvlink.handoff.MappedWirePlayback
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingSessionContext
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingStore
+import com.lagradost.cloudstream3.tvlink.handoff.ProfileGate
 import com.lagradost.cloudstream3.tvlink.handoff.ProfileSnapshot
 import com.lagradost.cloudstream3.tvlink.handoff.TvActorState
 import com.lagradost.cloudstream3.tvlink.handoff.TvConsenting
@@ -71,6 +73,7 @@ import com.lagradost.cloudstream3.tvlink.handoff.TvRevokeBinding
 import com.lagradost.cloudstream3.tvlink.handoff.TvResumePositionWriter
 import com.lagradost.cloudstream3.tvlink.handoff.TvPersistBinding
 import com.lagradost.cloudstream3.tvlink.cw.ContinueWatchingTvHook
+import com.lagradost.cloudstream3.tvlink.player.TvEpisodeNavTvHook
 import com.lagradost.cloudstream3.tvlink.cw.ContinueWatchingTvPort
 import com.lagradost.cloudstream3.tvlink.cw.CwLivePhone
 import com.lagradost.cloudstream3.tvlink.tvConsentProjection
@@ -167,6 +170,8 @@ internal class TvLinkReceiverSessionPort(
     private val onPlayerCommand: (ReceiverSessionTransport, PlayerCommand) -> Unit = { _, _ -> },
     private val onPlayerOptionCommand: (ReceiverSessionTransport, PlayerOptionCommand) -> Unit = { _, _ -> },
     private val onPlayerVolumeCommand: (ReceiverSessionTransport, PlayerVolumeCommand) -> Unit = { _, _ -> },
+    private val onPlayerEpisodeCommand: (ReceiverSessionTransport, PlayerEpisodeCommand) -> Unit = { _, _ -> },
+    private val onRemotePayload: (ReceiverSessionTransport, Any) -> Unit = { _, _ -> },
     private val continueWatchingHook: ContinueWatchingTvHook? = null,
     private val phoneNameProvider: (String) -> String? = { null },
 ) : ReceiverSessionPort, ContinueWatchingTvPort, AutoCloseable {
@@ -187,6 +192,11 @@ internal class TvLinkReceiverSessionPort(
     private var publishedPrompt: TvLinkOwnedPrompt? = null
     private var lastConsent: ProfileBindingConsentUiState = ProfileBindingConsentUiState.Idle
     private var ticker: ScheduledFuture<*>? = null
+    @Volatile private var episodeNavHook: TvEpisodeNavTvHook? = null
+
+    fun setEpisodeNavHook(hook: TvEpisodeNavTvHook?) {
+        episodeNavHook = hook
+    }
 
     init {
         ticker = try {
@@ -271,6 +281,11 @@ internal class TvLinkReceiverSessionPort(
                 continueWatchingHook?.onContinueWatchingProfileChanged(session, newCtx.session.localProfile)
             } catch (error: Throwable) {
                 TvLinkFailureLog.log("cw-profile-change", error)
+            }
+            try {
+                episodeNavHook?.onEpisodeProfileChanged(session, newCtx.session.localProfile)
+            } catch (error: Throwable) {
+                TvLinkFailureLog.log("episode-profile-change", error)
             }
         }
         if (old != newCtx) {
@@ -361,6 +376,33 @@ internal class TvLinkReceiverSessionPort(
             }
             return true
         }
+        if (payload is PlayerEpisodeCommand) {
+            if (!session.isLive() || !session.authorizeControl()) {
+                TvLinkLog.log("player-episode drop reason=unauthorized")
+                return true
+            }
+            try {
+                onPlayerEpisodeCommand(session, payload)
+            } catch (error: Throwable) {
+                TvLinkFailureLog.log("player-episode", error)
+            }
+            return true
+        }
+        if (payload is com.lagradost.cloudstream3.lanlink.wire.RemoteKey ||
+            payload is com.lagradost.cloudstream3.lanlink.wire.RemoteText ||
+            payload is com.lagradost.cloudstream3.lanlink.wire.RemoteSubmit
+        ) {
+            if (!session.isLive() || !session.authorizeControl()) {
+                TvLinkLog.log("remote drop reason=unauthorized")
+                return true
+            }
+            try {
+                onRemotePayload(session, payload)
+            } catch (error: Throwable) {
+                TvLinkFailureLog.log("remote", error)
+            }
+            return true
+        }
         if (payload is PlayerSnapshot) return true
         if (payload is ContinueWatchingResult) {
             try {
@@ -368,11 +410,25 @@ internal class TvLinkReceiverSessionPort(
             } catch (error: Throwable) {
                 TvLinkFailureLog.log("cw-result", error)
             }
+            try {
+                episodeNavHook?.onEpisodeContinueWatchingResult(session, payload)
+            } catch (error: Throwable) {
+                TvLinkFailureLog.log("episode-result", error)
+            }
             return true
         }
         if (payload is ContinueWatchingRequest || payload is ContinueWatchingCancel) return true
         if (payload is Handoff) {
             val correlation = payload.correlationId
+            if (correlation != null) {
+                val staged = try {
+                    episodeNavHook?.onEpisodePrefetchedHandoff(session, payload) == true
+                } catch (error: Throwable) {
+                    TvLinkFailureLog.log("episode-prefetch", error)
+                    false
+                }
+                if (staged) return true
+            }
             val hook = continueWatchingHook
             if (correlation != null && hook != null) {
                 val allowed = try {
@@ -788,6 +844,11 @@ internal class TvLinkReceiverSessionPort(
                                 } catch (error: Throwable) {
                                     TvLinkFailureLog.log("cw-launched", error)
                                 }
+                                try {
+                                    episodeNavHook?.onEpisodeHandoffLaunched(session, effect.handoff)
+                                } catch (error: Throwable) {
+                                    TvLinkFailureLog.log("episode-launched", error)
+                                }
                             }
                         }
                     }
@@ -828,6 +889,84 @@ internal class TvLinkReceiverSessionPort(
             if (event == null) break
             reduceAndApply(event)
         }
+    }
+
+    /**
+     * Launches an already received prefetched handoff without needing the originating phone
+     * session. Profile mismatch/change or dead TV host refuses; link/session loss does not.
+     */
+    fun launchStagedEpisodeHandoff(
+        handoff: Handoff,
+        senderPeerId: String?,
+        onResult: (Boolean) -> Unit = {},
+    ): Boolean {
+        fun report(ok: Boolean) {
+            try { onResult(ok) } catch (_: Throwable) {}
+        }
+        val peer = senderPeerId?.takeIf { it.isNotBlank() } ?: run {
+            report(false)
+            return false
+        }
+        if (state.phase is TvLaunching) {
+            report(false)
+            return false
+        }
+        scope.launch {
+            var accepted = false
+            try {
+                val mapped = playbackMapper(handoff)
+                val snapshot = kotlinx.coroutines.withContext(mainDispatcher) {
+                    launcher.actorHostPort.captureSnapshot(peer)
+                } ?: return@launch
+                val binding = store.bindingFor(peer) ?: return@launch
+                val gate = ProfileGate.evaluate(
+                    ref = handoff.profile,
+                    storedBinding = binding,
+                    activeProfile = snapshot.profile,
+                    authenticatedPeerId = peer,
+                )
+                if (!gate.approved ||
+                    snapshot.kind != TvLaunchHostKind.MAIN ||
+                    snapshot.authorization == null
+                ) return@launch
+                val cache = launcher.actorHeaderCache.write(mapped.header)
+                if (!cache.ready) return@launch
+                try {
+                    resumePositionWriter.apply(
+                        handoff = handoff,
+                        accountKeyIndex = handoff.profile.tvAccountKeyIndex,
+                        beforeWrite = {},
+                    )
+                } catch (_: Throwable) {
+                }
+                val generator = com.lagradost.cloudstream3.tvlink.handoff.RemoteLinkGenerator(
+                    episodes = listOf(mapped.episode),
+                    links = mapped.links,
+                    subtitles = mapped.subtitles,
+                    preferredLink = mapped.preferredLink,
+                )
+                kotlinx.coroutines.withContext(mainDispatcher) {
+                    val localSession = object : TvLaunchSession {
+                        override fun isLive(): Boolean = true
+                        override fun <T : Any> withLive(action: () -> T): T = action()
+                    }
+                    val outcome = launcher.actorHostPort.navigateOutcome(
+                        snapshot,
+                        generator,
+                        localSession,
+                    ) { accepted = true }
+                    if (outcome == TvNavigationOutcome.ACCEPTED) accepted = true
+                    if (!accepted) {
+                        com.lagradost.cloudstream3.tvlink.PlayerRemotePort.clearForcedInitialLink(generator)
+                    }
+                }
+            } catch (error: Throwable) {
+                TvLinkFailureLog.log("episode-launch-staged", error)
+            } finally {
+                report(accepted)
+            }
+        }
+        return true
     }
 
     override fun close() {
