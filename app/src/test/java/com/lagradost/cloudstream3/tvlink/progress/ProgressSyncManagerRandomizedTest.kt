@@ -206,6 +206,9 @@ class ProgressSyncManagerRandomizedTest {
             var trueNow = 1_000_000L
             a.now = trueNow
             b.now = trueNow
+            // 'Title was opened / handed off before': a matching header (no card, no position) on either side.
+            if (rng.nextInt(3) == 0) storeA.data().headers[parentId(storeA, 0)] = ProgressStoredHeader(api(0), url(0), "TvSeries", "Show 0", null, 100L)
+            if (rng.nextInt(3) == 0) storeB.data().headers[parentId(storeB, 0)] = ProgressStoredHeader(api(0), url(0), "TvSeries", "Show 0", null, 100L)
             link.execs = { a.execs() + b.execs() }
             a.newManager(link.transport({ b.manager }, "A"), "A", logs)
             b.newManager(link.transport({ a.manager }, "B"), "B", logs)
@@ -468,8 +471,9 @@ class ProgressSyncManagerRandomizedTest {
                         }                    }
                 }
             }
-            assertTrue("seed $seed: A never writes B's raw space", storeA.written().none { it in 20_000..29_999 })
-            if (!storeB.isTv) assertTrue("seed $seed: phone B never writes A's raw space", storeB.written().none { it in 10_000..19_999 })
+            // Fix pass 4: free slots are imported under the sender's ids on either device, so foreign-space
+            // writes are legal; what must hold is that no write replaced a value of another identity
+            // (checked through the convergence/latest-viewing invariants above).
         }
         assertTrue("restore path exercised", restoreSeeds > 0)
         assertTrue("kill path exercised", killSeeds > 0)

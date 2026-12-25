@@ -206,8 +206,9 @@ class ProgressSyncManagerTest {
         assertEquals(1, rig.managerARef.currentState()?.cards?.size)
         assertEquals(1, rig.managerARef.currentState()?.positions?.size)
         rig.connect()
-        // B receives remote card/position into sync state only; raw peer ids are not written upstream.
-        assertTrue("no raw resume id written before local identity", rig.portB.resumes.isEmpty())
+        // Fix pass 4 (rule A/D): the phone has the extension and the parent slot is free, so the title is
+        // imported under the sender's ids on either device.
+        assertEquals("free slot is imported on a phone with the extension", -1001, rig.portB.resumes[-202]?.episodeId)
         assertEquals(50_000L, rig.managerBRef.currentState()?.positions?.values?.single()?.positionMs)
         // A local hook maps the exact identity; remote state flushes to B's own upstream keys.
         rig.portB.seed()
@@ -335,9 +336,20 @@ class ProgressSyncManagerTest {
         rig.managerARef.onLocalPosWriteForTest(-1001, 50_000L, 300_000L, 2_100L)
         rig.portA.positions[-1001] = ProgressStoredPosition(50_000L, 300_000L)
         rig.connect()
-        assertNull("phone unverified remote card is skipped", rig.managerBRef.currentState()?.cards?.values?.firstOrNull { !it.finishedRemoved })
-        assertTrue("remote raw resume id must not be written without identity", rig.portB.resumes.isEmpty())
-        assertTrue("remote raw episode id must not be written without identity", rig.portB.positions.isEmpty())
+        // Rule A/D: with the extension and a free slot a phone imports too ...
+        assertEquals(-1001, rig.portB.resumes[-202]?.episodeId)
+        assertEquals(50_000L, rig.portB.positions[-1001]?.positionMs)
+        // ... but without the extension it still skips (ruling 6) and writes nothing.
+        val noExt = Rig(bIsTv = false, bExtensions = mutableSetOf())
+        noExt.portA.seed()
+        noExt.managerARef.onLocalResumeWriteForTest(-202, -1001, 2, 1, 2_000L)
+        noExt.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 2_000L, false)
+        noExt.managerARef.onLocalPosWriteForTest(-1001, 50_000L, 300_000L, 2_100L)
+        noExt.portA.positions[-1001] = ProgressStoredPosition(50_000L, 300_000L)
+        noExt.connect()
+        assertNull("phone without the extension skips", noExt.managerBRef.currentState()?.cards?.values?.firstOrNull { !it.finishedRemoved })
+        assertTrue(noExt.portB.resumes.isEmpty())
+        assertTrue(noExt.portB.positions.isEmpty())
     }
 
     @Test
@@ -1023,6 +1035,69 @@ class ProgressSyncManagerTest {
         rig.managerARef.onLocalResumeWriteForTest(-202, -1002, 2, 1, 60_000L)
         rig.link.pump()
         assertEquals("the later replay reaches the TV store", 60_000L, rig.portB.positions[-1002]?.positionMs)
+    }
+
+    @Test
+    fun id_rule_matrix_header_x_position_x_device_x_arrival_order() {
+        for (tv in listOf(true, false)) for (header in 0..2) for (pos in 0..2) for (cardFirst in listOf(true, false)) {
+            val tag = "tv=$tv header=$header pos=$pos cardFirst=$cardFirst"
+            val rig = if (tv) Rig(bIsTv = true, bExtensions = mutableSetOf()) else Rig(bIsTv = false)
+            rig.portA.seed()
+            // header: 0 none, 1 matching (a handoff / title page wrote it), 2 foreign (another title owns the id)
+            if (header == 1) rig.portB.seed()
+            if (header == 2) rig.portB.seed(url = "https://media.example/other")
+            // position: 0 none, 1 an unmapped stored position, 2 mapped to another episode of another title
+            if (pos == 1) rig.portB.positions[-1001] = ProgressStoredPosition(150_000L, 150_000L)
+            if (pos == 2) {
+                rig.portB.seed(parentId = -303, api = "Q", url = "https://media.example/third") // the phone A has no extension Q: it never imports this
+                rig.portB.resumes[-303] = ProgressStoredResume(-303, -1001, 1, 1, 100L, false)
+                rig.portB.positions[-1001] = ProgressStoredPosition(40_000L, 150_000L)
+                rig.managerBRef.onLocalResumeWriteForTest(-303, -1001, 1, 1, 100L)
+            }
+            rig.connect(); rig.link.pump()
+            val posBefore = rig.portB.positions[-1001]?.positionMs
+            rig.now = 50_000L
+            rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 1, 1, 50_000L, false)
+            rig.portA.positions[-1001] = ProgressStoredPosition(60_000L, 150_000L)
+            if (cardFirst) {
+                rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 1, 1, 50_000L)
+                rig.managerARef.onLocalPosWriteForTest(-1001, 60_000L, 150_000L, 50_100L)
+            } else {
+                rig.managerARef.onLocalPosWriteForTest(-1001, 60_000L, 150_000L, 50_100L)
+                rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 1, 1, 50_000L)
+            }
+            rig.link.pump()
+            val shouldWrite = header != 2 && pos != 2
+            if (shouldWrite) {
+                assertEquals("card reaches the real store ($tag)", -1001, rig.portB.resumes[-202]?.episodeId)
+                // An unmapped stored position is merged as UNDATED: ruling 3 keeps a farther undated place.
+                assertEquals("position in the real store ($tag)", if (pos == 1) 150_000L else 60_000L, rig.portB.positions[-1001]?.positionMs)
+                assertNotNull("header exists next to it ($tag)", rig.portB.headers[-202])
+            } else {
+                assertNull("no foreign write of the card ($tag)", rig.portB.resumes[-202])
+                assertEquals("no foreign write of the position ($tag) raw=${rig.managerBRef.currentPersisted()?.rawEpisodes} eps=${rig.managerBRef.currentPersisted()?.episodeInfos?.keys?.map { it.takeLast(12) }}", posBefore, rig.portB.positions[-1001]?.positionMs)
+                if (header == 2) assertEquals("foreign header untouched ($tag)", "https://media.example/other", rig.portB.headers[-202]?.url)
+            }
+        }
+    }
+
+    @Test
+    fun a_state_entry_that_never_reached_the_store_is_healed_on_the_next_session_open_but_a_tombstone_is_not() {
+        val rig = Rig(bIsTv = true, bExtensions = mutableSetOf())
+        rig.portA.seed()
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 1, 1, 1_000L, false)
+        rig.portA.positions[-1001] = ProgressStoredPosition(60_000L, 150_000L)
+        rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 1, 1, 1_000L)
+        rig.managerARef.onLocalPosWriteForTest(-1001, 60_000L, 150_000L, 1_100L)
+        rig.connect(); rig.link.pump()
+        assertEquals(-1001, rig.portB.resumes[-202]?.episodeId)
+        // Simulate what an older build left behind: the store lost the entry although the state has it.
+        rig.portB.resumes.clear(); rig.portB.positions.clear()
+        rig.managerARef.onProgressSessionClosed("peer", "tok", 1L); rig.managerBRef.onProgressSessionClosed("peer", "tok", 1L)
+        rig.managerARef.onProgressSessionOpened("peer", "tok2", 2L); rig.managerBRef.onProgressSessionOpened("peer", "tok2", 2L)
+        rig.link.pump()
+        assertEquals("card healed", -1001, rig.portB.resumes[-202]?.episodeId)
+        assertEquals("position healed", 60_000L, rig.portB.positions[-1001]?.positionMs)
     }
 
     @Test
