@@ -686,7 +686,7 @@ internal class TvLinkPhoneHandoff(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         pendingSends.forEach { it.cancel() }
-        pendingSends.clear()
+        pendingSends.removeAll(pendingSends.toSet())
         core.close()
         waiters.values.forEach { it.cancel() }
         waiters.clear()

@@ -472,7 +472,7 @@ internal object TvLink {
             targets = phone.targets,
             send = { payload, t -> phone.sendRemote(payload, t.peerId, t.sessionToken, t.sessionGeneration) },
         ).also { remote ->
-            phone.remoteStatusListener = { target, status -> remote.onStatus(target, status) }
+            phone.remoteInboundListener = { target, payload -> remote.onInbound(target, payload) }
             remote.start()
             phoneRemote = remote
         }

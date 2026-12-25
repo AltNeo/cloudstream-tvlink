@@ -2,8 +2,11 @@ package com.lagradost.cloudstream3.tvlink.remote
 
 import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
@@ -51,10 +54,15 @@ internal class TvKeyDispatcher(
     private val resumedActivity: () -> Activity?,
 ) {
     private var downTime = 0L
+    private val handler = Handler(Looper.getMainLooper())
 
     /** False when CloudStream is not in front, so the key had no target. */
+    fun ourFocusedWindow(): View? = resumedActivity()?.let { focusedWindowOf(it) }
+
     fun dispatch(spec: RemoteKeySpec): Boolean {
         val activity = resumedActivity() ?: return false
+        // In front means resumed AND one of our windows has input focus; otherwise no target, no dispatch.
+        val root = focusedWindowOf(activity) ?: return false
         when (spec.key) {
             RemoteKeyCode.home -> {
                 if (spec.down && spec.repeatCount == 0) goHome(activity)
@@ -76,7 +84,6 @@ internal class TvKeyDispatcher(
             RemoteKeyMap.flags(spec),
             android.view.InputDevice.SOURCE_KEYBOARD or android.view.InputDevice.SOURCE_DPAD,
         )
-        val root = topWindowView(activity)
         val handled = root.dispatchKeyEvent(event)
         if (!handled && spec.down) focusFallback(root, code)
         return true
@@ -95,8 +102,19 @@ internal class TvKeyDispatcher(
         focused.focusSearch(direction)?.requestFocus(direction)
     }
 
+    /** Close our dialogs/sheets first (Back to each), then go to the CloudStream home. */
     private fun goHome(activity: Activity) {
-        val main = activity as? MainActivity ?: return
+        if (!closeOverlays(activity)) return // a dialog refused to close: leave it, don't navigate beneath it
+        if (activity !is MainActivity) {
+            // e.g. the downloaded-file player: finish back to the main activity, then land on home.
+            activity.finish()
+            handler.postDelayed({ (resumedActivity() as? MainActivity)?.let { navigateHome(it) } }, 400L)
+            return
+        }
+        navigateHome(activity)
+    }
+
+    private fun navigateHome(main: MainActivity) {
         val host = (main as FragmentActivity).supportFragmentManager
             .findFragmentById(R.id.nav_host_fragment) as? NavHostFragment ?: return
         val nav = host.navController
@@ -104,6 +122,20 @@ internal class TvKeyDispatcher(
         nav.popBackStack(R.id.navigation_home, false).let { popped ->
             if (!popped) nav.navigate(R.id.navigation_home)
         }
+    }
+
+    /** True when no overlay window of ours remains. API < 29 cannot see dialog windows (waived). */
+    private fun closeOverlays(activity: Activity): Boolean {
+        if (Build.VERSION.SDK_INT < 29) return true
+        repeat(MAX_OVERLAYS) {
+            val top = ourOverlayWindows(activity).lastOrNull() ?: return true
+            val now = SystemClock.uptimeMillis()
+            for (action in intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+                top.dispatchKeyEvent(KeyEvent(now, now, action, KeyEvent.KEYCODE_BACK, 0))
+            }
+            if (top.isAttachedToWindow && ourOverlayWindows(activity).lastOrNull() === top) return false
+        }
+        return ourOverlayWindows(activity).isEmpty()
     }
 
     private fun adjustVolume(raise: Boolean) {
@@ -118,19 +150,46 @@ internal class TvKeyDispatcher(
 
     companion object {
         private const val KeyCharacterMapVirtual = -1 // KeyCharacterMap.VIRTUAL_KEYBOARD
+        private const val MAX_OVERLAYS = 6
 
-        /** Window with input focus (dialog, bottom sheet, player...) else the resumed activity. */
-        fun topWindowView(activity: Activity): View {
+        /** True when [view] belongs to [activity] (its own window, or a dialog/popup made from it). */
+        fun ownedBy(view: View, activity: Activity): Boolean {
+            var c: Context? = view.context
+            var hops = 0
+            while (c != null && hops++ < 16) {
+                if (c === activity) return true
+                c = (c as? ContextWrapper)?.baseContext
+            }
+            return false
+        }
+
+        /** Our attached, visible windows other than the activity itself, bottom to top. API 29+ only. */
+        fun ourOverlayWindows(activity: Activity): List<View> {
+            if (Build.VERSION.SDK_INT < 29) return emptyList()
+            return try {
+                val decor = activity.window.decorView
+                WindowInspector.getGlobalWindowViews().filter {
+                    it !== decor && it.isAttachedToWindow && it.visibility == View.VISIBLE && ownedBy(it, activity)
+                }
+            } catch (_: Throwable) {
+                emptyList()
+            }
+        }
+
+        /** The one of our windows (activity, dialog, sheet, popup) that has input focus, else null. */
+        fun focusedWindowOf(activity: Activity): View? {
+            val decor = activity.window.decorView
             if (Build.VERSION.SDK_INT >= 29) {
                 try {
                     val focused = WindowInspector.getGlobalWindowViews().lastOrNull {
-                        it.isAttachedToWindow && it.visibility == View.VISIBLE && it.hasWindowFocus()
+                        it.isAttachedToWindow && it.visibility == View.VISIBLE && it.hasWindowFocus() &&
+                            (it === decor || ownedBy(it, activity))
                     }
-                    if (focused != null) return focused
+                    return focused
                 } catch (_: Throwable) {
                 }
             }
-            return activity.window.decorView
+            return if (decor.isAttachedToWindow && decor.hasWindowFocus()) decor else null
         }
     }
 }

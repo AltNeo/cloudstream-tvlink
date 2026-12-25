@@ -546,9 +546,9 @@ internal class TvLinkPhoneRuntime(
         }
     }
 
-    /** TV -> phone remote state (front, volume support, focused text field). */
+    /** Every TV -> phone payload of a live session (remote status included), for the remote screen. */
     @Volatile
-    internal var remoteStatusListener: ((TvLinkPhoneTarget, com.lagradost.cloudstream3.lanlink.wire.RemoteStatus) -> Unit)? = null
+    internal var remoteInboundListener: ((TvLinkPhoneTarget, Any) -> Unit)? = null
 
     override suspend fun sendContinueWatchingResult(
         result: ContinueWatchingResult,
@@ -1339,19 +1339,16 @@ internal class TvLinkPhoneRuntime(
         }
 
         private fun deliverInbound(payload: Any) {
-            if (payload is com.lagradost.cloudstream3.lanlink.wire.RemoteStatus) {
-                val listener = remoteStatusListener ?: return
-                listener(
-                    TvLinkPhoneTarget(
-                        peerId = peerId,
-                        displayName = state.peer(peerId)?.name,
-                        sessionToken = sessionToken,
-                        sessionGeneration = sessionGeneration,
-                    ),
-                    payload,
-                )
-                return
-            }
+            remoteInboundListener?.invoke(
+                TvLinkPhoneTarget(
+                    peerId = peerId,
+                    displayName = state.peer(peerId)?.name,
+                    sessionToken = sessionToken,
+                    sessionGeneration = sessionGeneration,
+                ),
+                payload,
+            )
+            if (payload is com.lagradost.cloudstream3.lanlink.wire.RemoteStatus) return
             val inbound = when (payload) {
                 is HandoffStatus -> TvLinkPhoneInbound.Status(payload)
                 is ProfileBindingQuote -> TvLinkPhoneInbound.Quote(payload)

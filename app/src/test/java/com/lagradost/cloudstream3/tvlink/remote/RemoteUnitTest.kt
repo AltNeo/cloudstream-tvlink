@@ -124,4 +124,44 @@ class RemoteUnitTest {
         assertNull(c.state.value.edit)
         assertFalse(c.state.value.linked)
     }
+
+    @Test fun status_that_races_ahead_of_the_attach_is_replayed() {
+        val targets = MutableStateFlow<List<TvLinkPhoneTarget>>(emptyList())
+        val c = controller(targets, ArrayList())
+        c.onInbound(tvA, RemoteStatus(3, front = true, volume = true)) // arrives before the target is attached
+        assertFalse(c.state.value.supported)
+        targets.value = listOf(tvA)
+        assertTrue(c.state.value.supported)
+        assertTrue(c.state.value.volume)
+        // a buffered status of another session is never applied
+        val c2 = controller(MutableStateFlow(emptyList()), ArrayList())
+        c2.onInbound(tvB, RemoteStatus(3, front = true))
+        val t2 = MutableStateFlow(listOf(tvA))
+        val c3 = controller(t2, ArrayList())
+        c3.onInbound(tvB, RemoteStatus(9, front = true))
+        assertFalse(c3.state.value.supported)
+    }
+
+    @Test fun silence_alone_says_update_but_any_recent_tv_message_says_waiting() {
+        val base = PhoneRemoteState(linked = true, supported = false)
+        assertEquals(RemoteScreenText.NEEDS_UPDATE, RemoteScreenText.status(base, true, tvHeardRecently = false))
+        assertEquals(RemoteScreenText.WAITING, RemoteScreenText.status(base, true, tvHeardRecently = true))
+        assertTrue(RemoteScreenText.status(base, false, tvHeardRecently = true).contains("Connecting"))
+        var t = 0L
+        val targets = MutableStateFlow(listOf(tvA))
+        val c = controller(targets, ArrayList(), now = { t })
+        assertFalse(c.heardRecently())
+        c.onInbound(tvA, "any player snapshot")
+        assertTrue(c.heardRecently())
+        t += 11_000
+        assertFalse(c.heardRecently())
+    }
+
+    @Test fun focused_view_resolution_covers_search_view_wrapper_and_single_edit_group() {
+        assertEquals(EditPick.Self, TvEditResolver.pick(isEdit = true, isSearchView = false, editDescendants = 0))
+        assertEquals(EditPick.SearchInner, TvEditResolver.pick(false, true, 1))
+        assertEquals(EditPick.OnlyDescendant, TvEditResolver.pick(false, false, 1))
+        assertEquals(EditPick.None, TvEditResolver.pick(false, false, 2))
+        assertEquals(EditPick.None, TvEditResolver.pick(false, false, 0))
+    }
 }

@@ -68,10 +68,16 @@ internal object RemoteScreenText {
     const val NEEDS_UPDATE = "Update CloudStream on the TV to use the remote"
     const val OPEN_APP = "Open CloudStream on the TV"
     const val READY = "Ready"
+    const val WAITING = "Waiting for the TV"
 
-    fun status(state: PhoneRemoteState, waitedForStatus: Boolean): String = when {
+    /** [tvHeardRecently]: the TV sent any TV Link message in the last 10 s, so silence is not "old version". */
+    fun status(state: PhoneRemoteState, waitedForStatus: Boolean, tvHeardRecently: Boolean = false): String = when {
         !state.linked -> NOT_CONNECTED
-        !state.supported -> if (waitedForStatus) NEEDS_UPDATE else "Connecting to the remote..."
+        !state.supported -> when {
+            !waitedForStatus -> "Connecting to the remote..."
+            tvHeardRecently -> WAITING
+            else -> NEEDS_UPDATE
+        }
         !state.front -> OPEN_APP
         else -> READY
     }
@@ -108,6 +114,11 @@ internal fun TvLinkRemoteDialog(tvName: String, onDismiss: () -> Unit) {
         delay(3_000L)
         waited = true
     }
+    // Re-evaluate "heard from the TV recently" while the TV is unconfirmed.
+    var tick by remember { mutableStateOf(0) }
+    LaunchedEffect(state.supported) {
+        while (!state.supported) { delay(2_000L); tick++ }
+    }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -118,6 +129,7 @@ internal fun TvLinkRemoteDialog(tvName: String, onDismiss: () -> Unit) {
                 state = state,
                 tvName = tvName,
                 waitedForStatus = waited,
+                tvHeardRecently = tick >= 0 && controller.heardRecently(),
                 onKeyDown = controller::keyDown,
                 onKeyUp = controller::keyUp,
                 onTap = controller::tap,
@@ -134,6 +146,7 @@ internal fun TvLinkRemoteContent(
     state: PhoneRemoteState,
     tvName: String,
     waitedForStatus: Boolean,
+    tvHeardRecently: Boolean,
     onKeyDown: (RemoteKeyCode) -> Unit,
     onKeyUp: (RemoteKeyCode) -> Unit,
     onTap: (RemoteKeyCode) -> Unit,
@@ -163,7 +176,7 @@ internal fun TvLinkRemoteContent(
                         style = MaterialTheme.typography.titleLarge,
                     )
                     Text(
-                        RemoteScreenText.status(state, waitedForStatus),
+                        RemoteScreenText.status(state, waitedForStatus, tvHeardRecently),
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                         style = MaterialTheme.typography.bodyMedium,
                         color = if (usable) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,

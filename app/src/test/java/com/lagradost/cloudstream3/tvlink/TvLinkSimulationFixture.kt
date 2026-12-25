@@ -1236,7 +1236,7 @@ internal class TvLinkSimulationFixture(
             nowMs = { clock.nowMs },
             sleep = virtualSleep,
         ).also { remote ->
-            runtime.remoteStatusListener = { target, status -> remote.onStatus(target, status) }
+            runtime.remoteInboundListener = { target, payload -> remote.onInbound(target, payload) }
             remote.start()
         }
         controller.start()

@@ -12,6 +12,9 @@ import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import androidx.appcompat.widget.SearchView
+import android.view.ViewGroup
+import java.util.concurrent.Executors
 import com.lagradost.cloudstream3.lanlink.remote.RemoteKeyEngine
 import com.lagradost.cloudstream3.lanlink.remote.RemoteKeySink
 import com.lagradost.cloudstream3.lanlink.remote.RemoteTimerHandle
@@ -102,11 +105,30 @@ internal class TvRemoteCore<S : Any>(
     private val env: TvRemoteEnv,
     private val timers: RemoteTimers,
     private val statusSender: (S) -> (RemoteStatus) -> Boolean,
+    /** Called on the UI thread right before applying anything: is this exact session still live+authorized? */
+    private val live: (S) -> Boolean = { true },
     private val pollMs: Long = 300L,
 ) {
-    private class Entry(val engine: RemoteKeyEngine, val sender: (RemoteStatus) -> Boolean) {
+    private class Entry(val engine: RemoteKeyEngine, val sender: (RemoteStatus) -> Boolean, now: Long) {
         var lastTextTs = -1L
         var lastSubmitTs = -1L
+        /** Field generation last reported to THIS session; text/submit for any other gen is stale. */
+        var sentGen = -1L
+        /** Same bound for text and submit: burst [TEXT_BURST], refill [TEXT_PER_SEC]/s. */
+        private var tokens = TEXT_BURST.toDouble()
+        private var at = now
+        fun allowText(now: Long): Boolean {
+            tokens = minOf(TEXT_BURST.toDouble(), tokens + (now - at) * TEXT_PER_SEC / 1000.0)
+            at = now
+            if (tokens < 1.0) return false
+            tokens -= 1.0
+            return true
+        }
+    }
+
+    private companion object {
+        const val TEXT_BURST = 12
+        const val TEXT_PER_SEC = 12.0
     }
 
     private val lock = Any()
@@ -119,10 +141,20 @@ internal class TvRemoteCore<S : Any>(
     private var pollTimer: RemoteTimerHandle? = null
 
     fun onSessionOpened(session: S) {
-        val engine = RemoteKeyEngine(timers, RemoteKeySink { spec -> env.post { env.dispatch(spec) } })
-        val old = synchronized(lock) { sessions.put(session, Entry(engine, statusSender(session))) }
+        lateinit var entry: Entry
+        val engine = RemoteKeyEngine(timers, RemoteKeySink { spec ->
+            env.post {
+                // A key press needs this exact session live on the UI thread; a release is always allowed.
+                if (!spec.down || isCurrent(session, entry)) env.dispatch(spec)
+            }
+        })
+        entry = Entry(engine, statusSender(session), timers.nowMs())
+        val old = synchronized(lock) { sessions.put(session, entry) }
         old?.engine?.close()
-        env.post { publish(onlyTo = session); startPolling() }
+        env.post {
+            tracked = null // new session: never reuse a field generation it could have seen elsewhere
+            publish(onlyTo = session); startPolling()
+        }
     }
 
     /** Link lost / session closed / fenced: a held key is released and nothing replays. */
@@ -134,23 +166,29 @@ internal class TvRemoteCore<S : Any>(
         val entry = synchronized(lock) { sessions[session] } ?: return
         when (payload) {
             is RemoteKey -> entry.engine.onFrame(payload)
-            is RemoteText -> env.post { applyText(entry, payload) }
-            is RemoteSubmit -> env.post { submit(entry, payload) }
+            is RemoteText -> env.post { applyText(session, entry, payload) }
+            is RemoteSubmit -> env.post { submit(session, entry, payload) }
         }
     }
 
-    private fun applyText(entry: Entry, message: RemoteText) {
+    /** The exact session object is still registered, with this entry, and live+authorized right now. */
+    private fun isCurrent(session: S, entry: Entry): Boolean =
+        synchronized(lock) { sessions[session] === entry } && live(session)
+
+    private fun applyText(session: S, entry: Entry, message: RemoteText) {
+        if (!isCurrent(session, entry) || !entry.allowText(timers.nowMs())) return
         val edit = env.focusedEdit() ?: return
-        if (message.gen != editGen || tracked !== edit.identity) return // stale field
+        if (message.gen != entry.sentGen || message.gen != editGen || tracked !== edit.identity) return // stale field
         if (message.ts <= entry.lastTextTs) return // latest wins; older frames dropped
         entry.lastTextTs = message.ts
         edit.replaceText(message.text.take(RemoteLimits.MAX_TEXT_CHARS))
         edit.hideKeyboard()
     }
 
-    private fun submit(entry: Entry, message: RemoteSubmit) {
+    private fun submit(session: S, entry: Entry, message: RemoteSubmit) {
+        if (!isCurrent(session, entry) || !entry.allowText(timers.nowMs())) return
         val edit = env.focusedEdit() ?: return
-        if (message.gen != editGen || tracked !== edit.identity) return
+        if (message.gen != entry.sentGen || message.gen != editGen || tracked !== edit.identity) return
         if (message.ts <= entry.lastSubmitTs) return
         entry.lastSubmitTs = message.ts
         edit.submit()
@@ -189,8 +227,9 @@ internal class TvRemoteCore<S : Any>(
             if (onlyTo == null && now == lastPublished) return
             lastPublished = now
             status = RemoteStatus(++statusSeq, now.front, now.volume, now.edit)
-            targets = (if (onlyTo != null) listOfNotNull(sessions[onlyTo]) else sessions.values.toList())
-                .map { it.sender }
+            val entries = if (onlyTo != null) listOfNotNull(sessions[onlyTo]) else sessions.values.toList()
+            entries.forEach { it.sentGen = now.edit?.gen ?: -1L }
+            targets = entries.map { it.sender }
         }
         targets.forEach { send -> runCatching { send(status) } }
     }
@@ -224,20 +263,29 @@ internal class TvRemoteHost(
 ) {
     private val dispatcher = TvKeyDispatcher(context, resumedActivity)
 
-    private class AndroidEdit(val view: EditText, private val context: Context) : TvEditField {
-        override val identity: Any get() = view
+    /**
+     * A focused text field. [search] is set when the field lives in an AppCompat SearchView: text and
+     * submit then go through the SearchView's own listeners (live suggestions, onQueryTextSubmit).
+     */
+    private class AndroidEdit(
+        val view: EditText,
+        private val search: SearchView?,
+        private val context: Context,
+    ) : TvEditField {
+        override val identity: Any get() = search ?: view
         override val password: Boolean
             get() = TvEditClassifier.isPassword(view.inputType, view.transformationMethod is PasswordTransformationMethod)
         override val multiline: Boolean get() = view.inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE != 0
         override val action: String get() = TvEditClassifier.actionName(view.imeOptions)
-        override val hint: String? get() = view.hint?.toString()
+        override val hint: String? get() = (search?.queryHint ?: view.hint)?.toString()
         override val text: String get() = view.text?.toString().orEmpty()
         override fun replaceText(text: String) {
-            view.setText(text)
+            if (search != null) search.setQuery(text, false) else view.setText(text)
             view.setSelection(view.length())
         }
         override fun submit() {
-            view.onEditorAction(TvEditClassifier.actionId(view.imeOptions))
+            if (search != null) search.setQuery(view.text?.toString().orEmpty(), true)
+            else view.onEditorAction(TvEditClassifier.actionId(view.imeOptions))
         }
         override fun hideKeyboard() {
             try {
@@ -249,16 +297,17 @@ internal class TvRemoteHost(
     }
 
     private val env = object : TvRemoteEnv {
-        override fun front() = resumedActivity() != null
+        override fun front() = dispatcher.ourFocusedWindow() != null
         override fun volumeSupported(): Boolean {
             val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             return audio != null && !audio.isVolumeFixed
         }
         override fun focusedEdit(): TvEditField? {
-            val activity = resumedActivity() ?: return null
-            val root: View = TvKeyDispatcher.topWindowView(activity)
-            val edit = root.findFocus() as? EditText ?: return null
-            return if (edit.isShown) AndroidEdit(edit, context) else null
+            val root: View = dispatcher.ourFocusedWindow() ?: return null
+            val focused = root.findFocus() ?: return null
+            val search = TvEditResolver.searchViewOf(focused)
+            val edit = TvEditResolver.editOf(focused, search) ?: return null
+            return if (edit.isShown) AndroidEdit(edit, search, context) else null
         }
         override fun dispatch(spec: com.lagradost.cloudstream3.lanlink.remote.RemoteKeySpec) = dispatcher.dispatch(spec)
         override fun post(action: () -> Unit) { handler.post(action) }
@@ -273,9 +322,82 @@ internal class TvRemoteHost(
         }
     }
 
-    private val core = TvRemoteCore<ReceiverSessionTransport>(env, timers, { session -> { status -> session.sendRemoteStatus(status) } })
+    /** Status goes out on a worker (latest wins) so a slow socket never blocks the TV UI thread. */
+    private val sender = LatestWinsSender<RemoteStatus>()
+
+    private val core = TvRemoteCore<ReceiverSessionTransport>(
+        env, timers,
+        { session -> { status -> sender.offer(session, status) { session.sendRemoteStatus(it) } } },
+        live = { it.authorizeControl() },
+    )
 
     fun onSessionOpened(session: ReceiverSessionTransport) = core.onSessionOpened(session)
-    fun onSessionClosed(session: ReceiverSessionTransport) = core.onSessionClosed(session)
+    fun onSessionClosed(session: ReceiverSessionTransport) { core.onSessionClosed(session); sender.forget(session) }
     fun onPayload(session: ReceiverSessionTransport, payload: Any) = core.onPayload(session, payload)
+}
+
+/** How a focused view maps to a typeable field; pure so the rule is unit-tested. */
+internal enum class EditPick { Self, SearchInner, OnlyDescendant, None }
+
+internal object TvEditResolver {
+    fun pick(isEdit: Boolean, isSearchView: Boolean, editDescendants: Int): EditPick = when {
+        isEdit -> EditPick.Self
+        isSearchView -> if (editDescendants >= 1) EditPick.SearchInner else EditPick.None
+        editDescendants == 1 -> EditPick.OnlyDescendant
+        else -> EditPick.None
+    }
+
+    /** The SearchView that is [focused] or contains it (the EditText inside one reports focus itself). */
+    fun searchViewOf(focused: View): SearchView? {
+        var v: View? = focused
+        var hops = 0
+        while (v != null && hops++ < 8) {
+            if (v is SearchView) return v
+            v = v.parent as? View
+        }
+        return null
+    }
+
+    fun editOf(focused: View, search: SearchView?): EditText? {
+        val inner = search?.findViewById<View>(androidx.appcompat.R.id.search_src_text) as? EditText
+        if (inner != null) return inner
+        val found = ArrayList<EditText>(2)
+        if (focused !is EditText && focused is ViewGroup) collectEdits(focused, found, 0)
+        return when (pick(focused is EditText, false, found.size)) {
+            EditPick.Self -> focused as EditText
+            EditPick.OnlyDescendant -> found[0]
+            else -> null
+        }
+    }
+
+    private fun collectEdits(group: ViewGroup, out: MutableList<EditText>, depth: Int) {
+        if (depth > 6 || out.size > 1) return
+        for (i in 0 until group.childCount) {
+            val child = group.getChildAt(i)
+            if (child is EditText) out.add(child) else if (child is ViewGroup) collectEdits(child, out, depth + 1)
+            if (out.size > 1) return
+        }
+    }
+}
+
+/**
+ * Sends the newest value per key on one background thread; older pending values are replaced.
+ * Keeps blocking socket writes off the caller (UI) thread.
+ */
+internal class LatestWinsSender<V : Any> {
+    private val pool = Executors.newSingleThreadExecutor { r -> Thread(r, "tvlink-remote-status").also { it.isDaemon = true } }
+    private val pending = ConcurrentHashMap<Any, V>()
+
+    fun offer(key: Any, value: V, send: (V) -> Boolean): Boolean {
+        val previous = pending.put(key, value)
+        if (previous == null) {
+            pool.execute {
+                val latest = pending.remove(key) ?: return@execute
+                runCatching { send(latest) }
+            }
+        }
+        return true
+    }
+
+    fun forget(key: Any) { pending.remove(key) }
 }

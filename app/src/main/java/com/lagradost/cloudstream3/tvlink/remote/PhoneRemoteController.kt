@@ -28,6 +28,8 @@ internal data class PhoneRemoteState(
     val heldKey: RemoteKeyCode? = null,
     /** Text to show in the phone box: the TV's text when the field changes, else what was typed. */
     val text: String = "",
+    /** Last time any TV Link message arrived (controller clock); only tracked while the TV is unconfirmed. */
+    val lastTvMessageMs: Long = -1L,
 )
 
 /**
@@ -59,6 +61,9 @@ internal class PhoneRemoteController(
     private var lastTypedAt = -1_000_000L
     private var typed: String = ""
     private var started = false
+    private var lastTvMessage = -1L
+    /** Latest status per session that arrived before that session was attached (first-status race). */
+    private val early = LinkedHashMap<String, Pair<TvLinkPhoneTarget, RemoteStatus>>()
 
     fun start() {
         synchronized(lock) { if (started) return; started = true }
@@ -78,6 +83,8 @@ internal class PhoneRemoteController(
         a != null && a.peerId == b.peerId && a.sessionToken == b.sessionToken &&
             a.sessionGeneration == b.sessionGeneration
 
+    private fun key(t: TvLinkPhoneTarget) = "${t.peerId}/${t.sessionToken}/${t.sessionGeneration}"
+
     private fun onTarget(target: TvLinkPhoneTarget?) = synchronized(lock) {
         if (target != null && sameSession(current, target)) return@synchronized
         current = target
@@ -85,11 +92,47 @@ internal class PhoneRemoteController(
         debounce?.cancel(); debounce = null
         lastSq = -1L
         typed = ""
-        mutable.value = PhoneRemoteState(linked = target != null)
+        mutable.value = PhoneRemoteState(linked = target != null, lastTvMessageMs = lastTvMessage)
+        if (target == null) {
+            early.clear()
+        } else {
+            // Replay a status that raced ahead of the attach; drop buffered ones of other sessions.
+            val buffered = early.remove(key(target))
+            early.clear()
+            if (buffered != null) applyStatus(target, buffered.second)
+        }
     }
 
-    fun onStatus(target: TvLinkPhoneTarget, status: RemoteStatus) = synchronized(lock) {
-        if (!sameSession(current, target) || status.sq <= lastSq) return@synchronized
+    /** Any inbound TV Link payload for [target]'s session (including remote status). */
+    fun onInbound(target: TvLinkPhoneTarget, payload: Any) = synchronized(lock) {
+        lastTvMessage = nowMs()
+        if (sameSession(current, target) && !mutable.value.supported) {
+            mutable.value = mutable.value.copy(lastTvMessageMs = lastTvMessage)
+        }
+        if (payload is RemoteStatus) onStatusLocked(target, payload)
+    }
+
+    /** True when the TV said something in the last [windowMs]. */
+    fun heardRecently(windowMs: Long = 10_000L): Boolean = synchronized(lock) {
+        lastTvMessage >= 0 && nowMs() - lastTvMessage < windowMs
+    }
+
+    fun onStatus(target: TvLinkPhoneTarget, status: RemoteStatus) = synchronized(lock) { onStatusLocked(target, status) }
+
+    private fun onStatusLocked(target: TvLinkPhoneTarget, status: RemoteStatus) {
+        if (!sameSession(current, target)) {
+            // Not attached yet: keep the latest per session (bounded) and replay on attach.
+            val k = key(target)
+            val prev = early[k]
+            if (prev == null || status.sq > prev.second.sq) early[k] = target to status
+            while (early.size > 4) early.remove(early.keys.first())
+            return
+        }
+        applyStatus(target, status)
+    }
+
+    private fun applyStatus(target: TvLinkPhoneTarget, status: RemoteStatus) {
+        if (status.sq <= lastSq) return
         lastSq = status.sq
         val old = mutable.value
         val edit = status.edit
