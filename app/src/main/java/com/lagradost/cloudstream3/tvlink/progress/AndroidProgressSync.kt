@@ -151,6 +151,7 @@ internal object TvLinkProgressRuntime {
     fun onSettingChanged(peerId: String) { manager?.onSyncSettingChanged(peerId) }
     fun onPlayerActive(rawEpisodeId: Int?) { manager?.onPlayerActive(rawEpisodeId) }
     fun onPlayerClosed() { manager?.onPlayerClosed() }
+    fun onAppBackground() { manager?.flushNow() }
 
     /** An account was deleted: forget its sync state and backups (the TV Link binding is revoked by TvLink). */
     fun onAccountDeleted(keyIndex: Int) { manager?.onAccountDeleted(keyIndex.toString()) }
@@ -166,6 +167,11 @@ internal object TvLinkProgressRuntime {
             }
         }
         observedActivities[activity] = callbacks
+        try {
+            activity.lifecycle.addObserver(androidx.lifecycle.LifecycleEventObserver { _, event ->
+                if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) onAppBackground()
+            })
+        } catch (_: Throwable) {}
         try { activity.supportFragmentManager.registerFragmentLifecycleCallbacks(callbacks, true) } catch (_: Throwable) {}
     }
 }

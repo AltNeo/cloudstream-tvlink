@@ -35,6 +35,33 @@ class TvLinkProgressSimulationTest {
     private val urlY = "https://media.example/showy"
 
     @Test
+    fun tv_hook_sees_open_before_any_payload_and_close_never_overtakes_open() = runBlocking<Unit> {
+        val f = TvLinkSimulationFixture(folder.newFolder())
+        try {
+            f.withProgress = true
+            // The phone has data, so its first clock/summary goes out the moment the session opens.
+            f.phoneProgressStore.headers[100] = header(urlX)
+            f.phoneProgressStore.resumes[100] = ProgressStoredResume(100, 1002, 2, 1, 4_000L, false)
+            f.phoneProgressStore.positions[1002] = ProgressStoredPosition(50_000L, 300_000L)
+            f.start()
+            until(what = "tv received frames") { f.tvProgressEvents.any { it.startsWith("payload:") } }
+            repeat(2) { f.takeLinkDown(); f.restoreLink() }
+            until(what = "second round of frames") { f.tvProgressEvents.count { it.startsWith("open:") } >= 3 }
+            val seen = HashSet<String>(); val closed = HashSet<String>()
+            for (e in f.tvProgressEvents.toList()) {
+                val (kind, token) = e.split(":", limit = 2)
+                when (kind) {
+                    "open" -> seen += token
+                    "payload" -> assertTrue("payload before open for $token: ${f.tvProgressEvents}", token in seen && token !in closed)
+                    "close" -> { assertTrue("close overtook open for $token", token in seen); closed += token }
+                }
+            }
+        } finally {
+            f.close()
+        }
+    }
+
+    @Test
     fun every_phone_progress_session_is_closed_exactly_once_across_link_loss_and_restore() = runBlocking<Unit> {
         val f = TvLinkSimulationFixture(folder.newFolder())
         try {

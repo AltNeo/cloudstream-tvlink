@@ -358,14 +358,15 @@ internal class TvLinkReceiverSessionPort(
         } catch (error: Throwable) {
             TvLinkFailureLog.log("cw-session-close", error)
         }
-        try {
-            progressSyncHook?.onProgressSessionClosed(
-                session.authenticatedPeerId, session.sessionToken, session.sessionGeneration,
-            )
-        } catch (error: Throwable) {
-            TvLinkFailureLog.log("progress-session-close", error)
-        }
         submit {
+            // Same ordered queue as open and payload: close can never overtake open.
+            try {
+                progressSyncHook?.onProgressSessionClosed(
+                    session.authenticatedPeerId, session.sessionToken, session.sessionGeneration,
+                )
+            } catch (error: Throwable) {
+                TvLinkFailureLog.log("progress-session-close", error)
+            }
             val origin = sessionOrigin(session) ?: return@submit
             core.closeSession(origin)
             val active = currentActiveOrigin()
@@ -385,13 +386,16 @@ internal class TvLinkReceiverSessionPort(
             payload is com.lagradost.cloudstream3.lanlink.wire.ProgressEntryPage
         ) {
             if (!session.isLive()) return true
-            try {
-                progressSyncHook?.onProgressPayload(
-                    session.authenticatedPeerId, session.sessionToken,
-                    session.sessionGeneration, payload,
-                )
-            } catch (error: Throwable) {
-                TvLinkFailureLog.log("progress-payload", error)
+            // Ordered behind the submitted open, so early frames are not dropped.
+            submit {
+                try {
+                    progressSyncHook?.onProgressPayload(
+                        session.authenticatedPeerId, session.sessionToken,
+                        session.sessionGeneration, payload,
+                    )
+                } catch (error: Throwable) {
+                    TvLinkFailureLog.log("progress-payload", error)
+                }
             }
             return true
         }

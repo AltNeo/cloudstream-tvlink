@@ -216,7 +216,10 @@ internal class TvLinkProgressSyncManager(
             !card.finishedRemoved &&
                 cur.rawParents.entries.none { it.value == cardKey && it.key in upstreamIds }
         }.keys
-        if (dropped.isNotEmpty()) cur = cur.copy(state = cur.state.copy(cards = cur.state.cards - dropped))
+        for (cardKey in dropped) {
+            // Gone upstream and the hook never told us (lost in a kill): leave a local tombstone, not a silent drop.
+            cur = cur.copy(state = cur.state.localManualRemove(cardKey, now))
+        }
         return cur.copy(fingerprint = fingerprint)
     }
 
@@ -421,9 +424,13 @@ internal class TvLinkProgressSyncManager(
         val event = latestPos.remove(episodeId) ?: return
         if (!mine(event.account)) return // saved under another account: never lands in this one
         val current = ensureDataLocked() ?: return
-        persistLocked(posWriteLocked(current, episodeId, event))
+        // While a player is attached every tick is saved at once: pause/background/kill must not lose the viewing.
+        persistLocked(posWriteLocked(current, episodeId, event), now = playerAttached)
         summaryDirtyLocked()
     }
+
+    /** App went to the background: write pending state now. */
+    fun flushNow() { actor.execute { flushLocked() } }
 
     private fun posWriteLocked(current: PersistedProgress, episodeId: Int, event: PosEvent): PersistedProgress {
         val epKey = current.rawEpisodes[episodeId]
@@ -462,7 +469,9 @@ internal class TvLinkProgressSyncManager(
         actor.execute {
             if (!mine(accountKey)) return@execute
             val current = ensureDataLocked() ?: return@execute
-            val updated = resumeWriteLocked(current, parentId, episodeId, episode, season, updateTime, nowMs)
+            // The hook may not know the time upstream stored: read it back so a restart sees no false drift.
+            val stored = updateTime ?: try { port.readResume(parentId)?.updateTime } catch (_: Throwable) { null }
+            val updated = resumeWriteLocked(current, parentId, episodeId, episode, season, stored, nowMs)
                 ?: return@execute
             persistLocked(updated)
             summaryDirtyLocked()
@@ -996,13 +1005,16 @@ internal class TvLinkProgressSyncManager(
             val up = try { port.readPosition(id) } catch (_: Throwable) { null } ?: continue
             val rec = cur.state.positions[epKey]
             if (rec == null || rec.positionMs != up.positionMs || rec.durationMs != up.durationMs) {
-                // Unknown origin: undated, so it can never beat a dated value but is never lost to a nearer one.
-                // The record is REPLACED (an old dated value must not outrank what upstream holds now).
+                // A DATED record stays dated: upstream was written after that save, so its time is a safe
+                // lower bound and the viewing is not lost to an older, farther place elsewhere.
+                // No record or an undated one: undated, so it can never beat a dated value.
+                val keepDate = rec != null && rec.dated
                 cur = cur.copy(
                     state = cur.state.copy(
                         positions = cur.state.positions + (
                             epKey to PositionRecord(
-                                epKey, up.positionMs.coerceAtLeast(0L), up.durationMs.coerceAtLeast(0L), 0L, dated = false,
+                                epKey, up.positionMs.coerceAtLeast(0L), up.durationMs.coerceAtLeast(0L),
+                                if (keepDate) rec!!.timeMs else 0L, dated = keepDate,
                             )
                         ),
                     ),

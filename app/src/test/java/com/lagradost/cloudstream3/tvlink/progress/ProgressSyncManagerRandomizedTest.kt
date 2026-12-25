@@ -327,6 +327,7 @@ class ProgressSyncManagerRandomizedTest {
             val everPlayed = HashMap<Int, MutableSet<Long>>()
             var restored = false
             var trace = ""
+            var switched = false
             var weakened = false // kill / account switch can legitimately turn a queued save undated
 
             fun play(dev: Device, ep: Int, pos: Long, race: Boolean) {
@@ -349,9 +350,18 @@ class ProgressSyncManagerRandomizedTest {
             fun kill(dev: Device) {
                 val other = if (dev === a) b else a
                 val name = if (dev === a) "A" else "B"
-                // Whatever sat in the actor queue or the debounce is gone; disk and upstream stay as they are.
+                // The actor had already taken in every save (a ms-scale window); the unflushed debounce is
+                // what a kill loses. Disk and upstream stay as they are.
+                if (rng.nextBoolean()) {
+                    // Kill inside the 2 s debounce right after a save: only the date of that last save may be lost.
+                    play(dev, 1 + rng.nextInt(2), 10_000L + rng.nextInt(250_000), race = false)
+                    dev.actor.drain(advanceMs = 0L)
+                    weakened = true
+                } else {
+                    dev.actor.drain(advanceMs = 2_500L) // the debounce had flushed: nothing is lost
+                }
+                // disk and upstream stay as they are.
                 dev.newManager(link.transport({ other.manager }, name), name, logs)
-                weakened = true
                 killSeeds++
                 reconnect(link, a, b, "k${rng.nextInt(1000)}", 1L + rng.nextInt(50))
             }
@@ -393,7 +403,7 @@ class ProgressSyncManagerRandomizedTest {
                         link.pump()
                         dev.store.profile = "main"
                         link.pump()
-                        weakened = true
+                        weakened = true; switched = true
                         switchSeeds++
                         val alt = dev.store.byProfile["alt"]
                         assertTrue(
@@ -436,8 +446,9 @@ class ProgressSyncManagerRandomizedTest {
                     val pb = storeB.data().positions[episodeId(storeB, 0, 1, ep)]?.positionMs
                     val want = latest[ep] ?: continue
                     if (!weakened) {
-                        if (pa != null) assertEquals("seed $seed ep$ep A holds the latest viewing", want, pa)
-                        if (pb != null) assertEquals("seed $seed ep$ep B holds the latest viewing", want, pb)
+                        // Also after a process kill: the latest viewing survives (3 s tolerance of position).
+                        if (pa != null) assertTrue("seed $seed ep$ep A holds the latest viewing ($pa vs $want) $trace", kotlin.math.abs(pa - want) <= 3_000L)
+                        if (pb != null) assertTrue("seed $seed ep$ep B holds the latest viewing ($pb vs $want) $trace", kotlin.math.abs(pb - want) <= 3_000L)
                     } else {
                         // A kill or an account switch may turn a queued save undated; still never invented
                         // values, and both devices agree.

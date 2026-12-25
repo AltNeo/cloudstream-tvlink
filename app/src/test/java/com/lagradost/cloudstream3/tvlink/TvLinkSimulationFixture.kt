@@ -1036,6 +1036,8 @@ internal class TvLinkSimulationFixture(
     var phoneProgress: com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressSyncManager? = null
         private set
     /** Phone-side progress session opens/closes by token (close-exactly-once check). */
+    /** TV-side hook order as delivered by the real consent host (open/payload/close with token). */
+    val tvProgressEvents = java.util.Collections.synchronizedList(ArrayList<String>())
     val phoneProgressOpened = java.util.Collections.synchronizedList(ArrayList<String>())
     val phoneProgressClosed = java.util.Collections.synchronizedList(ArrayList<String>())
     private fun countingHook(real: com.lagradost.cloudstream3.tvlink.progress.ProgressSyncPhoneHook) =
@@ -1216,7 +1218,17 @@ internal class TvLinkSimulationFixture(
                 debounceMs = 50L,
                 retryMs = 300L,
             )
-            port.setProgressSyncHook(manager)
+            port.setProgressSyncHook(object : com.lagradost.cloudstream3.tvlink.progress.ProgressSyncTvHook {
+                override fun onProgressSessionOpened(peerId: String, token: String, generation: Long) {
+                    tvProgressEvents += "open:$token"; manager.onProgressSessionOpened(peerId, token, generation)
+                }
+                override fun onProgressSessionClosed(peerId: String, token: String, generation: Long) {
+                    tvProgressEvents += "close:$token"; manager.onProgressSessionClosed(peerId, token, generation)
+                }
+                override fun onProgressPayload(peerId: String, token: String, generation: Long, payload: Any): Boolean {
+                    tvProgressEvents += "payload:$token"; return manager.onProgressPayload(peerId, token, generation, payload)
+                }
+            })
             tvProgress = manager
         }
         startTvRuntime(bindPort = tvPortNumber, reusePort = port, auth = auth)

@@ -738,7 +738,7 @@ class ProgressSyncManagerTest {
     }
 
     @Test
-    fun a_small_upstream_drift_is_reconciled_per_key_and_the_changed_position_becomes_undated() {
+    fun a_small_upstream_drift_is_reconciled_per_key_and_a_dated_position_stays_dated() {
         val rig = Rig()
         rig.portA.seed()
         rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 2, 1, 2_000L)
@@ -759,8 +759,10 @@ class ProgressSyncManagerTest {
             actor = ManualExec("restart-actor"), lane = ManualExec("restart-lane"),
         )
         val state = restarted.currentState()!!
-        assertTrue("positions rebuilt undated", state.positions.values.none { it.dated })
+        // A dated record stays dated with its own time (upstream was written after that save).
         assertEquals(250_000L, state.positions.values.single().positionMs)
+        assertTrue("dated record stays dated", state.positions.values.single().dated)
+        assertEquals(2_100L, state.positions.values.single().timeMs)
         assertEquals("small drift is reconciled per key, nothing wiped", backupsBefore, rig.persistA.backupCount("profile"))
     }
 
@@ -835,7 +837,7 @@ class ProgressSyncManagerTest {
         )
 
     @Test
-    fun b1_a_kill_inside_the_debounce_keeps_every_other_date_and_only_the_changed_key_turns_undated() {
+    fun b1_a_kill_inside_the_debounce_keeps_every_date_and_takes_the_upstream_value() {
         val rig = Rig()
         rig.portA.seed()
         rig.portA.seed(parentId = -303, url = "https://media.example/other")
@@ -858,8 +860,72 @@ class ProgressSyncManagerTest {
         val other = state.positions.values.single { it.positionMs == 44_000L }
         assertTrue("an untouched key keeps its date", other.dated && other.timeMs == 1_300L)
         val moved = state.positions.values.single { it.positionMs == 90_000L }
-        assertFalse("only the key that really differs turns undated", moved.dated)
+        assertTrue("a dated record stays dated at the saved time", moved.dated && moved.timeMs == 1_200L)
         assertEquals("nothing wiped, no rebuild backup", 0, rig.persistA.backupCount("profile") - 0)
+    }
+
+    @Test
+    fun b3_the_late_evening_rewatch_survives_a_swipe_away_and_beats_the_older_farther_place() {
+        val rig = Rig()
+        rig.portA.seed(); rig.portB.seed()
+        // 19:00: the other device watched to 35:00.
+        rig.portB.resumes[-202] = ProgressStoredResume(-202, -1001, 3, 1, 1_000L, false)
+        rig.portB.positions[-1001] = ProgressStoredPosition(2_100_000L, 3_000_000L)
+        rig.managerBRef.onLocalResumeWriteForTest(-202, -1001, 3, 1, 1_000L)
+        rig.managerBRef.onLocalPosWriteForTest(-1001, 2_100_000L, 3_000_000L, 1_000L)
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 3, 1, 500L, false)
+        rig.portA.positions[-1001] = ProgressStoredPosition(60_000L, 3_000_000L)
+        rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 3, 1, 500L)
+        rig.connect()
+        rig.link.pump()
+        rig.managerARef.onProgressSessionClosed("peer", "tok", 1L)
+        rig.managerBRef.onProgressSessionClosed("peer", "tok", 1L)
+        // 22:00: restarted ep3 on this device, saved (dated) at 12:00, kept watching to 12:30, then
+        // Home + swipe away inside the debounce window with the player still open.
+        rig.now = 10_000L
+        rig.portA.positions[-1001] = ProgressStoredPosition(720_000L, 3_000_000L)
+        rig.managerARef.onLocalPosWriteForTest(-1001, 720_000L, 3_000_000L, 10_000L)
+        rig.actorA.drain(advanceMs = 3_000L) // persisted with its date
+        rig.portA.positions[-1001] = ProgressStoredPosition(722_000L, 3_000_000L)
+        rig.managerARef.onLocalPosWriteForTest(-1001, 722_000L, 3_000_000L, 10_500L)
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 3, 1, 10_500L, false) // upstream stamps every tick
+        rig.actorA.drain(advanceMs = 0L)
+        // Process dies: both sides restart from disk and meet again.
+        val link2 = QueueLink()
+        link2.mainThread = Thread.currentThread()
+        var a2: TvLinkProgressSyncManager? = null
+        var b2: TvLinkProgressSyncManager? = null
+        val exA = ManualExec("a2"); val laA = ManualExec("a2l"); val exB = ManualExec("b2"); val laB = ManualExec("b2l")
+        link2.execs = listOf(exA, laA, exB, laB)
+        a2 = TvLinkProgressSyncManager(
+            port = rig.portA, persistence = rig.persistA, transport = link2.transportFor({ b2!! }),
+            authorizePeer = { _, _ -> true }, clock = { rig.now }, actor = exA, lane = laA,
+        )
+        b2 = TvLinkProgressSyncManager(
+            port = rig.portB, persistence = rig.persistB, transport = link2.transportFor({ a2 }),
+            authorizePeer = { _, _ -> true }, clock = { rig.now }, actor = exB, lane = laB,
+        )
+        a2.onProgressSessionOpened("peer", "tok2", 2L)
+        b2.onProgressSessionOpened("peer", "tok2", 2L)
+        link2.pump()
+        assertEquals("the later viewing is not replaced by the older, farther place", 722_000L, rig.portA.positions[-1001]?.positionMs)
+        val onOther = rig.portB.positions[-1001]?.positionMs ?: -1L
+        assertTrue("the other device receives it (within 3 s of position, was $onOther)", kotlin.math.abs(onOther - 722_000L) <= 3_000L)
+    }
+
+    @Test
+    fun a_finish_whose_hook_was_lost_in_a_kill_leaves_a_local_tombstone_not_a_silent_drop() {
+        val rig = Rig()
+        rig.portA.seed()
+        rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 1, 1, 1_000L)
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 1, 1, 1_000L, false)
+        rig.connect(); rig.link.pump()
+        val key = rig.managerARef.currentState()!!.cards.keys.single()
+        // The player removed the card (finish) but the process died before the hook ran.
+        rig.portA.resumes.remove(-202)
+        val reborn = restart(rig)
+        val state = reborn.currentState()!!
+        assertTrue("card left a trace", state.manualRemoved.containsKey(key) || state.cards[key]?.finishedRemoved == true)
     }
 
     @Test
