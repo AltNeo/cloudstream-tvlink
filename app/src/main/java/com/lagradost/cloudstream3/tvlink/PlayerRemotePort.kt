@@ -492,6 +492,7 @@ internal class PlayerRemotePort(
             }
         }
         val selectedAudio = audioList.firstOrNull(::isSelectedAudio)
+        val audioLabels = PlayerAudioLabel.labelsFor(audioList)
         val audioRows = boundedWithSelected(
             audioList,
             PlayerRemoteLimits.MAX_AUDIO_OPTIONS,
@@ -499,7 +500,7 @@ internal class PlayerRemotePort(
         ).map { entry ->
             val index = entry.index
             val track = audioList[index]
-            val label = labelOr(PlayerAudioLabel.labelFor(track), PlayerAudioLabel.DEFAULT_AUDIO)
+            val label = labelOr(audioLabels.getOrNull(index), PlayerAudioLabel.DEFAULT_AUDIO)
             val selected = track == selectedAudio
             val disabled = !selected && track.id == null && track.language == null
             OptionRow(

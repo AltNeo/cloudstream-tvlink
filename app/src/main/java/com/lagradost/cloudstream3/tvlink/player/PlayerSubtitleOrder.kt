@@ -261,8 +261,76 @@ internal object PlayerAudioLabel {
         return cleaned
     }
 
-    fun labelFor(track: AudioTrack): String =
+    fun channelLabel(count: Int?): String? = when {
+        count == null || count <= 0 -> null
+        count == 1 -> "Mono"
+        count == 2 -> "Stereo"
+        count == 6 -> "5.1"
+        count == 8 -> "7.1"
+        else -> "${count}ch"
+    }
+
+    fun codecLabel(mime: String?): String? {
+        val value = mime?.trim()?.lowercase(Locale.ROOT) ?: return null
+        if (value.isEmpty()) return null
+        return when {
+            "eac3" in value || "ec-3" in value -> "EAC3"
+            "ac3" in value || "ac-3" in value -> "AC3"
+            "mp4a" in value || "aac" in value -> "AAC"
+            "opus" in value -> "Opus"
+            "vorbis" in value -> "Vorbis"
+            "flac" in value -> "FLAC"
+            "mpeg" in value -> "MP3"
+            "truehd" in value -> "TrueHD"
+            "dts" in value -> "DTS"
+            else -> null
+        }
+    }
+
+    private fun baseLabelFor(track: AudioTrack): String =
         cleanTrackLabel(track.label)
             ?: languageLabel(track.language)
             ?: DEFAULT_AUDIO
+
+    private fun detailSuffix(track: AudioTrack, base: String): String {
+        val channel = channelLabel(track.channelCount)
+        val codec = codecLabel(track.sampleMimeType)
+        return buildList {
+            if (channel != null && !base.endsWith(channel, ignoreCase = true)) add(channel)
+            if (codec != null && !base.endsWith(codec, ignoreCase = true)) add(codec)
+        }.joinToString(" ")
+    }
+
+    fun labelFor(track: AudioTrack): String {
+        val base = baseLabelFor(track)
+        val count = track.channelCount
+        // Keep compact "English" for ordinary stereo tracks; name useful multichannel layouts.
+        val extra = if (count != null && count > 2) channelLabel(count) else null
+        if (extra == null || base.endsWith(extra, ignoreCase = true)) return base
+        return "$base $extra"
+    }
+
+    /**
+     * Builds unique labels for one audio list: equal names get channel/codec details when known
+     * ("English 5.1", "English Stereo AAC") and any remaining duplicates are numbered like subtitles.
+     */
+    fun labelsFor(tracks: List<AudioTrack>): List<String> {
+        val bases = tracks.map(::baseLabelFor)
+        val counts = bases.groupingBy { it }.eachCount()
+        val detailed = tracks.mapIndexed { index, track ->
+            val base = bases[index]
+            if ((counts[base] ?: 0) <= 1) {
+                labelFor(track)
+            } else {
+                val suffix = detailSuffix(track, base)
+                if (suffix.isEmpty()) base else "$base $suffix"
+            }
+        }
+        val used = HashMap<String, Int>()
+        return detailed.map { label ->
+            val occurrence = (used[label] ?: 0) + 1
+            used[label] = occurrence
+            if (occurrence == 1) label else "$label $occurrence"
+        }
+    }
 }
