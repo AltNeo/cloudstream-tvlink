@@ -971,6 +971,61 @@ class ProgressSyncManagerTest {
     }
 
     @Test
+    fun a_new_episode_of_an_already_imported_card_reaches_the_tv_store_in_any_order() {
+        // QA 2b: the TV lacks the extension, imported the title earlier (S1E3), then the phone plays S1E1.
+        for (order in 0 until 4) {
+            val rig = Rig(bIsTv = true, bExtensions = mutableSetOf())
+            rig.portA.seed()
+            rig.portA.resumes[-202] = ProgressStoredResume(-202, -1003, 3, 1, 2_000L, false)
+            rig.portA.positions[-1003] = ProgressStoredPosition(26_000L, 300_000L)
+            rig.managerARef.onLocalResumeWriteForTest(-202, -1003, 3, 1, 2_000L)
+            rig.managerARef.onLocalPosWriteForTest(-1003, 26_000L, 300_000L, 2_100L)
+            rig.connect(); rig.link.pump()
+            assertEquals("imported S1E3 first (order $order)", -1003, rig.portB.resumes[-202]?.episodeId)
+            if (order >= 2) { rig.managerARef.onProgressSessionClosed("peer", "tok", 1L); rig.managerBRef.onProgressSessionClosed("peer", "tok", 1L) }
+            rig.now = 50_000L
+            rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 1, 1, 50_000L, false)
+            rig.portA.positions[-1001] = ProgressStoredPosition(60_000L, 300_000L)
+            if (order % 2 == 0) { // card first
+                rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 1, 1, 50_000L)
+                rig.managerARef.onLocalPosWriteForTest(-1001, 60_000L, 300_000L, 50_100L)
+            } else { // position first
+                rig.managerARef.onLocalPosWriteForTest(-1001, 60_000L, 300_000L, 50_100L)
+                rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 1, 1, 50_000L)
+            }
+            if (order >= 2) {
+                rig.managerARef.onProgressSessionOpened("peer", "tok2", 2L)
+                rig.managerBRef.onProgressSessionOpened("peer", "tok2", 2L)
+            }
+            rig.link.pump()
+            assertEquals("card of the new episode is in the TV store (order $order)", -1001, rig.portB.resumes[-202]?.episodeId)
+            assertEquals("position of the new episode is in the TV store (order $order)", 60_000L, rig.portB.positions[-1001]?.positionMs)
+        }
+    }
+
+    @Test
+    fun a_later_phone_replay_wins_over_an_unmapped_finished_position_of_the_same_card_on_the_tv() {
+        // QA 2a: the TV store holds S1E2 at 150/150 s under the very id the phone uses, but the sync state
+        // never mapped it. The phone replays to 60 s later: the latest viewing must win.
+        val rig = Rig(bIsTv = true, bExtensions = mutableSetOf())
+        rig.portA.seed(); rig.portB.seed()
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1002, 2, 1, 1_000L, false)
+        rig.portA.positions[-1002] = ProgressStoredPosition(150_000L, 150_000L)
+        rig.portB.resumes[-202] = ProgressStoredResume(-202, -1003, 3, 1, 900L, false) // the TV's own S1E3 card
+        rig.portB.positions[-1002] = ProgressStoredPosition(150_000L, 150_000L) // unmapped S1E2
+        rig.managerARef.onLocalResumeWriteForTest(-202, -1002, 2, 1, 1_000L)
+        rig.managerARef.onLocalPosWriteForTest(-1002, 150_000L, 150_000L, 1_100L)
+        rig.connect(); rig.link.pump()
+        rig.now = 60_000L
+        rig.portA.positions[-1002] = ProgressStoredPosition(60_000L, 150_000L)
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1002, 2, 1, 60_000L, false)
+        rig.managerARef.onLocalPosWriteForTest(-1002, 60_000L, 150_000L, 60_100L)
+        rig.managerARef.onLocalResumeWriteForTest(-202, -1002, 2, 1, 60_000L)
+        rig.link.pump()
+        assertEquals("the later replay reaches the TV store", 60_000L, rig.portB.positions[-1002]?.positionMs)
+    }
+
+    @Test
     fun b1_a_hand_removal_is_on_disk_before_the_debounce_so_a_kill_cannot_bring_the_card_back() {
         val rig = Rig()
         rig.portA.seed()

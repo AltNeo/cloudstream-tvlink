@@ -1227,6 +1227,16 @@ internal class TvLinkProgressSyncManager(
                 return CardApply(current, ApplyOutcome.SKIPPED)
             }
         }
+        // A new episode of a title this TV already imported: it needs the phone's episode id too, or the
+        // card and position stay in the sync state only and never reach the real store.
+        var episodeImportedNow = importedNow
+        if (effectiveLocalEpisodeId == null && !importedNow && port.isTv &&
+            existingCardInfo?.imported == true && existingCardInfo.localParentKnown &&
+            (localEp == null || !localEp.imported) && !episodeIdOccupiedLocked(current, wireEpisodeId, epKey)
+        ) {
+            effectiveLocalEpisodeId = wireEpisodeId
+            episodeImportedNow = true
+        }
         val localEpisodeId = effectiveLocalEpisodeId
         val localParentKnown = effectiveLocalParentKnown
         val resolvedCardInfo = run {
@@ -1273,9 +1283,9 @@ internal class TvLinkProgressSyncManager(
         val resolvedEpisodeInfo = if (localEp != null) {
             localEp.copy(
                 parentId = if (localEp.parentId == 0) parentId else localEp.parentId,
-                episodeId = localEp.episodeId ?: if (importedNow) wireEpisodeId else null,
+                episodeId = localEp.episodeId ?: if (episodeImportedNow) wireEpisodeId else null,
                 remoteEpisodeId = localEp.remoteEpisodeId ?: wireEpisodeId,
-                imported = localEp.imported || importedNow,
+                imported = localEp.imported || episodeImportedNow,
             )
         } else {
             PersistedEpisodeInfo(
@@ -1283,11 +1293,11 @@ internal class TvLinkProgressSyncManager(
                 url = url,
                 dubKey = dub,
                 parentId = parentId,
-                episodeId = if (importedNow) wireEpisodeId else null,
+                episodeId = if (episodeImportedNow) wireEpisodeId else null,
                 episode = episode,
                 season = wire.season,
                 remoteEpisodeId = wireEpisodeId,
-                imported = importedNow,
+                imported = episodeImportedNow,
             )
         }
         val tombstonedAt = listOfNotNull(
@@ -1299,7 +1309,7 @@ internal class TvLinkProgressSyncManager(
         }
         val record = CardRecord(cardKey, epKey, timeMs, finishedRemoved = false)
         val nextState = current.state.applyRemote(ProgressRemoteEntry.Card(record))
-        if (nextState == current.state) return CardApply(current, ApplyOutcome.IGNORED)
+        if (nextState == current.state && !episodeImportedNow) return CardApply(current, ApplyOutcome.IGNORED)
         val updated = current.copy(
             state = nextState,
             cardInfos = current.cardInfos + (cardKey to updatedCardInfo),
@@ -1308,7 +1318,7 @@ internal class TvLinkProgressSyncManager(
             rawEpisodes = if (localEpisodeId != null) current.rawEpisodes + (localEpisodeId to epKey) else current.rawEpisodes,
             rawManualRemoved = current.rawManualRemoved - parentId - wire.parentId,
         )
-        if (nextState.cards[cardKey] != current.state.cards[cardKey]) {
+        if (nextState.cards[cardKey] != current.state.cards[cardKey] || episodeImportedNow) {
             headerWrite?.let { header ->
                 if (localParentKnown) TvLinkProgressHooks.suppressHooks { port.writeHeader(parentId, header) }
             }
@@ -1327,7 +1337,7 @@ internal class TvLinkProgressSyncManager(
                     )
                 }
             }
-            if (importedNow && localEpisodeId != null) {
+            if (episodeImportedNow && localEpisodeId != null) {
                 nextState.positions[epKey]?.let { pos ->
                     TvLinkProgressHooks.suppressHooks {
                         port.writePosition(localEpisodeId, pos.positionMs, pos.durationMs)
@@ -1338,6 +1348,15 @@ internal class TvLinkProgressSyncManager(
         }
         return CardApply(updated, ApplyOutcome.DEFERRED)
     }
+
+    private fun sameAdopted(local: Int?, wire: Int) = local != null && local == wire
+
+    /** True when [episodeId] already belongs to something else (any other episode key, or a stored position). */
+    private fun episodeIdOccupiedLocked(current: PersistedProgress, episodeId: Int, epKey: String): Boolean =
+        (current.rawEpisodes[episodeId]?.let { it != epKey } ?: false) ||
+            current.pendingPositions.containsKey(episodeId) ||
+            current.episodeInfos.entries.any { it.value.episodeId == episodeId && it.key != epKey } ||
+            (try { port.readPosition(episodeId) } catch (_: Throwable) { null }) != null
 
     private fun applyRemotePositionLocked(
         current: PersistedProgress,
@@ -1359,24 +1378,43 @@ internal class TvLinkProgressSyncManager(
         if (localEp != null && (localEp.apiName != api || localEp.url != url)) {
             return PositionApply(current, ApplyOutcome.SKIPPED)
         }
-        val localEpisodeId = localEp?.episodeId
+        var localEpisodeId = localEp?.episodeId
+        var importedEpisode = false
         if (localEpisodeId == null) {
-            val rawOccupied = current.rawEpisodes.containsKey(wire.episodeId) ||
-                current.pendingPositions.containsKey(wire.episodeId) ||
-                current.episodeInfos.values.any { it.episodeId == wire.episodeId } ||
+            val cardInfo0 = current.cardInfos[progressCardKey(api, url)]
+            // The same exact card (identity and local parent id agree) already owns this raw episode id on
+            // this device, e.g. a position the sync state never mapped: adopt it and merge by date.
+            val sameCardOwnsId = wire.parentId != null && cardInfo0 != null && cardInfo0.localParentKnown &&
+                cardInfo0.parentId == wire.parentId && !current.rawEpisodes.containsKey(wire.episodeId) &&
+                !current.pendingPositions.containsKey(wire.episodeId) &&
+                current.episodeInfos.values.none { it.episodeId == wire.episodeId } &&
+                (localEp == null || localEp.episodeId == null) &&
                 (try { port.readPosition(wire.episodeId) } catch (_: Throwable) { null }) != null
+            if (sameCardOwnsId) localEpisodeId = wire.episodeId
+            val rawOccupied = !sameCardOwnsId && episodeIdOccupiedLocked(current, wire.episodeId, epKey)
             if (rawOccupied) return PositionApply(current, ApplyOutcome.SKIPPED)
+            // A title this TV imported earlier: its new episode lives under the phone's ids as well.
+            val cardInfo = current.cardInfos[progressCardKey(api, url)]
+            if (!sameCardOwnsId && port.isTv && cardInfo?.imported == true && cardInfo.localParentKnown && (localEp == null || !localEp.imported)) {
+                localEpisodeId = wire.episodeId
+                importedEpisode = true
+            }
             if (!port.isTv && !port.hasExtension(api)) return PositionApply(current, ApplyOutcome.SKIPPED)
         }
         val resolvedEpInfo = if (localEp != null) {
-            localEp.copy(remoteEpisodeId = localEp.remoteEpisodeId ?: wire.episodeId)
+            localEp.copy(
+                remoteEpisodeId = localEp.remoteEpisodeId ?: wire.episodeId,
+                episodeId = localEp.episodeId ?: if (importedEpisode || sameAdopted(localEpisodeId, wire.episodeId)) wire.episodeId else null,
+                imported = localEp.imported || importedEpisode,
+            )
         } else {
             PersistedEpisodeInfo(
                 apiName = api,
                 url = url,
                 dubKey = dub,
                 parentId = wire.parentId ?: 0,
-                episodeId = null,
+                episodeId = if (importedEpisode || sameAdopted(localEpisodeId, wire.episodeId)) wire.episodeId else null,
+                imported = importedEpisode,
                 episode = wire.episode,
                 season = wire.season,
                 remoteEpisodeId = wire.episodeId,
@@ -1409,14 +1447,14 @@ internal class TvLinkProgressSyncManager(
             }
         }
         val nextState = baseState.applyRemote(ProgressRemoteEntry.Position(record))
-        if (nextState == current.state) return PositionApply(current, ApplyOutcome.IGNORED)
+        if (nextState == current.state && !importedEpisode) return PositionApply(current, ApplyOutcome.IGNORED)
         val updated = current.copy(
             state = nextState,
             episodeInfos = current.episodeInfos + (epKey to resolvedEpInfo),
             rawEpisodes = if (localEpisodeId != null) current.rawEpisodes + (localEpisodeId to epKey) else current.rawEpisodes,
         )
         val posChanged = nextState.positions[epKey] != current.state.positions[epKey]
-        if (posChanged) {
+        if (posChanged || importedEpisode) {
             if (localEpisodeId != null) {
                 nextState.positions[epKey]?.let { winning ->
                     TvLinkProgressHooks.suppressHooks {
