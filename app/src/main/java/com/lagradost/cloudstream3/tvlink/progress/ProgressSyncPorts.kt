@@ -177,7 +177,9 @@ internal class InMemoryProgressPersistence : ProgressPersistence {
 
     override fun backupCount(profileKey: String): Int = backups[profileKey]?.size ?: 0
     override fun hasAnyState(): Boolean = values.isNotEmpty()
-    override fun delete(profileKey: String) { values.remove(profileKey) }
+    override fun delete(profileKey: String) {
+        values.remove(profileKey); firstBackups.remove(profileKey); backups.remove(profileKey)
+    }
 }
 
 fun interface ProgressTimer { fun cancel() }
@@ -236,8 +238,9 @@ internal interface ProgressSyncPhoneHook {
     fun onProgressPayload(peerId: String, token: String, generation: Long, payload: Any): Boolean
 }
 
+/** Every event carries the account key captured on the caller; null = unknown (tests only). */
 internal interface ProgressHookListener {
-    fun onLocalPosWrite(episodeId: Int, positionMs: Long, durationMs: Long, nowMs: Long)
+    fun onLocalPosWrite(episodeId: Int, positionMs: Long, durationMs: Long, nowMs: Long, accountKey: String?)
     fun onLocalResumeWrite(
         parentId: Int,
         episodeId: Int?,
@@ -245,9 +248,10 @@ internal interface ProgressHookListener {
         season: Int?,
         updateTime: Long?,
         nowMs: Long,
+        accountKey: String?,
     )
-    fun onLocalResumeRemoved(parentId: Int, finishedByPlayer: Boolean, nowMs: Long)
-    fun onLocalAllResumeRemoved(nowMs: Long)
+    fun onLocalResumeRemoved(parentId: Int, finishedByPlayer: Boolean, nowMs: Long, accountKey: String?)
+    fun onLocalAllResumeRemoved(nowMs: Long, accountKey: String?)
 }
 
 /**
@@ -268,6 +272,10 @@ internal object TvLinkProgressHooks {
     /** False until a peer with an approved profile binding exists (or sync state already exists). */
     @Volatile
     var active: Boolean = false
+
+    /** Account index the upstream DataStore is writing under right now (installed by the runtime). */
+    @Volatile
+    var accountKey: () -> String? = { null }
     private val lastPosWrite = ThreadLocal<LastPosWrite?>()
     private val suppressed = ThreadLocal<Boolean>()
 
@@ -304,7 +312,7 @@ internal object TvLinkProgressHooks {
         if (!active || isSuppressed()) return@guarded
         val now = System.currentTimeMillis()
         lastPosWrite.set(LastPosWrite(episodeId, positionMs, durationMs, now))
-        listener?.onLocalPosWrite(episodeId, positionMs, durationMs, now)
+        listener?.onLocalPosWrite(episodeId, positionMs, durationMs, now, accountKey())
     }
 
     fun onLocalResumeWrite(
@@ -317,7 +325,7 @@ internal object TvLinkProgressHooks {
         if (!active || isSuppressed()) return@guarded
         lastPosWrite.remove()
         val now = System.currentTimeMillis()
-        listener?.onLocalResumeWrite(parentId, episodeId, episode, season, updateTime, now)
+        listener?.onLocalResumeWrite(parentId, episodeId, episode, season, updateTime, now, accountKey())
     }
 
     fun onLocalResumeRemoved(parentId: Int) = guarded("remove") {
@@ -330,12 +338,12 @@ internal object TvLinkProgressHooks {
             recent.durationMs > 0L &&
             recent.positionMs * 100L / recent.durationMs >= 90L &&
             now - recent.atMs in 0..1_000L
-        listener?.onLocalResumeRemoved(parentId, finished, now)
+        listener?.onLocalResumeRemoved(parentId, finished, now, accountKey())
     }
 
     fun onLocalAllResumeRemoved() = guarded("removeAll") {
         if (!active || isSuppressed()) return@guarded
-        listener?.onLocalAllResumeRemoved(System.currentTimeMillis())
+        listener?.onLocalAllResumeRemoved(System.currentTimeMillis(), accountKey())
     }
 }
 

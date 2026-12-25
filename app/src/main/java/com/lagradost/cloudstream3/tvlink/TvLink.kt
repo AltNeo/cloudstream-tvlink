@@ -58,6 +58,7 @@ internal object TvLink {
     internal var phoneRemote: com.lagradost.cloudstream3.tvlink.remote.PhoneRemoteController? = null
         private set
     private var phoneBindingStore: ProfileBindingStore? = null
+    private var tvBindingStore: ProfileBindingStore? = null
     @Volatile
     private var phoneHandoffBackend: TvLinkPhoneHandoff? = null
     @Volatile
@@ -138,6 +139,16 @@ internal object TvLink {
     /** The CloudStream activity currently in front on the TV (null when the app is not in front). */
     internal fun resumedActivity(): android.app.Activity? =
         activities.keys.firstOrNull { it.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) }
+
+    /** An account was deleted: its synced-progress state, backups and any phone/TV binding go with it. */
+    internal fun onAccountDeleted(keyIndex: Int) {
+        try {
+            com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressRuntime.onAccountDeleted(keyIndex)
+            phoneBindingStore?.revokeBindingsForAccount(com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingSide.PHONE, keyIndex)
+            tvBindingStore?.revokeBindingsForAccount(com.lagradost.cloudstream3.tvlink.handoff.ProfileBindingSide.TV, keyIndex)
+        } catch (_: Throwable) {
+        }
+    }
 
     internal fun onLockscreenDismissed() { lockscreen?.onDismissed() }
     internal fun onLockscreenServiceStopped() { lockscreen?.onServiceStopped() }
@@ -343,6 +354,7 @@ internal object TvLink {
             if (runtimeRole == TvLinkUiRole.TV) {
                 receiverSessionPort = try {
                     val bindingStore = ProfileBindingStore(File(appContext.noBackupFilesDir, "tvlink"))
+                    tvBindingStore = bindingStore
                     TvLinkReceiverBridge.installBindingStore(bindingStore)
                     val launcher = createProductionTvLauncher(
                         bindingStore = bindingStore,

@@ -115,7 +115,9 @@ internal object AndroidProgressPersistence : ProgressPersistence {
         prefs()?.all?.keys?.any { it.startsWith("state_") } ?: false
     } catch (_: Throwable) { false }
     override fun delete(profileKey: String) {
-        try { prefs()?.edit()?.remove("state_$profileKey")?.apply() } catch (_: Throwable) {}
+        try {
+            prefs()?.edit()?.remove("state_$profileKey")?.remove("first_$profileKey")?.remove("backups_$profileKey")?.apply()
+        } catch (_: Throwable) {}
     }
 }
 
@@ -138,6 +140,7 @@ internal object TvLinkProgressRuntime {
         manager = next
         managerIsTv = isTv
         TvLinkProgressHooks.install(next)
+        TvLinkProgressHooks.accountKey = { try { DataStoreHelper.currentAccount } catch (_: Throwable) { null } }
         // Never-paired users cost nothing: hooks stay off until a peer is approved or state already exists.
         Thread {
             try { if (AndroidProgressPersistence.hasAnyState()) TvLinkProgressHooks.active = true } catch (_: Throwable) {}
@@ -148,6 +151,9 @@ internal object TvLinkProgressRuntime {
     fun onSettingChanged(peerId: String) { manager?.onSyncSettingChanged(peerId) }
     fun onPlayerActive(rawEpisodeId: Int?) { manager?.onPlayerActive(rawEpisodeId) }
     fun onPlayerClosed() { manager?.onPlayerClosed() }
+
+    /** An account was deleted: forget its sync state and backups (the TV Link binding is revoked by TvLink). */
+    fun onAccountDeleted(keyIndex: Int) { manager?.onAccountDeleted(keyIndex.toString()) }
 
     fun attachPhoneHost(activity: FragmentActivity) {
         if (managerIsTv || observedActivities.containsKey(activity)) return
@@ -177,7 +183,9 @@ internal fun createProductionProgressManager(
     log = { progressLog(it) },
     refreshHome = {
         android.os.Handler(android.os.Looper.getMainLooper()).post {
-            try { com.lagradost.cloudstream3.MainActivity.reloadHomeEvent(true) } catch (_: Throwable) {}
+            // bookmarksUpdatedEvent -> HomeViewModel.bookmarksUpdated -> reloadStored -> loadResumeWatching
+            // (reloadHomeEvent would re-fetch the whole home page, not just the Continue Watching row).
+            try { com.lagradost.cloudstream3.MainActivity.bookmarksUpdatedEvent(true) } catch (_: Throwable) {}
         }
     },
 )

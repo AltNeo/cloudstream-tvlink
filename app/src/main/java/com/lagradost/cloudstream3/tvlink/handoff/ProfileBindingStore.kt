@@ -155,6 +155,17 @@ class ProfileBindingStore(
         deleteLocked(authenticatedPeerId)
     }
 
+    /** An account was deleted: every binding that points at it on [side] goes with it. */
+    fun revokeBindingsForAccount(side: ProfileBindingSide, accountKeyIndex: Int): Int = synchronized(lock) {
+        val doomed = bindings.values.filter {
+            when (side) {
+                ProfileBindingSide.PHONE -> it.phoneAccountKeyIndex == accountKeyIndex
+                ProfileBindingSide.TV -> it.tvAccountKeyIndex == accountKeyIndex
+            }
+        }.map { it.peerId }
+        doomed.count { deleteLocked(it) }
+    }
+
     private fun deleteLocked(authenticatedPeerId: String): Boolean {
         if (!ProfileBindingBounds.isValidText(authenticatedPeerId, ProfileBindingBounds.MAX_PEER_ID_BYTES)) {
             return false

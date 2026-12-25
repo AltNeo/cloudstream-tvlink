@@ -520,7 +520,7 @@ class ProgressSyncManagerTest {
         rig2.portB.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 1_000L, false)
         rig2.managerBRef.currentState() // state exists (it is created when the peer is approved)
         rig2.portB.resumes.clear() // upstream drops the whole folder, then the hook runs
-        rig2.managerBRef.onLocalAllResumeRemoved(5_000L)
+        rig2.managerBRef.onLocalAllResumeRemovedForTest(5_000L)
         rig2.portA.seed()
         rig2.managerARef.onLocalResumeWriteForTest(-202, -1001, 2, 1, 1_000L)
         rig2.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 1_000L, false)
@@ -585,10 +585,10 @@ class ProgressSyncManagerTest {
     fun hooks_do_nothing_until_a_peer_is_approved_and_a_throwing_listener_never_escapes() {
         val calls = java.util.concurrent.atomic.AtomicInteger()
         val throwing = object : ProgressHookListener {
-            override fun onLocalPosWrite(episodeId: Int, positionMs: Long, durationMs: Long, nowMs: Long) { calls.incrementAndGet(); error("boom") }
-            override fun onLocalResumeWrite(parentId: Int, episodeId: Int?, episode: Int?, season: Int?, updateTime: Long?, nowMs: Long) { calls.incrementAndGet(); error("boom") }
-            override fun onLocalResumeRemoved(parentId: Int, finishedByPlayer: Boolean, nowMs: Long) { calls.incrementAndGet(); error("boom") }
-            override fun onLocalAllResumeRemoved(nowMs: Long) { calls.incrementAndGet(); error("boom") }
+            override fun onLocalPosWrite(episodeId: Int, positionMs: Long, durationMs: Long, nowMs: Long, accountKey: String?) { calls.incrementAndGet(); error("boom") }
+            override fun onLocalResumeWrite(parentId: Int, episodeId: Int?, episode: Int?, season: Int?, updateTime: Long?, nowMs: Long, accountKey: String?) { calls.incrementAndGet(); error("boom") }
+            override fun onLocalResumeRemoved(parentId: Int, finishedByPlayer: Boolean, nowMs: Long, accountKey: String?) { calls.incrementAndGet(); error("boom") }
+            override fun onLocalAllResumeRemoved(nowMs: Long, accountKey: String?) { calls.incrementAndGet(); error("boom") }
         }
         try {
             TvLinkProgressHooks.clear()
@@ -738,7 +738,7 @@ class ProgressSyncManagerTest {
     }
 
     @Test
-    fun a_restored_cloudstream_backup_rebuilds_sync_state_as_undated_and_keeps_the_old_state_as_backup() {
+    fun a_small_upstream_drift_is_reconciled_per_key_and_the_changed_position_becomes_undated() {
         val rig = Rig()
         rig.portA.seed()
         rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 2, 1, 2_000L)
@@ -761,7 +761,7 @@ class ProgressSyncManagerTest {
         val state = restarted.currentState()!!
         assertTrue("positions rebuilt undated", state.positions.values.none { it.dated })
         assertEquals(250_000L, state.positions.values.single().positionMs)
-        assertEquals("old state kept as a backup", backupsBefore + 1, rig.persistA.backupCount("profile"))
+        assertEquals("small drift is reconciled per key, nothing wiped", backupsBefore, rig.persistA.backupCount("profile"))
     }
 
     @Test
@@ -814,5 +814,172 @@ class ProgressSyncManagerTest {
         val withCard = restart().currentState()!!
         assertTrue(!withCard.manualRemoved.containsKey(removedKey))
         assertNotNull(withCard.cards[removedKey])
+    }
+
+    // ================= fix pass 3 =================
+
+    private fun restart(rig: Rig, tag: String = "r") = TvLinkProgressSyncManager(
+        port = rig.portA, persistence = rig.persistA, transport = rig.link.transportFor({ rig.managerBRef }),
+        authorizePeer = { _, _ -> true }, clock = { rig.now },
+        actor = ManualExec("$tag-actor"), lane = ManualExec("$tag-lane"),
+    )
+
+    private fun cardWire(parent: Int, episodeId: Int, ep: Int, timeMs: Long, finished: Boolean = false) =
+        com.lagradost.cloudstream3.lanlink.wire.ProgressCardWire(
+            apiName = "P", url = "https://media.example/show?opaque=1", dubKey = null, parentId = parent,
+            episodeId = if (finished) null else episodeId, episode = if (finished) null else ep,
+            season = if (finished) null else 1, timeMs = timeMs, finishedRemoved = finished,
+            meta = com.lagradost.cloudstream3.lanlink.wire.ProgressCardMetaWire(
+                com.lagradost.cloudstream3.lanlink.wire.WireMediaType.TvSeries, "Placeholder Show", null, 100L,
+            ),
+        )
+
+    @Test
+    fun b1_a_kill_inside_the_debounce_keeps_every_other_date_and_only_the_changed_key_turns_undated() {
+        val rig = Rig()
+        rig.portA.seed()
+        rig.portA.seed(parentId = -303, url = "https://media.example/other")
+        rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 1, 1, 1_000L)
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 1, 1, 1_000L, false)
+        rig.managerARef.onLocalResumeWriteForTest(-303, -3001, 1, 1, 1_100L)
+        rig.portA.resumes[-303] = ProgressStoredResume(-303, -3001, 1, 1, 1_100L, false)
+        rig.managerARef.onLocalPosWriteForTest(-1001, 20_000L, 300_000L, 1_200L)
+        rig.managerARef.onLocalPosWriteForTest(-3001, 44_000L, 300_000L, 1_300L)
+        rig.portA.positions[-1001] = ProgressStoredPosition(20_000L, 300_000L)
+        rig.portA.positions[-3001] = ProgressStoredPosition(44_000L, 300_000L)
+        rig.connect(); rig.link.pump() // everything persisted with dates
+        // The user keeps watching; upstream moves on every tick but the 2 s debounce has not written yet.
+        rig.portA.positions[-1001] = ProgressStoredPosition(90_000L, 300_000L)
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 1, 1, 5_000L, false)
+        rig.managerARef.onLocalPosWriteForTest(-1001, 90_000L, 300_000L, 5_000L)
+        rig.actorA.drain(advanceMs = 0L) // state moved in memory, disk not yet: process dies here
+        val reborn = restart(rig)
+        val state = reborn.currentState()!!
+        val other = state.positions.values.single { it.positionMs == 44_000L }
+        assertTrue("an untouched key keeps its date", other.dated && other.timeMs == 1_300L)
+        val moved = state.positions.values.single { it.positionMs == 90_000L }
+        assertFalse("only the key that really differs turns undated", moved.dated)
+        assertEquals("nothing wiped, no rebuild backup", 0, rig.persistA.backupCount("profile") - 0)
+    }
+
+    @Test
+    fun b1_a_hand_removal_is_on_disk_before_the_debounce_so_a_kill_cannot_bring_the_card_back() {
+        val rig = Rig()
+        rig.portA.seed()
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 2_000L, false)
+        rig.managerARef.currentState() // state exists
+        val savesBefore = rig.persistA.saves
+        rig.portA.resumes.remove(-202)
+        rig.managerARef.onLocalResumeRemovedForTest(-202, finishedByPlayer = false, nowMs = 5_000L)
+        rig.actorA.drain(advanceMs = 0L)
+        assertTrue("persisted immediately", rig.persistA.saves > savesBefore)
+        val reborn = restart(rig)
+        val key = progressCardKey("P", "https://media.example/show?opaque=1")
+        assertTrue("tombstone survived the kill", reborn.currentState()!!.manualRemoved.containsKey(key))
+    }
+
+    @Test
+    fun b1_a_mass_difference_is_a_real_restore_and_rebuilds_undated_with_a_backup() {
+        val rig = Rig()
+        for (i in 0 until 12) {
+            rig.portA.seed(parentId = 100 + i, url = "https://media.example/s$i")
+            rig.portA.resumes[100 + i] = ProgressStoredResume(100 + i, 200 + i, 1, 1, 1_000L + i, false)
+            rig.portA.positions[200 + i] = ProgressStoredPosition(10_000L + i, 300_000L)
+        }
+        rig.managerARef.currentState()
+        rig.managerARef.onLocalPosWriteForTest(200, 20_000L, 300_000L, 3_000L)
+        rig.portA.positions[200] = ProgressStoredPosition(20_000L, 300_000L)
+        rig.link.pump()
+        val backups = rig.persistA.backupCount("profile")
+        for (i in 0 until 12) {
+            rig.portA.resumes[100 + i] = ProgressStoredResume(100 + i, 200 + i, 1, 1, 50L + i, false)
+            rig.portA.positions[200 + i] = ProgressStoredPosition(250_000L + i, 300_000L)
+        }
+        val state = restart(rig).currentState()!!
+        assertTrue("everything undated after a real restore", state.positions.values.none { it.dated })
+        assertEquals(backups + 1, rig.persistA.backupCount("profile"))
+    }
+
+    @Test
+    fun b2_events_of_another_account_are_dropped_and_the_old_accounts_unsaved_state_is_flushed_first() {
+        val rig = Rig()
+        rig.portA.seed()
+        rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 1, 1, 1_000L, accountKey = "profile")
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 1, 1, 1_000L, false)
+        rig.managerARef.onLocalPosWriteForTest(-1001, 33_000L, 300_000L, 1_100L, accountKey = "profile")
+        rig.actorA.drain(advanceMs = 0L) // dated state in memory, debounced save pending
+        assertNull("not on disk yet", rig.persistA.load("profile")?.state?.positions?.values?.singleOrNull { it.dated })
+        rig.profile = "other" // account switched with the save still pending
+        rig.managerARef.onLocalPosWriteForTest(-1001, 77_000L, 300_000L, 1_200L, accountKey = "profile") // queued late
+        rig.managerARef.onLocalPosWriteForTest(-5001, 12_000L, 300_000L, 1_300L, accountKey = "other")
+        rig.actorA.drain(advanceMs = 0L)
+        val saved = rig.persistA.load("profile")!!
+        assertEquals("old account flushed under its own key", 33_000L, saved.state.positions.values.single { it.dated }.positionMs)
+        val otherState = rig.managerARef.currentState()!!
+        assertTrue("the late event of the old account never lands in the new one", otherState.positions.values.none { it.positionMs == 77_000L })
+        assertTrue(rig.portA.positions[-1001]?.positionMs != 77_000L)
+    }
+
+    @Test
+    fun a_queued_finish_is_applied_as_a_finish_even_when_an_apply_runs_first() {
+        val rig = Rig()
+        rig.portA.seed(); rig.portB.seed()
+        rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 2, 1, 1_000L)
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 1_000L, false)
+        rig.managerBRef.onLocalResumeWriteForTest(-202, -1001, 2, 1, 900L)
+        rig.portB.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 900L, false)
+        rig.connect()
+        // An entry page for the same card is already queued on A when the player finishes the show.
+        val entry = com.lagradost.cloudstream3.lanlink.wire.ProgressEntryPage("fin", 0, false, cards = listOf(cardWire(-202, -1001, 2, 1_500L)))
+        rig.managerARef.onProgressPayload("peer", "tok", 1L, entry)
+        rig.portA.resumes.remove(-202)
+        rig.managerARef.onLocalResumeRemovedForTest(-202, finishedByPlayer = true, nowMs = 9_000L)
+        rig.link.pump()
+        assertTrue("finish is not a local tombstone", rig.managerARef.currentState()!!.manualRemoved.isEmpty())
+        assertNull("the finish synced to the other device", rig.portB.resumes[-202])
+    }
+
+    @Test
+    fun a_deleted_account_loses_its_state_and_backups() {
+        val rig = Rig()
+        rig.portA.seed()
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 2_000L, false)
+        rig.managerARef.currentState()
+        rig.connect(); rig.link.pump()
+        assertNotNull(rig.persistA.load("profile"))
+        assertNotNull(rig.persistA.firstBackup("profile"))
+        rig.managerARef.onAccountDeleted("profile")
+        rig.actorA.drain()
+        assertNull(rig.persistA.load("profile"))
+        assertNull(rig.persistA.firstBackup("profile"))
+        assertEquals(0, rig.persistA.backupCount("profile"))
+    }
+
+    @Test
+    fun failed_sends_are_retried_three_times_five_seconds_apart_then_the_next_trigger_restarts_the_round() {
+        val rig = Rig()
+        rig.portA.seed()
+        rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 2, 1, 2_000L)
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 2_000L, false)
+        rig.managerA = rig.managerARef; rig.managerB = rig.managerBRef
+        rig.link.failAll = true
+        rig.managerARef.onProgressSessionOpened("peer", "tok", 1L)
+        repeat(4) { rig.actorA.drain(advanceMs = 5_000L); rig.laneA.drain(); rig.actorA.drain() }
+        assertEquals("three tries then it stops", 0, rig.actorA.pendingTimers())
+        rig.link.failAll = false
+        rig.managerARef.onLocalPosWriteForTest(-1001, 40_000L, 300_000L, 3_000L)
+        rig.actorA.drain(advanceMs = 2_000L); rig.laneA.drain()
+        assertTrue("next trigger restarts the round", rig.link.sentSummaryPages > 0)
+    }
+
+    @Test
+    fun never_paired_player_events_scan_and_write_nothing() {
+        TvLinkProgressHooks.clear()
+        val rig = Rig()
+        rig.managerARef.onPlayerActive(-1001)
+        rig.managerARef.onPlayerClosed()
+        rig.actorA.drain(advanceMs = 10_000L)
+        assertNull(rig.persistA.load("profile"))
+        assertEquals(0, rig.persistA.saves)
     }
 }

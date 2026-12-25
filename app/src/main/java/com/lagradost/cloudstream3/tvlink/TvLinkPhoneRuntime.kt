@@ -1059,13 +1059,8 @@ internal class TvLinkPhoneRuntime(
 
     private fun onSessionEnded(session: LiveSession) {
         var restart = false
-        var ended = false
-        val endedPeer = session.peerId
-        val endedToken = session.sessionToken
-        val endedGeneration = session.sessionGeneration
         synchronized(lock) {
             if (closed || liveSession !== session) return
-            ended = true
             liveSession = null
             publishTargetLocked(null)
             val peerId = targetPeerId
@@ -1079,12 +1074,6 @@ internal class TvLinkPhoneRuntime(
                 mutablePhoneState.value = TvLinkPhoneState(TvLinkPhoneStatus.UNAVAILABLE, null, null)
             }
             restart = active && peerId != null && state.peer(peerId) != null
-        }
-        if (ended) {
-            try {
-                progressSyncHook?.onProgressSessionClosed(endedPeer, endedToken, endedGeneration)
-            } catch (_: Throwable) {
-            }
         }
         if (restart) startForegroundLoopIfNeeded()
     }
@@ -1441,6 +1430,11 @@ internal class TvLinkPhoneRuntime(
 
         private fun closeResources() {
             if (!resourcesClosed.compareAndSet(false, true)) return
+            // Every way a phone-side session ends (background, replace, forget, link loss) lands here once.
+            try {
+                progressSyncHook?.onProgressSessionClosed(peerId, sessionToken, sessionGeneration)
+            } catch (_: Throwable) {
+            }
             keepAlive?.close()
             closeQuietly(socket)
             synchronized(transportLock) { closeQuietly(transport) }

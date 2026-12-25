@@ -71,6 +71,7 @@ class AccountViewModel : ViewModel() {
         context: Context
     ) {
         removeKeys(account.keyIndex.toString())
+        com.lagradost.cloudstream3.tvlink.TvLink.onAccountDeleted(account.keyIndex)
 
         val currentAccounts = getAccounts(context).toMutableList()
 

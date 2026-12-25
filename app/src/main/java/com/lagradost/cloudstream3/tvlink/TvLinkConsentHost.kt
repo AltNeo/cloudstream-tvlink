@@ -334,14 +334,17 @@ internal class TvLinkReceiverSessionPort(
         } catch (error: Throwable) {
             TvLinkFailureLog.log("player-session-open", error)
         }
-        try {
-            progressSyncHook?.onProgressSessionOpened(
-                session.authenticatedPeerId, session.sessionToken, session.sessionGeneration,
-            )
-        } catch (error: Throwable) {
-            TvLinkFailureLog.log("progress-session-open", error)
+        submit {
+            refreshContext(session); publishProjection()
+            // Only now is the session registered, so the first summary can actually go out.
+            try {
+                progressSyncHook?.onProgressSessionOpened(
+                    session.authenticatedPeerId, session.sessionToken, session.sessionGeneration,
+                )
+            } catch (error: Throwable) {
+                TvLinkFailureLog.log("progress-session-open", error)
+            }
         }
-        submit { refreshContext(session); publishProjection() }
     }
 
     override fun onSessionClosed(session: ReceiverSessionTransport) {

@@ -55,7 +55,6 @@ internal class TvLinkProgressSyncManager(
         val profileKey: String,
         var offsetMs: Long? = null,
         var activated: Boolean = false,
-        var retried: Boolean = false,
         /** Changes announced per sync round (summary page request count), for the per-merge backup. */
         val announced: HashMap<String, Int> = HashMap(),
         val backedRounds: HashSet<String> = HashSet(),
@@ -65,14 +64,16 @@ internal class TvLinkProgressSyncManager(
 
     private data class CardApply(val data: PersistedProgress, val outcome: ApplyOutcome)
     private data class PositionApply(val data: PersistedProgress, val outcome: ApplyOutcome)
-    private class PosEvent(val positionMs: Long, val durationMs: Long, val atMs: Long)
+    private class PosEvent(val positionMs: Long, val durationMs: Long, val atMs: Long, val account: String?)
+    private class RemovalEvent(val finished: Boolean, val atMs: Long, val account: String?)
 
     // ---- everything below is touched only on [actor] (hence no locks) ----
     private var data: PersistedProgress? = null
     private var loadedProfileKey: String? = null
     private val sessions = LinkedHashMap<String, SyncSession>()
     private var activeRawEpisodeId: Int? = null
-    private var playerAttached = false
+    @Volatile private var playerAttached = false
+    @Volatile private var attachedEpisodeHint: Int? = null
     private var persistPending = false
     private var summaryPending = false
     private var flushTimer: ProgressTimer? = null
@@ -81,6 +82,12 @@ internal class TvLinkProgressSyncManager(
 
     /** Coalesced per-episode position saves from the hooks: the only thing hooks share with the actor. */
     private val latestPos = ConcurrentHashMap<Int, PosEvent>()
+
+    /** Removals the hooks reported but the actor has not processed yet (finish vs hand removal is decided here). */
+    private val pendingRemovals = ConcurrentHashMap<Int, RemovalEvent>()
+
+    /** True when [account] (captured on the caller) is the account the actor is working on now. */
+    private fun mine(account: String?): Boolean = account == null || account == port.currentProfileKey()
 
     // ---- test/diagnostic accessors (no keys/titles) ----
     internal fun currentState(): ProgressSyncState? = actor.call { ensureDataLocked()?.state }
@@ -105,8 +112,20 @@ internal class TvLinkProgressSyncManager(
         return ids.size.toString() + "-" + sb.toString().hashCode().toString(16)
     }
 
+    /** Writes the previous account's unsaved state under ITS key before anything else is loaded. */
+    private fun flushOldAccountLocked() {
+        val old = data
+        val oldKey = loadedProfileKey
+        if (old != null && oldKey != null && persistPending) persistence.save(oldKey, old)
+        persistPending = false
+        summaryPending = false
+        flushTimer?.cancel(); flushTimer = null
+        homeTimer?.cancel(); homeTimer = null
+    }
+
     private fun ensureDataLocked(): PersistedProgress? {
         val key = port.currentProfileKey() ?: run {
+            flushOldAccountLocked()
             sessions.clear()
             activeRawEpisodeId = null
             playerAttached = false
@@ -116,40 +135,25 @@ internal class TvLinkProgressSyncManager(
         }
         if (loadedProfileKey == key && data != null) return data
         if (loadedProfileKey != null && loadedProfileKey != key) {
+            flushOldAccountLocked()
             sessions.clear()
             activeRawEpisodeId = null
         }
         val loaded = persistence.load(key)
         val fingerprint = fingerprintNow()
-        val resolved = if (loaded != null && loaded.fingerprint == fingerprint) {
-            val cleared = loaded.state.clearActive()
-            if (cleared != loaded.state) {
-                val clearedData = loaded.copy(state = cleared)
-                syncUpstreamDiffLocked(loaded, clearedData)
-                clearedData
-            } else {
-                loaded
+        val resolved = when {
+            loaded == null -> initializeFromUpstreamLocked().copy(fingerprint = fingerprint)
+            loaded.fingerprint == fingerprint -> {
+                val cleared = loaded.state.clearActive()
+                if (cleared != loaded.state) {
+                    val clearedData = loaded.copy(state = cleared)
+                    syncUpstreamDiffLocked(loaded, clearedData)
+                    clearedData
+                } else {
+                    loaded
+                }
             }
-        } else {
-            if (loaded != null) {
-                // Restore / account change: keep the old state as a backup, rebuild as undated so nothing
-                // previously synced can overwrite what upstream holds now.
-                persistence.saveBackup(key, loaded)
-                log("progress sync rebuild reason=upstream-changed cards=${loaded.state.cards.size}")
-            }
-            val rebuilt = initializeFromUpstreamLocked()
-            if (loaded == null) {
-                rebuilt.copy(fingerprint = fingerprint)
-            } else {
-                // Hand-removal tombstones survive a rebuild unless the restored data itself holds the card.
-                val keepCards = loaded.state.manualRemoved.filterKeys { it !in rebuilt.state.cards }
-                val keepRaw = loaded.rawManualRemoved.filterKeys { it !in rebuilt.rawParents }
-                rebuilt.copy(
-                    state = rebuilt.state.copy(manualRemoved = rebuilt.state.manualRemoved + keepCards),
-                    rawManualRemoved = rebuilt.rawManualRemoved + keepRaw,
-                    fingerprint = fingerprint,
-                )
-            }
+            else -> reconcileLoadedLocked(key, loaded, fingerprint)
         }
         data = resolved
         loadedProfileKey = key
@@ -157,12 +161,75 @@ internal class TvLinkProgressSyncManager(
         return resolved
     }
 
+    /**
+     * The saved state no longer matches upstream (a kill within the debounce, or a CloudStream restore).
+     * Per key: equal stays dated, different becomes undated, a card that is gone is dropped but tombstones stay.
+     * If most keys differ at once it was a real restore: rebuild undated so nothing old can overwrite it.
+     */
+    private fun reconcileLoadedLocked(key: String, loaded: PersistedProgress, fingerprint: String): PersistedProgress {
+        var cur = loaded.copy(state = loaded.state.clearActive())
+        if (cur.state != loaded.state) syncUpstreamDiffLocked(loaded, cur)
+        val upstreamIds = try { port.readResumeIds() } catch (_: Throwable) { emptyList() }
+        var differing = 0
+        for ((epKey, info) in cur.episodeInfos) {
+            val id = info.episodeId ?: continue
+            val up = try { port.readPosition(id) } catch (_: Throwable) { null } ?: continue
+            val rec = cur.state.positions[epKey]
+            if (rec == null || rec.positionMs != up.positionMs || rec.durationMs != up.durationMs) differing++
+        }
+        val cardByParent = cur.rawParents
+        for (id in upstreamIds) {
+            val r = try { port.readResume(id) } catch (_: Throwable) { null } ?: continue
+            val card = cardByParent[id]?.let { cur.state.cards[it] }
+            if (card == null || card.timeMs != r.updateTime) differing++
+        }
+        for ((cardKey, card) in cur.state.cards) {
+            if (card.finishedRemoved) continue
+            val parent = cur.rawParents.entries.firstOrNull { it.value == cardKey }?.key
+            if (parent == null || parent !in upstreamIds) differing++
+        }
+        val known = cur.state.cards.size + cur.state.positions.size
+        if (differing > maxOf(10, known / 2)) {
+            persistence.saveBackup(key, loaded)
+            log("progress sync rebuild reason=upstream-restored differing=$differing")
+            val rebuilt = initializeFromUpstreamLocked()
+            val keepCards = loaded.state.manualRemoved.filterKeys { it !in rebuilt.state.cards }
+            val keepRaw = loaded.rawManualRemoved.filterKeys { it !in rebuilt.rawParents }
+            return rebuilt.copy(
+                state = rebuilt.state.copy(manualRemoved = rebuilt.state.manualRemoved + keepCards),
+                rawManualRemoved = rebuilt.rawManualRemoved + keepRaw,
+                fingerprint = fingerprint,
+            )
+        }
+        // Small drift: ingest per key, keep everything else (dates, tombstones) exactly as saved.
+        val epKeys = cur.episodeInfos.keys.toList()
+        cur = reconcileKeysLocked(cur, epKeys, emptyList())
+        val now = clock()
+        for (id in upstreamIds) {
+            val r = try { port.readResume(id) } catch (_: Throwable) { null } ?: continue
+            val card = cur.rawParents[id]?.let { cur.state.cards[it] }
+            if (card == null || card.timeMs != r.updateTime) {
+                resumeWriteLocked(cur, id, r.episodeId, r.episode, r.season, r.updateTime, now)?.let { cur = it }
+            }
+        }
+        val dropped = cur.state.cards.filter { (cardKey, card) ->
+            !card.finishedRemoved &&
+                cur.rawParents.entries.none { it.value == cardKey && it.key in upstreamIds }
+        }.keys
+        if (dropped.isNotEmpty()) cur = cur.copy(state = cur.state.copy(cards = cur.state.cards - dropped))
+        return cur.copy(fingerprint = fingerprint)
+    }
+
+    /** Fingerprint only describes the account the port is on right now. */
+    private fun stamped(key: String, value: PersistedProgress): PersistedProgress =
+        if (port.currentProfileKey() == key) value.copy(fingerprint = fingerprintNow()) else value
+
     /** Stores [updated] as the live state; disk write is debounced unless [now]. */
     private fun persistLocked(updated: PersistedProgress, now: Boolean = false) {
         val key = loadedProfileKey ?: return
         data = updated
         if (now) {
-            persistence.save(key, updated.copy(fingerprint = fingerprintNow()))
+            persistence.save(key, stamped(key, updated))
             persistPending = false
         } else {
             persistPending = true
@@ -183,7 +250,7 @@ internal class TvLinkProgressSyncManager(
         val key = loadedProfileKey ?: return
         if (persistPending) {
             persistPending = false
-            persistence.save(key, current.copy(fingerprint = fingerprintNow()))
+            persistence.save(key, stamped(key, current))
         }
         if (summaryPending) {
             summaryPending = false
@@ -344,14 +411,15 @@ internal class TvLinkProgressSyncManager(
 
     // ---- local hooks: callers only enqueue primitives; all work runs on the actor ----
 
-    override fun onLocalPosWrite(episodeId: Int, positionMs: Long, durationMs: Long, nowMs: Long) {
+    override fun onLocalPosWrite(episodeId: Int, positionMs: Long, durationMs: Long, nowMs: Long, accountKey: String?) {
         if (durationMs < 30_000L) return
-        val previous = latestPos.put(episodeId, PosEvent(positionMs, durationMs, nowMs))
+        val previous = latestPos.put(episodeId, PosEvent(positionMs, durationMs, nowMs, accountKey))
         if (previous == null) actor.execute { drainPosLocked(episodeId) }
     }
 
     private fun drainPosLocked(episodeId: Int) {
         val event = latestPos.remove(episodeId) ?: return
+        if (!mine(event.account)) return // saved under another account: never lands in this one
         val current = ensureDataLocked() ?: return
         persistLocked(posWriteLocked(current, episodeId, event))
         summaryDirtyLocked()
@@ -389,8 +457,10 @@ internal class TvLinkProgressSyncManager(
         season: Int?,
         updateTime: Long?,
         nowMs: Long,
+        accountKey: String?,
     ) {
         actor.execute {
+            if (!mine(accountKey)) return@execute
             val current = ensureDataLocked() ?: return@execute
             val updated = resumeWriteLocked(current, parentId, episodeId, episode, season, updateTime, nowMs)
                 ?: return@execute
@@ -512,12 +582,21 @@ internal class TvLinkProgressSyncManager(
         return data.copy(state = data.state.setActive(cardKey, epKey))
     }
 
-    override fun onLocalResumeRemoved(parentId: Int, finishedByPlayer: Boolean, nowMs: Long) {
+    override fun onLocalResumeRemoved(parentId: Int, finishedByPlayer: Boolean, nowMs: Long, accountKey: String?) {
+        pendingRemovals[parentId] = RemovalEvent(finishedByPlayer, nowMs, accountKey)
         actor.execute {
-            val current = ensureDataLocked() ?: return@execute
-            persistLocked(resumeRemovedLocked(current, parentId, finishedByPlayer, nowMs) ?: return@execute)
-            summaryDirtyLocked()
+            // Reconcile may already have consumed this event (it applies it the way the hook said).
+            val event = pendingRemovals.remove(parentId) ?: return@execute
+            applyRemovalLocked(parentId, event)
         }
+    }
+
+    private fun applyRemovalLocked(parentId: Int, event: RemovalEvent) {
+        if (!mine(event.account)) return
+        val current = ensureDataLocked() ?: return
+        val updated = resumeRemovedLocked(current, parentId, event.finished, event.atMs) ?: return
+        persistLocked(updated, now = true) // a removal must survive a kill right after it
+        summaryDirtyLocked()
     }
 
     private fun resumeRemovedLocked(
@@ -552,8 +631,9 @@ internal class TvLinkProgressSyncManager(
         )
     }
 
-    override fun onLocalAllResumeRemoved(nowMs: Long) {
+    override fun onLocalAllResumeRemoved(nowMs: Long, accountKey: String?) {
         actor.execute {
+            if (!mine(accountKey)) return@execute
             val current = ensureDataLocked() ?: return@execute
             // Upstream already dropped the folder: the ids we know of are the ones that mattered.
             val keys = (current.rawParents.values + current.state.cards.keys).distinct()
@@ -565,6 +645,7 @@ internal class TvLinkProgressSyncManager(
                     state = current.state.localManualRemoveAll(keys, at),
                     rawManualRemoved = rawTombstones,
                 ),
+                now = true,
             )
             summaryDirtyLocked()
         }
@@ -574,6 +655,11 @@ internal class TvLinkProgressSyncManager(
 
     /** A player attached. [episodeId] may be null/0 (unknown): the id then comes from the save hook. */
     fun onPlayerActive(episodeId: Int?) {
+        if (!TvLinkProgressHooks.active) { // never paired: no state scan, no actor
+            playerAttached = true
+            attachedEpisodeHint = episodeId
+            return
+        }
         actor.execute {
             playerAttached = true
             val id = episodeId ?: 0
@@ -585,6 +671,11 @@ internal class TvLinkProgressSyncManager(
     }
 
     fun onPlayerClosed() {
+        if (!TvLinkProgressHooks.active) {
+            playerAttached = false
+            attachedEpisodeHint = null
+            return
+        }
         actor.execute {
             playerAttached = false
             activeRawEpisodeId = null
@@ -628,8 +719,12 @@ internal class TvLinkProgressSyncManager(
             val profile = port.currentProfileKey() ?: return@execute
             if (!authorizePeer(peerId, profile)) return@execute
             TvLinkProgressHooks.active = true // from now on local saves are tracked
-            ensureDataLocked() ?: return@execute
+            val opened = ensureDataLocked() ?: return@execute
             val key = loadedProfileKey ?: return@execute
+            attachedEpisodeHint?.takeIf { playerAttached && it != 0 }?.let { id ->
+                activeRawEpisodeId = id
+                opened.rawEpisodes[id]?.let { persistLocked(markActiveLocked(opened, id, it)) }
+            }
             val session = SyncSession(peerId, token, generation, key)
             sessions[sessionKey(peerId, token, generation)] = session
             activateIfEnabledLocked(session)
@@ -647,15 +742,26 @@ internal class TvLinkProgressSyncManager(
         sendSummaryLocked(session, backed)
     }
 
-    /** A summary did not go out: forget the activation so the next trigger (or one retry) resends. */
-    private fun onSendFailedLocked(session: SyncSession) {
-        if (sessions[sessionKey(session.peerId, session.token, session.generation)] !== session) return
-        session.activated = false
-        if (session.retried) return
-        session.retried = true
-        actor.schedule(retryMs) {
-            if (sessions[sessionKey(session.peerId, session.token, session.generation)] === session) {
-                activateIfEnabledLocked(session)
+    private fun alive(session: SyncSession): Boolean =
+        sessions[sessionKey(session.peerId, session.token, session.generation)] === session
+
+    /**
+     * Sends [send] on the socket lane. A failed send is retried (same frames: every page is safe to apply
+     * twice) up to 3 tries, [retryMs] apart; after that the session is un-activated so the next trigger
+     * restarts the round with a fresh summary.
+     */
+    private fun laneSend(session: SyncSession, attempt: Int = 0, send: () -> Boolean) {
+        lane.execute {
+            val ok = try { send() } catch (_: Throwable) { false }
+            actor.execute {
+                if (ok) return@execute
+                if (!alive(session)) return@execute
+                if (attempt >= 2) {
+                    session.activated = false
+                    log("progress sync send failed attempts=3")
+                    return@execute
+                }
+                actor.schedule(retryMs) { if (alive(session)) laneSend(session, attempt + 1, send) }
             }
         }
     }
@@ -740,19 +846,19 @@ internal class TvLinkProgressSyncManager(
         }
     }
 
-    /** Builds on the actor, sends on the socket lane. A failed send un-activates the session. */
+    /** Builds on the actor, sends on the socket lane. */
     private fun sendSummaryLocked(session: SyncSession, current: PersistedProgress) {
         val snapshot = snapshot(current)
         val items = ProgressSync.summary(snapshot).map { ProgressSummaryItemWire(it.keyHash, it.timeMs) }
         val pages = ProgressWirePager.summaryPages(newId(), items)
         val sentAt = clock()
-        lane.execute {
+        laneSend(session) {
             // Clock is exchanged before every summary so a mid-session clock jump is re-measured.
             var ok = transport.sendClock(session.peerId, session.token, session.generation, ProgressClock(sentAt))
             for (page in pages) {
                 ok = transport.sendSummaryPage(session.peerId, session.token, session.generation, page) && ok
             }
-            if (!ok) actor.execute { onSendFailedLocked(session) }
+            ok
         }
     }
 
@@ -773,10 +879,12 @@ internal class TvLinkProgressSyncManager(
         session.announced[page.syncId] = (session.announced[page.syncId] ?: 0) + requests.size
         if (session.announced.size > 8) session.announced.remove(session.announced.keys.first())
         val pages = ProgressWirePager.requestPages(page.syncId, requests)
-        lane.execute {
+        laneSend(session) {
+            var ok = true
             for (requestPage in pages) {
-                transport.sendRequestPage(session.peerId, session.token, session.generation, requestPage)
+                ok = transport.sendRequestPage(session.peerId, session.token, session.generation, requestPage) && ok
             }
+            ok
         }
     }
 
@@ -799,10 +907,12 @@ internal class TvLinkProgressSyncManager(
         if (skipped > 0) log("progress sync skipped=$skipped reason=unsendable")
         if (cards.isEmpty() && positions.isEmpty()) return
         val pages = ProgressWirePager.entryPages(page.syncId, cards, positions)
-        lane.execute {
+        laneSend(session) {
+            var ok = true
             for (entryPage in pages) {
-                transport.sendEntryPage(session.peerId, session.token, session.generation, entryPage)
+                ok = transport.sendEntryPage(session.peerId, session.token, session.generation, entryPage) && ok
             }
+            ok
         }
     }
 
@@ -882,14 +992,19 @@ internal class TvLinkProgressSyncManager(
         val now = clock()
         for (epKey in epKeys) {
             val id = cur.episodeInfos[epKey]?.episodeId ?: continue
-            latestPos.remove(id)?.let { cur = posWriteLocked(cur, id, it) }
+            latestPos.remove(id)?.let { if (mine(it.account)) cur = posWriteLocked(cur, id, it) }
             val up = try { port.readPosition(id) } catch (_: Throwable) { null } ?: continue
             val rec = cur.state.positions[epKey]
             if (rec == null || rec.positionMs != up.positionMs || rec.durationMs != up.durationMs) {
                 // Unknown origin: undated, so it can never beat a dated value but is never lost to a nearer one.
+                // The record is REPLACED (an old dated value must not outrank what upstream holds now).
                 cur = cur.copy(
-                    state = cur.state.localPosition(
-                        epKey, up.positionMs.coerceAtLeast(0L), up.durationMs.coerceAtLeast(0L), 0L, dated = false,
+                    state = cur.state.copy(
+                        positions = cur.state.positions + (
+                            epKey to PositionRecord(
+                                epKey, up.positionMs.coerceAtLeast(0L), up.durationMs.coerceAtLeast(0L), 0L, dated = false,
+                            )
+                        ),
                     ),
                 )
             }
@@ -901,7 +1016,11 @@ internal class TvLinkProgressSyncManager(
             val resume = try { port.readResume(parentId) } catch (_: Throwable) { null }
             val card = cur.state.cards[cardKey]
             if (resume == null) {
-                if (card != null && !card.finishedRemoved) {
+                val queued = pendingRemovals.remove(parentId)
+                if (queued != null && mine(queued.account)) {
+                    // The hook told us which it was (finished by the player vs removed by hand): believe it.
+                    resumeRemovedLocked(cur, parentId, queued.finished, queued.atMs)?.let { cur = it }
+                } else if (card != null && !card.finishedRemoved) {
                     // Removed by hand and the hook is still queued: honour it before anything is rewritten.
                     cur = cur.copy(
                         state = cur.state.localManualRemove(cardKey, now),
@@ -1384,6 +1503,22 @@ internal class TvLinkProgressSyncManager(
     }
 
 
+    /** The account was deleted: its sync state and backups go with it (it may come back as a new person). */
+    fun onAccountDeleted(accountKey: String) {
+        actor.execute {
+            if (loadedProfileKey == accountKey) {
+                flushTimer?.cancel(); flushTimer = null
+                persistPending = false
+                summaryPending = false
+                data = null
+                loadedProfileKey = null
+                sessions.clear()
+                activeRawEpisodeId = null
+            }
+            persistence.delete(accountKey)
+        }
+    }
+
     // ---- backups / restore ----
 
     /** Puts back the newest backup: sync state AND the real upstream values captured with it. */
@@ -1418,8 +1553,9 @@ internal class TvLinkProgressSyncManager(
     }
 
     // ---- testing helpers ----
-    internal fun onLocalPosWriteForTest(episodeId: Int, positionMs: Long, durationMs: Long, nowMs: Long) =
-        onLocalPosWrite(episodeId, positionMs, durationMs, nowMs)
+    internal fun onLocalPosWriteForTest(
+        episodeId: Int, positionMs: Long, durationMs: Long, nowMs: Long, accountKey: String? = null,
+    ) = onLocalPosWrite(episodeId, positionMs, durationMs, nowMs, accountKey)
 
     internal fun onLocalResumeWriteForTest(
         parentId: Int,
@@ -1427,8 +1563,13 @@ internal class TvLinkProgressSyncManager(
         episode: Int?,
         season: Int?,
         nowMs: Long,
-    ) = onLocalResumeWrite(parentId, episodeId, episode, season, null, nowMs)
+        accountKey: String? = null,
+    ) = onLocalResumeWrite(parentId, episodeId, episode, season, null, nowMs, accountKey)
 
-    internal fun onLocalResumeRemovedForTest(parentId: Int, finishedByPlayer: Boolean, nowMs: Long) =
-        onLocalResumeRemoved(parentId, finishedByPlayer, nowMs)
+    internal fun onLocalResumeRemovedForTest(
+        parentId: Int, finishedByPlayer: Boolean, nowMs: Long, accountKey: String? = null,
+    ) = onLocalResumeRemoved(parentId, finishedByPlayer, nowMs, accountKey)
+
+    internal fun onLocalAllResumeRemovedForTest(nowMs: Long, accountKey: String? = null) =
+        onLocalAllResumeRemoved(nowMs, accountKey)
 }
