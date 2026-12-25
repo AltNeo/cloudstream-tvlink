@@ -111,6 +111,12 @@ internal object AndroidProgressPersistence : ProgressPersistence {
     override fun latestBackup(profileKey: String): PersistedProgress? =
         readBackups("backups_$profileKey").firstOrNull() ?: firstBackup(profileKey)
     override fun backupCount(profileKey: String): Int = readBackups("backups_$profileKey").size
+    override fun hasAnyState(): Boolean = try {
+        prefs()?.all?.keys?.any { it.startsWith("state_") } ?: false
+    } catch (_: Throwable) { false }
+    override fun delete(profileKey: String) {
+        try { prefs()?.edit()?.remove("state_$profileKey")?.apply() } catch (_: Throwable) {}
+    }
 }
 
 internal object TvLinkProgressSettings {
@@ -132,6 +138,10 @@ internal object TvLinkProgressRuntime {
         manager = next
         managerIsTv = isTv
         TvLinkProgressHooks.install(next)
+        // Never-paired users cost nothing: hooks stay off until a peer is approved or state already exists.
+        Thread {
+            try { if (AndroidProgressPersistence.hasAnyState()) TvLinkProgressHooks.active = true } catch (_: Throwable) {}
+        }.also { it.isDaemon = true }.start()
     }
 
     fun current(): TvLinkProgressSyncManager? = manager
@@ -165,4 +175,9 @@ internal fun createProductionProgressManager(
     authorizePeer = authorizePeer,
     isSyncEnabled = { peerId -> TvLinkProgressSettings.isEnabled(peerId) },
     log = { progressLog(it) },
+    refreshHome = {
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            try { com.lagradost.cloudstream3.MainActivity.reloadHomeEvent(true) } catch (_: Throwable) {}
+        }
+    },
 )

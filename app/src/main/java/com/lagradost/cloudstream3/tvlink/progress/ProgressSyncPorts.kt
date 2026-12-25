@@ -110,6 +110,30 @@ internal data class PersistedProgress(
     val rawParents: Map<Int, String> = emptyMap(),
     val pendingPositions: Map<Int, PendingPosition> = emptyMap(),
     val rawManualRemoved: Map<Int, Long> = emptyMap(),
+    /** Upstream resume-id set fingerprint this state was built against (restore/account change detection). */
+    val fingerprint: String = "",
+    /** Backups only: the real upstream values of every key sync could touch (see ProgressUpstreamSnapshot). */
+    val upstream: ProgressUpstreamSnapshot? = null,
+)
+
+@Serializable
+internal data class SnapshotResume(
+    val parentId: Int,
+    val episodeId: Int?,
+    val episode: Int?,
+    val season: Int?,
+    val updateTime: Long,
+    val isFromDownload: Boolean,
+)
+
+@Serializable
+internal data class SnapshotPosition(val episodeId: Int, val positionMs: Long, val durationMs: Long)
+
+/** Real upstream values at backup time, so a restore puts back exactly what the user had. */
+@Serializable
+internal data class ProgressUpstreamSnapshot(
+    val resumes: List<SnapshotResume> = emptyList(),
+    val positions: List<SnapshotPosition> = emptyList(),
 )
 
 internal interface ProgressPersistence {
@@ -120,6 +144,9 @@ internal interface ProgressPersistence {
     fun saveBackup(profileKey: String, value: PersistedProgress)
     fun latestBackup(profileKey: String): PersistedProgress?
     fun backupCount(profileKey: String): Int
+    /** True when any sync state exists for any profile (cheap, used so never-paired users cost nothing). */
+    fun hasAnyState(): Boolean
+    fun delete(profileKey: String)
 }
 
 internal class InMemoryProgressPersistence : ProgressPersistence {
@@ -148,6 +175,45 @@ internal class InMemoryProgressPersistence : ProgressPersistence {
     override fun latestBackup(profileKey: String): PersistedProgress? = backups[profileKey]?.firstOrNull()
 
     override fun backupCount(profileKey: String): Int = backups[profileKey]?.size ?: 0
+    override fun hasAnyState(): Boolean = values.isNotEmpty()
+    override fun delete(profileKey: String) { values.remove(profileKey) }
+}
+
+fun interface ProgressTimer { fun cancel() }
+
+/** A single-threaded lane. The sync actor and the socket lane are two of these. */
+internal interface ProgressExec {
+    fun execute(task: () -> Unit)
+    fun schedule(delayMs: Long, task: () -> Unit): ProgressTimer
+    /** Blocking; diagnostics, restore and tests only. Never call from the main thread in production. */
+    fun <T> call(block: () -> T): T
+    fun onLane(): Boolean
+}
+
+internal class ThreadProgressExec(private val name: String) : ProgressExec {
+    @Volatile private var laneThread: Thread? = null
+    private val pool: java.util.concurrent.ScheduledThreadPoolExecutor by lazy {
+        java.util.concurrent.ScheduledThreadPoolExecutor(1) { r ->
+            Thread(r, name).also { it.isDaemon = true; laneThread = it }
+        }.also { it.removeOnCancelPolicy = true }
+    }
+
+    private fun guarded(task: () -> Unit) = Runnable {
+        try { task() } catch (error: Throwable) {
+            progressLog("progress sync task failed error=${error.javaClass.simpleName}")
+        }
+    }
+
+    override fun execute(task: () -> Unit) { pool.execute(guarded(task)) }
+    override fun schedule(delayMs: Long, task: () -> Unit): ProgressTimer {
+        val future = pool.schedule(guarded(task), delayMs.coerceAtLeast(0L), java.util.concurrent.TimeUnit.MILLISECONDS)
+        return ProgressTimer { future.cancel(false) }
+    }
+    override fun <T> call(block: () -> T): T {
+        if (onLane()) return block()
+        return pool.submit<T> { block() }.get(15, java.util.concurrent.TimeUnit.SECONDS)
+    }
+    override fun onLane(): Boolean = Thread.currentThread() === laneThread
 }
 
 internal interface ProgressSyncTransport {
@@ -183,7 +249,10 @@ internal interface ProgressHookListener {
     fun onLocalAllResumeRemoved(nowMs: Long)
 }
 
-/** One-line upstream hooks call this object; default no-op until TV Link installs a listener. */
+/**
+ * One-line upstream hooks call this object, AFTER upstream's own write. Every entry point is wrapped:
+ * a failure here can never cost the user a local save. Only primitives cross to the sync actor.
+ */
 internal object TvLinkProgressHooks {
     private data class LastPosWrite(
         val episodeId: Int,
@@ -194,6 +263,10 @@ internal object TvLinkProgressHooks {
 
     @Volatile
     var listener: ProgressHookListener? = null
+
+    /** False until a peer with an approved profile binding exists (or sync state already exists). */
+    @Volatile
+    var active: Boolean = false
     private val lastPosWrite = ThreadLocal<LastPosWrite?>()
     private val suppressed = ThreadLocal<Boolean>()
 
@@ -203,6 +276,7 @@ internal object TvLinkProgressHooks {
 
     fun clear() {
         listener = null
+        active = false
         lastPosWrite.remove()
         suppressed.remove()
     }
@@ -219,8 +293,14 @@ internal object TvLinkProgressHooks {
 
     private fun isSuppressed(): Boolean = suppressed.get() == true
 
-    fun onLocalPosWrite(episodeId: Int, positionMs: Long, durationMs: Long) {
-        if (isSuppressed()) return
+    private fun guarded(what: String, block: () -> Unit) {
+        try { block() } catch (error: Throwable) {
+            try { progressLog("progress hook failed op=$what error=${error.javaClass.simpleName}") } catch (_: Throwable) {}
+        }
+    }
+
+    fun onLocalPosWrite(episodeId: Int, positionMs: Long, durationMs: Long) = guarded("pos") {
+        if (!active || isSuppressed()) return@guarded
         val now = System.currentTimeMillis()
         lastPosWrite.set(LastPosWrite(episodeId, positionMs, durationMs, now))
         listener?.onLocalPosWrite(episodeId, positionMs, durationMs, now)
@@ -232,18 +312,19 @@ internal object TvLinkProgressHooks {
         episode: Int?,
         season: Int?,
         updateTime: Long?,
-    ) {
-        if (isSuppressed()) return
+    ) = guarded("resume") {
+        if (!active || isSuppressed()) return@guarded
         lastPosWrite.remove()
         val now = System.currentTimeMillis()
         listener?.onLocalResumeWrite(parentId, episodeId, episode, season, updateTime, now)
     }
 
-    fun onLocalResumeRemoved(parentId: Int) {
-        if (isSuppressed()) return
+    fun onLocalResumeRemoved(parentId: Int) = guarded("remove") {
+        if (!active || isSuppressed()) return@guarded
         val now = System.currentTimeMillis()
         val recent = lastPosWrite.get()
         lastPosWrite.remove()
+        // Finishing = upstream's own save path just dropped the card after a >= 90 % position write.
         val finished = recent != null &&
             recent.durationMs > 0L &&
             recent.positionMs * 100L / recent.durationMs >= 90L &&
@@ -251,8 +332,8 @@ internal object TvLinkProgressHooks {
         listener?.onLocalResumeRemoved(parentId, finished, now)
     }
 
-    fun onLocalAllResumeRemoved() {
-        if (isSuppressed()) return
+    fun onLocalAllResumeRemoved() = guarded("removeAll") {
+        if (!active || isSuppressed()) return@guarded
         listener?.onLocalAllResumeRemoved(System.currentTimeMillis())
     }
 }
