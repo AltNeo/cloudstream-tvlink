@@ -156,6 +156,7 @@ class ProgressSyncManagerTest {
             link.execs = listOf(actorA, laneA, actorB, laneB)
             link.mainThread = Thread.currentThread()
         }
+        val homeRefreshesA = java.util.concurrent.atomic.AtomicInteger()
         val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
         var now = 1_000_000L
         var managerA: TvLinkProgressSyncManager? = null
@@ -170,6 +171,7 @@ class ProgressSyncManagerTest {
                 clock = { now + aSkew },
                 log = { logs += "A:$it" },
                 actor = actorA, lane = laneA,
+                refreshHome = { homeRefreshesA.incrementAndGet() },
             )
         }
         val managerBRef: TvLinkProgressSyncManager by lazy {
@@ -760,5 +762,29 @@ class ProgressSyncManagerTest {
         assertTrue("positions rebuilt undated", state.positions.values.none { it.dated })
         assertEquals(250_000L, state.positions.values.single().positionMs)
         assertEquals("old state kept as a backup", backupsBefore + 1, rig.persistA.backupCount("profile"))
+    }
+
+    @Test
+    fun home_is_refreshed_once_after_an_apply_batch_and_never_while_a_player_is_open() {
+        val rig = Rig()
+        rig.portA.seed(); rig.portB.seed()
+        rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 1, 1, 1_000L)
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 1, 1, 1_000L, false)
+        rig.managerBRef.onLocalResumeWriteForTest(-202, -1001, 1, 1, 900L)
+        rig.portB.resumes[-202] = ProgressStoredResume(-202, -1001, 1, 1, 900L, false)
+        rig.connect()
+        assertEquals("nothing applied that needed a reload yet or at most one", true, rig.homeRefreshesA.get() <= 1)
+        val base = rig.homeRefreshesA.get()
+        // Player open on A: a remote change applies to another title's data but home must wait.
+        rig.managerARef.onPlayerActive(null)
+        rig.managerBRef.onLocalResumeWriteForTest(-202, -1003, 3, 1, 5_000L)
+        rig.portB.resumes[-202] = ProgressStoredResume(-202, -1003, 3, 1, 5_000L, false)
+        rig.managerBRef.onLocalPosWriteForTest(-1003, 70_000L, 300_000L, 5_100L)
+        rig.portB.positions[-1003] = ProgressStoredPosition(70_000L, 300_000L)
+        rig.link.pump()
+        assertEquals("no reload while the player is open", base, rig.homeRefreshesA.get())
+        rig.managerARef.onPlayerClosed()
+        rig.link.pump()
+        assertEquals("exactly one reload after it closed", base + 1, rig.homeRefreshesA.get())
     }
 }
