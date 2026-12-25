@@ -35,26 +35,34 @@ class ProgressSyncManagerRandomizedTest {
         fun written(profileName: String = profile): MutableSet<Int> =
             writtenIdsByProfile.getOrPut(profileName) { HashSet() }
 
-        override fun currentProfileKey(): String = profile
+        private val mainThread: Thread = Thread.currentThread()
+        private fun noMain() {
+            if (Thread.currentThread() === mainThread) throw IllegalStateException("upstream store touched on the main thread")
+        }
+        override fun currentProfileKey(): String { noMain(); return profile }
         override fun hasExtension(apiName: String): Boolean = true
-        override fun readHeader(parentId: Int): ProgressStoredHeader? = data().headers[parentId]
-        override fun readHeaderBackup(parentId: Int): ProgressStoredHeader? = data().backupHeaders[parentId]
+        override fun readHeader(parentId: Int): ProgressStoredHeader? { noMain(); return data().headers[parentId] }
+        override fun readHeaderBackup(parentId: Int): ProgressStoredHeader? { noMain(); return data().backupHeaders[parentId] }
         override fun writeHeader(parentId: Int, header: ProgressStoredHeader) {
+            noMain()
             written() += parentId
             data().headers[parentId] = header
         }
-        override fun readResumeIds(): List<Int> = data().resumes.keys.toList()
-        override fun readResume(parentId: Int): ProgressStoredResume? = data().resumes[parentId]
+        override fun readResumeIds(): List<Int> { noMain(); return data().resumes.keys.toList() }
+        override fun readResume(parentId: Int): ProgressStoredResume? { noMain(); return data().resumes[parentId] }
         override fun writeResume(resume: ProgressStoredResume) {
+            noMain()
             written() += resume.parentId
             data().resumes[resume.parentId] = resume
         }
         override fun removeResume(parentId: Int) {
+            noMain()
             written() += parentId
             data().resumes.remove(parentId)
         }
-        override fun readPosition(episodeId: Int): ProgressStoredPosition? = data().positions[episodeId]
+        override fun readPosition(episodeId: Int): ProgressStoredPosition? { noMain(); return data().positions[episodeId] }
         override fun writePosition(episodeId: Int, positionMs: Long, durationMs: Long) {
+            noMain()
             written() += episodeId
             data().positions[episodeId] = ProgressStoredPosition(positionMs, durationMs)
         }
@@ -70,25 +78,37 @@ class ProgressSyncManagerRandomizedTest {
             val payload: Any,
         )
         private val queue = ArrayDeque<Message>()
+        var execs: () -> List<ManualExec> = { emptyList() }
+        private val mainThread: Thread = Thread.currentThread()
+        private fun add(m: Message) {
+            if (Thread.currentThread() === mainThread) throw IllegalStateException("socket send on the main thread")
+            synchronized(queue) { queue += m }
+        }
         fun transport(target: () -> ProgressSyncTvHook, sourcePeer: String): ProgressSyncTransport = object : ProgressSyncTransport {
             override fun sendClock(peerId: String, token: String, generation: Long, clock: ProgressClock): Boolean {
-                queue += Message(target(), sourcePeer, token, generation, clock); return true
+                add(Message(target(), sourcePeer, token, generation, clock)); return true
             }
             override fun sendSummaryPage(peerId: String, token: String, generation: Long, page: ProgressSummaryPage): Boolean {
-                queue += Message(target(), sourcePeer, token, generation, page); return true
+                add(Message(target(), sourcePeer, token, generation, page)); return true
             }
             override fun sendRequestPage(peerId: String, token: String, generation: Long, page: ProgressRequestPage): Boolean {
-                queue += Message(target(), sourcePeer, token, generation, page); return true
+                add(Message(target(), sourcePeer, token, generation, page)); return true
             }
             override fun sendEntryPage(peerId: String, token: String, generation: Long, page: ProgressEntryPage): Boolean {
-                queue += Message(target(), sourcePeer, token, generation, page); return true
+                add(Message(target(), sourcePeer, token, generation, page)); return true
             }
         }
         fun pump(max: Int = 400) {
-            var count = 0
-            while (queue.isNotEmpty() && count++ < max) {
-                val item = queue.removeFirst()
-                item.target.onProgressPayload(item.peer, item.token, item.generation, item.payload)
+            var rounds = 0
+            while (rounds++ < max) {
+                var busy = false
+                for (exec in execs()) if (exec.drain(advanceMs = 10_000L)) busy = true
+                val item = synchronized(queue) { if (queue.isEmpty()) null else queue.removeFirst() }
+                if (item != null) {
+                    busy = true
+                    item.target.onProgressPayload(item.peer, item.token, item.generation, item.payload)
+                }
+                if (!busy) return
             }
         }
     }
@@ -106,6 +126,9 @@ class ProgressSyncManagerRandomizedTest {
         var now: Long = 1_000_000L,
     ) {
         lateinit var manager: TvLinkProgressSyncManager
+        var actor = ManualExec("actor")
+        var lane = ManualExec("lane")
+        fun execs() = listOf(actor, lane)
         fun clock(): Long = now + skewMs
         fun newManager(transport: ProgressSyncTransport, peer: String, log: MutableList<String>): TvLinkProgressSyncManager {
             val created = TvLinkProgressSyncManager(
@@ -114,7 +137,9 @@ class ProgressSyncManagerRandomizedTest {
                 transport = transport,
                 authorizePeer = { _, _ -> true },
                 clock = { clock() },
-                log = { log += "$peer:$it" },
+                log = { synchronized(log) { log += "$peer:$it" } },
+                actor = ManualExec("actor").also { actor = it },
+                lane = ManualExec("lane").also { lane = it },
             )
             manager = created
             return created
@@ -174,6 +199,7 @@ class ProgressSyncManagerRandomizedTest {
             var trueNow = 1_000_000L
             a.now = trueNow
             b.now = trueNow
+            link.execs = { a.execs() + b.execs() }
             a.newManager(link.transport({ b.manager }, "A"), "A", logs)
             b.newManager(link.transport({ a.manager }, "B"), "B", logs)
             openSession(link, a, b)
