@@ -15,6 +15,7 @@ import java.util.UUID
 
 internal const val EPISODE_PREFETCH_BEFORE_END_MS = 90_000L
 internal const val EPISODE_COUNTDOWN_MS = 10_000L
+internal const val EPISODE_REARM_BACK_MS = 30_000L
 internal const val EPISODE_STAGED_STALE_MS = 10L * 60L * 1000L
 internal const val EPISODE_UNREACHABLE_TEXT = "Open CloudStream on your phone to keep watching"
 
@@ -149,6 +150,7 @@ internal class PlayerEpisodeTracker(
     private var landing = false
     private var launchingHandoff: Handoff? = null
     private var pendingLaunchedPhoneKey: String? = null
+    private var suppressCloseUntilAttach = false
     private val closedRequestIds = LinkedHashSet<String>()
 
     private fun publishLocked() {
@@ -233,8 +235,8 @@ internal class PlayerEpisodeTracker(
     fun onHandoffLaunched(sessionPeerId: String, handoff: Handoff) {
         synchronized(lock) {
             val key = episodeKey(handoff)
-            if (phoneSent && currentKey == key && senderPeerId == sessionPeerId) {
-                // Same exact episode; keep staged/countdown state (e.g. re-launch notification).
+            if (phoneSent && currentHandoff?.id == handoff.id) {
+                // Duplicate notification for the exact same handoff id; keep current state.
                 return
             }
             phoneSent = true
@@ -244,6 +246,7 @@ internal class PlayerEpisodeTracker(
             currentKey = key
             currentSiblings = handoff.siblings.orEmpty()
             pendingLaunchedPhoneKey = key
+            suppressCloseUntilAttach = true
             applyHandoffMetadataLocked(handoff)
             publishLocked()
         }
@@ -350,11 +353,31 @@ internal class PlayerEpisodeTracker(
     }
 
     private fun failAfterRetryLocked() {
+        if (endPositionMs <= 0L) endPositionMs = lastPositionMs
         countdownDeadlineMs = null
         findingTitle = null
         notice = EPISODE_UNREACHABLE_TEXT
         launchOnReady = false
         publishLocked()
+    }
+
+    private fun maybeRearmAfterSeekBackLocked() {
+        val terminalEnd = canceled || (endTriggered && countdownDeadlineMs == null)
+        if (!terminalEnd || endPositionMs <= 0L) return
+        if (lastPositionMs >= endPositionMs - EPISODE_REARM_BACK_MS) return
+        closeRequestLocked(sendCancelMessage = true)
+        canceled = false
+        endTriggered = false
+        countdownDeadlineMs = null
+        endPositionMs = 0L
+        endRetryUsed = false
+        prefetchFailed = false
+        staged = null
+        stagedReceivedAtMs = 0L
+        stagedDirection = null
+        launchOnReady = false
+        findingTitle = null
+        notice = null
     }
 
     private fun startRequestLocked(direction: Int, kind: RequestKind, manual: Boolean): Boolean {
@@ -466,6 +489,7 @@ internal class PlayerEpisodeTracker(
         currentKey = episodeKey(handoff)
         currentSiblings = handoff.siblings.orEmpty()
         pendingLaunchedPhoneKey = currentKey
+        suppressCloseUntilAttach = true
         lastPositionMs = handoff.startPositionMs ?: 0L
         lastDurationMs = handoff.episode.duration
         applyHandoffMetadataLocked(handoff)
@@ -480,6 +504,7 @@ internal class PlayerEpisodeTracker(
                 launchingHandoff = null
                 landing = false
                 endTriggered = true
+                if (endPositionMs <= 0L) endPositionMs = lastPositionMs
                 countdownDeadlineMs = null
                 findingTitle = null
                 launchOnReady = false
@@ -518,6 +543,7 @@ internal class PlayerEpisodeTracker(
             landing = false
             launchingHandoff = null
             pendingLaunchedPhoneKey = null
+            suppressCloseUntilAttach = false
             publishLocked()
         }
     }
@@ -534,6 +560,7 @@ internal class PlayerEpisodeTracker(
                 completeLaunchLocked(launching)
             }
             if (!info.isPhoneSent) {
+                if (info.sourceAttached || info.hasPrev || info.hasNext) suppressCloseUntilAttach = false
                 if (phoneSent && pendingLaunchedPhoneKey != null && !info.sourceAttached) {
                     // Ignore the previous stale player while navigation to the new phone-sent player settles.
                     publishLocked()
@@ -582,10 +609,12 @@ internal class PlayerEpisodeTracker(
                 staged = null
             }
             phoneSent = true
+            if (info.sourceAttached || info.hasPrev || info.hasNext) suppressCloseUntilAttach = false
             if (infoKey != null && infoKey == pendingLaunchedPhoneKey) pendingLaunchedPhoneKey = null
             lastPositionMs = positionMs.coerceAtLeast(0L)
             lastDurationMs = durationMs
             val now = nowMs()
+            maybeRearmAfterSeekBackLocked()
             if (endedSignal) {
                 if (!endTriggered && !canceled && autoplayEnabled() && hasNext) {
                     endTriggered = true
@@ -764,6 +793,7 @@ internal class PlayerEpisodeTracker(
     private fun cancelLocked() {
         canceled = true
         endTriggered = true
+        if (endPositionMs <= 0L) endPositionMs = lastPositionMs
         countdownDeadlineMs = null
         staged = null
         launchOnReady = false
@@ -775,7 +805,9 @@ internal class PlayerEpisodeTracker(
 
     fun onPlayerClosed(force: Boolean = false) {
         synchronized(lock) {
-            if (!force && (landing || launchingHandoff != null || pendingLaunchedPhoneKey != null)) {
+            if (!force && (landing || launchingHandoff != null || pendingLaunchedPhoneKey != null ||
+                    suppressCloseUntilAttach)
+            ) {
                 // Player fragment swap during an accepted/staged launch: the old player's close
                 // must not wipe the handoff metadata already set for the new episode.
                 closeRequestLocked(sendCancelMessage = true)
@@ -810,6 +842,7 @@ internal class PlayerEpisodeTracker(
             landing = false
             launchingHandoff = null
             pendingLaunchedPhoneKey = null
+            suppressCloseUntilAttach = false
             publishLocked()
         }
     }

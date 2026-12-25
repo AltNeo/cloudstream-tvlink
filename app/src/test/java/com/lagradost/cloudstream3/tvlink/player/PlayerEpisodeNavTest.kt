@@ -135,6 +135,7 @@ class PlayerEpisodeNavTest {
                 currentKey = handoffRef(current),
                 hasPrev = true,
                 hasNext = true,
+                sourceAttached = true,
             ),
             positionMs = 0L,
             durationMs = 300_000L,
@@ -760,7 +761,11 @@ class PlayerEpisodeNavTest {
         assertEquals("S2:E4", h.ui.nextTitle)
         // New player attaches.
         h.tracker.onPlayerInfo(
-            EpisodeNeighborInfo(isPhoneSent = true, currentKey = handoffRef(staged.episode)),
+            EpisodeNeighborInfo(
+                isPhoneSent = true,
+                currentKey = handoffRef(staged.episode),
+                sourceAttached = true,
+            ),
             positionMs = 0L,
             durationMs = 300_000L,
             playing = true,
@@ -860,6 +865,133 @@ class PlayerEpisodeNavTest {
         async.sendResults.single()(false)
         assertNull(async.ui.findingTitle)
         assertEquals(EPISODE_UNREACHABLE_TEXT, async.ui.episodeNotice)
+    }
+
+    @Test
+    fun new_same_episode_launch_resets_cancel_and_old_player_close_keeps_it() {
+        val h = Harness()
+        val main = handoff()
+        h.launchMain(main)
+        val info = EpisodeNeighborInfo(isPhoneSent = true, currentKey = handoffRef(main.episode))
+        h.tracker.onPlayerInfo(info, positionMs = 210_001L, durationMs = 300_000L, playing = true)
+        val req = h.requests.single()
+        assertTrue(h.tracker.onHandoffReceipt("peer-1", stagedHandoff(correlationId = req.requestId)))
+        assertTrue(h.tracker.onUpstreamEnded())
+        assertEquals(10, h.ui.countdownSeconds)
+        h.tracker.onCommand(PlayerEpisodeAction.cancel)
+        assertNull(h.ui.countdownSeconds)
+
+        // Same handoff.id duplicate notification must not clear the canceled state.
+        h.tracker.onHandoffLaunched("peer-1", main)
+        assertNull("duplicate notification keeps state", h.ui.countdownSeconds)
+        assertTrue(h.tracker.onUpstreamEnded())
+        assertNull(h.ui.countdownSeconds)
+        assertEquals(1, h.requests.size)
+
+        // A new launch of the exact same episode starts clean; old player close must not wipe it.
+        val relaunch = main.copy(id = "handoff-relaunch")
+        h.tracker.onHandoffLaunched("peer-1", relaunch)
+        h.tracker.onPlayerClosed() // old player closes after the new launch
+        assertEquals("S2:E3", h.ui.nextTitle)
+        assertTrue(h.ui.hasNext)
+        h.tracker.onPlayerInfo(
+            EpisodeNeighborInfo(
+                isPhoneSent = true,
+                currentKey = handoffRef(main.episode),
+                sourceAttached = true,
+            ),
+            positionMs = 0L,
+            durationMs = 300_000L,
+            playing = true,
+        )
+        h.tracker.onPlayerInfo(
+            EpisodeNeighborInfo(isPhoneSent = true, currentKey = handoffRef(main.episode)),
+            positionMs = 210_001L,
+            durationMs = 300_000L,
+            playing = true,
+        )
+        assertEquals("relaunched player prefetches again", 2, h.requests.size)
+        val secondReq = h.requests.last()
+        assertTrue(h.tracker.onHandoffReceipt("peer-1", stagedHandoff(correlationId = secondReq.requestId)))
+        assertTrue(h.tracker.onUpstreamEnded())
+        assertEquals("relaunched player counts down again", 10, h.ui.countdownSeconds)
+    }
+
+    @Test
+    fun cancel_then_seek_or_replay_back_over_30s_rearms_prefetch_and_countdown() {
+        val h = Harness()
+        h.launchMain()
+        val info = EpisodeNeighborInfo(isPhoneSent = true, currentKey = handoffRef(handoff().episode))
+        h.tracker.onPlayerInfo(info, positionMs = 210_001L, durationMs = 300_000L, playing = true)
+        assertTrue(h.tracker.onUpstreamEnded())
+        assertEquals(10, h.ui.countdownSeconds)
+        h.tracker.onCommand(PlayerEpisodeAction.cancel)
+        assertNull(h.ui.countdownSeconds)
+        assertTrue("cancel stays at end: nothing starts", h.launched.isEmpty())
+        val requestsAfterCancel = h.requests.size
+        // Staying at/near the end does not re-arm.
+        h.tracker.onPlayerInfo(info, positionMs = 209_000L, durationMs = 300_000L, playing = true)
+        h.tracker.onPlayerInfo(info, positionMs = 300_000L, durationMs = 300_000L, playing = false, endedSignal = true)
+        assertNull(h.ui.countdownSeconds)
+        assertEquals(requestsAfterCancel, h.requests.size)
+        // Seeking back by <=30s does not re-arm.
+        h.tracker.onPlayerInfo(info, positionMs = 185_000L, durationMs = 300_000L, playing = true)
+        h.tracker.onPlayerInfo(info, positionMs = 210_001L, durationMs = 300_000L, playing = true)
+        assertNull(h.ui.countdownSeconds)
+        assertEquals(requestsAfterCancel, h.requests.size)
+        // More than 30s back re-arms: prefetch retries and next end counts down.
+        h.tracker.onPlayerInfo(info, positionMs = 170_000L, durationMs = 300_000L, playing = true)
+        h.tracker.onPlayerInfo(info, positionMs = 210_001L, durationMs = 300_000L, playing = true)
+        assertEquals("re-armed prefetch", requestsAfterCancel + 1, h.requests.size)
+        val req = h.requests.last()
+        assertTrue(h.tracker.onHandoffReceipt("peer-1", stagedHandoff(correlationId = req.requestId)))
+        assertTrue(h.tracker.onUpstreamEnded())
+        assertEquals(10, h.ui.countdownSeconds)
+    }
+
+    @Test
+    fun failure_text_then_replay_back_rearms_prefetch_and_countdown_despite_prefetch_failed() {
+        val h = Harness()
+        h.sendOk = false // prefetch at 90s fails first
+        h.launchMain()
+        val info = EpisodeNeighborInfo(isPhoneSent = true, currentKey = handoffRef(handoff().episode))
+        h.tracker.onPlayerInfo(info, positionMs = 210_001L, durationMs = 300_000L, playing = true)
+        assertEquals(1, h.requests.size)
+        assertTrue(h.tracker.onUpstreamEnded())
+        // End retry also fails -> failure text.
+        assertEquals(2, h.requests.size)
+        assertNull(h.ui.countdownSeconds)
+        assertEquals(EPISODE_UNREACHABLE_TEXT, h.ui.episodeNotice)
+        // Replaying back >30s clears the failure and prefetchFailed.
+        h.tracker.onPlayerInfo(info, positionMs = 120_001L, durationMs = 300_000L, playing = true)
+        assertNull(h.ui.episodeNotice)
+        h.sendOk = true
+        h.tracker.onPlayerInfo(info, positionMs = 210_001L, durationMs = 300_000L, playing = true)
+        assertEquals("prefetchFailed must not block retry", 3, h.requests.size)
+        val req = h.requests.last()
+        assertTrue(h.tracker.onHandoffReceipt("peer-1", stagedHandoff(correlationId = req.requestId)))
+        assertTrue(h.tracker.onUpstreamEnded())
+        assertEquals(10, h.ui.countdownSeconds)
+    }
+
+    @Test
+    fun cancel_and_stay_at_end_never_starts_anything() {
+        val h = Harness()
+        h.launchMain()
+        val info = EpisodeNeighborInfo(isPhoneSent = true, currentKey = handoffRef(handoff().episode))
+        h.tracker.onPlayerInfo(info, positionMs = 210_001L, durationMs = 300_000L, playing = true)
+        val req = h.requests.single()
+        assertTrue(h.tracker.onHandoffReceipt("peer-1", stagedHandoff(correlationId = req.requestId)))
+        assertTrue(h.tracker.onUpstreamEnded())
+        h.tracker.onCommand(PlayerEpisodeAction.cancel)
+        for (i in 0 until 5) {
+            h.now += 10_000L
+            h.tracker.onPlayerInfo(info, positionMs = 210_001L, durationMs = 300_000L, playing = false)
+            h.tracker.onUpstreamEnded()
+        }
+        assertNull(h.ui.countdownSeconds)
+        assertTrue(h.launched.isEmpty())
+        assertEquals(1, h.requests.size)
     }
 
 }
