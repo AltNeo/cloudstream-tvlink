@@ -440,20 +440,30 @@ internal class TvLinkReceiverRuntime(
 
     private fun sendEnvelope(live: LiveSession, envelope: WireEnvelope): Boolean {
         if (!live.open) return false
-        val encoded = try {
-            WireCodec.encode(envelope)
-        } catch (_: Exception) {
+        val payload = try {
+            WireCodec.encode(envelope).encodeToByteArray()
+        } catch (_: Throwable) {
+            // Oversize/encode errors happen before encryption and stay non-fatal.
             return false
         }
-        val payload = encoded.encodeToByteArray()
+        var encryptionStarted = false
         return try {
             synchronized(live.transportLock) {
                 if (!live.open) return false
+                encryptionStarted = true
                 val ciphertext = live.transport.writeMessage(payload)
                 live.socket.send(ciphertext)
             }
             true
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
+            if (encryptionStarted) {
+                // A Throwable after writeMessage() started (including main-thread/IO failures)
+                // may have advanced the Noise nonce: close this session at once.
+                try {
+                    closeLiveSession(live)
+                } catch (_: Throwable) {
+                }
+            }
             false
         }
     }

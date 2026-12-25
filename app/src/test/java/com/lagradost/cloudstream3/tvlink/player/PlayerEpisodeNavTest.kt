@@ -13,6 +13,7 @@ import com.lagradost.cloudstream3.lanlink.wire.WireMediaType
 import com.lagradost.cloudstream3.lanlink.wire.WireWatchState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -22,7 +23,9 @@ class PlayerEpisodeNavTest {
         var now = 0L
         var autoplay = true
         var sendOk = true
+        var deferSendResult = false
         var seq = 0
+        val sendResults = ArrayList<(Boolean) -> Unit>()
         val requests = ArrayList<ContinueWatchingRequest>()
         val cancels = ArrayList<ContinueWatchingCancel>()
         val launched = ArrayList<Handoff>()
@@ -33,7 +36,10 @@ class PlayerEpisodeNavTest {
             nowMs = { now },
             autoplayEnabled = { autoplay },
             newRequestId = { "req-${++seq}" },
-            sendRequest = { requests += it; sendOk },
+            sendRequest = { request, onResult ->
+                requests += request
+                if (deferSendResult) sendResults += onResult else onResult(sendOk)
+            },
             sendCancel = { cancels += it },
             launchStaged = { handoff, _, done -> launched += handoff; done(launchResult) },
             nativePrevious = { nativePrev += 1 },
@@ -815,6 +821,45 @@ class PlayerEpisodeNavTest {
         assertTrue(order.compare(special1, s1e1) > 0)
         assertTrue(order.compare(nullE1, nullE2) < 0)
         assertTrue(order.compare(dupEarly, dupLate) < 0)
+    }
+
+    @Test
+    fun async_send_result_applies_on_failure_but_stale_cancel_result_is_dropped() {
+        val h = Harness()
+        h.deferSendResult = true
+        h.launchMain()
+        h.tracker.onPlayerInfo(
+            EpisodeNeighborInfo(isPhoneSent = true, currentKey = handoffRef(handoff().episode)),
+            positionMs = 10_000L,
+            durationMs = 300_000L,
+            playing = true,
+        )
+        h.tracker.onCommand(PlayerEpisodeAction.next)
+        val req = h.requests.single()
+        assertTrue(h.tracker.isRequestPending(req.requestId))
+        assertEquals("Finding S2:E3...", h.ui.findingTitle)
+        h.tracker.onCommand(PlayerEpisodeAction.next) // double press while pending: one request
+        assertEquals(1, h.requests.size)
+        h.tracker.onCommand(PlayerEpisodeAction.cancel)
+        assertFalse(h.tracker.isRequestPending(req.requestId))
+        assertNull(h.ui.episodeNotice)
+        h.sendResults.single()(false) // stale result dropped
+        assertNull("stale failure must not show notice", h.ui.episodeNotice)
+
+        val async = Harness()
+        async.deferSendResult = true
+        async.launchMain()
+        async.tracker.onPlayerInfo(
+            EpisodeNeighborInfo(isPhoneSent = true, currentKey = handoffRef(handoff().episode)),
+            positionMs = 10_000L,
+            durationMs = 300_000L,
+            playing = true,
+        )
+        async.tracker.onCommand(PlayerEpisodeAction.next)
+        assertNotNull(async.ui.findingTitle)
+        async.sendResults.single()(false)
+        assertNull(async.ui.findingTitle)
+        assertEquals(EPISODE_UNREACHABLE_TEXT, async.ui.episodeNotice)
     }
 
 }

@@ -156,4 +156,13 @@ class PlayerSubtitleOrderTest {
         )
         assertEquals(listOf("Off", "", "English", "und"), labels(ordered))
     }
+    @Test
+    fun subtitle_label_does_not_repeat_language_in_suffix() {
+        assertEquals("English QA Embedded", PlayerSubtitleLabel.label("English", "QA Embedded English", "en"))
+        assertEquals("English", PlayerSubtitleLabel.label("English", "English", null))
+        assertEquals("English SDH", PlayerSubtitleLabel.label("English", "SDH", null))
+        assertEquals("English QA Embedded", PlayerSubtitleLabel.label("English", "QA Embedded", "en"))
+        assertEquals("QA Audio A QA Track", PlayerSubtitleLabel.label("QA Audio A", "QA Track", null))
+    }
+
 }

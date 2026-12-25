@@ -19,9 +19,13 @@ class TvLinkRemoteSimulationTest {
     @get:Rule val timeout = Timeout.seconds(45)
     @get:Rule val folder = TemporaryFolder()
 
+    private var pump: () -> Unit = {}
+
     private suspend fun until(timeoutMs: Long = 5_000L, what: String, cond: () -> Boolean) {
         val deadline = System.nanoTime() + timeoutMs * 1_000_000L
-        while (!cond()) {
+        while (true) {
+            pump()
+            if (cond()) break
             if (System.nanoTime() >= deadline) throw AssertionError("timeout: $what")
             delay(5)
         }
@@ -33,6 +37,7 @@ class TvLinkRemoteSimulationTest {
         while (left > 0) {
             val step = minOf(stepMs, left)
             f.advanceVirtualTime(step)
+            f.pumpMainQueue()
             left -= step
             delay(8)
         }
@@ -42,7 +47,7 @@ class TvLinkRemoteSimulationTest {
 
     @Test
     fun tap_without_a_player_reaches_the_tv_in_order() = runBlocking<Unit> {
-        val f = TvLinkSimulationFixture(folder.newFolder())
+        val f = TvLinkSimulationFixture(folder.newFolder()).also { pump = it::pumpMainQueue }
         try {
             f.start()
             assertTrue(f.tvPlayer == null)
@@ -55,7 +60,7 @@ class TvLinkRemoteSimulationTest {
 
     @Test
     fun held_arrow_repeats_and_ok_hold_is_a_long_press_then_releases() = runBlocking<Unit> {
-        val f = TvLinkSimulationFixture(folder.newFolder())
+        val f = TvLinkSimulationFixture(folder.newFolder()).also { pump = it::pumpMainQueue }
         try {
             f.start()
             f.phoneRemote.keyDown(RemoteKeyCode.ok)
@@ -75,7 +80,7 @@ class TvLinkRemoteSimulationTest {
 
     @Test
     fun link_loss_mid_hold_releases_the_key_and_reconnect_replays_nothing() = runBlocking<Unit> {
-        val f = TvLinkSimulationFixture(folder.newFolder())
+        val f = TvLinkSimulationFixture(folder.newFolder()).also { pump = it::pumpMainQueue }
         try {
             f.start()
             f.phoneRemote.keyDown(RemoteKeyCode.right)
@@ -98,7 +103,7 @@ class TvLinkRemoteSimulationTest {
 
     @Test
     fun cloudstream_not_in_front_is_reported_and_keys_have_no_target() = runBlocking<Unit> {
-        val f = TvLinkSimulationFixture(folder.newFolder())
+        val f = TvLinkSimulationFixture(folder.newFolder()).also { pump = it::pumpMainQueue }
         try {
             f.start()
             until(what = "status") { f.phoneRemote.state.value.supported }
@@ -114,7 +119,7 @@ class TvLinkRemoteSimulationTest {
 
     @Test
     fun typing_is_debounced_latest_wins_and_submit_flushes_then_submits() = runBlocking<Unit> {
-        val f = TvLinkSimulationFixture(folder.newFolder())
+        val f = TvLinkSimulationFixture(folder.newFolder()).also { pump = it::pumpMainQueue }
         try {
             f.start()
             val edit = SimEdit(text = "ab")
@@ -138,7 +143,7 @@ class TvLinkRemoteSimulationTest {
 
     @Test
     fun password_text_is_never_echoed_logged_or_sent_back() = runBlocking<Unit> {
-        val f = TvLinkSimulationFixture(folder.newFolder())
+        val f = TvLinkSimulationFixture(folder.newFolder()).also { pump = it::pumpMainQueue }
         try {
             f.start()
             val edit = SimEdit(password = true, action = "done", hint = "Password", text = "tv-side-secret")
@@ -164,7 +169,7 @@ class TvLinkRemoteSimulationTest {
 
     @Test
     fun field_change_drops_stale_text_for_the_old_field() = runBlocking<Unit> {
-        val f = TvLinkSimulationFixture(folder.newFolder())
+        val f = TvLinkSimulationFixture(folder.newFolder()).also { pump = it::pumpMainQueue }
         try {
             f.start()
             val first = SimEdit(); f.remoteEnv.edit = first

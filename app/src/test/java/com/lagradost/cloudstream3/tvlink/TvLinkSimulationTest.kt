@@ -588,7 +588,10 @@ class TvLinkSimulationTest {
             advancePlayback(fixture, 210_000L, stepMs = 15_000L)
             // Let the real phone resolver receive the CW request and send the staged handoff.
             val stagedDeadline = System.nanoTime() + 3_000_000_000L
-            while (!fixture.episodeStaged && System.nanoTime() < stagedDeadline) delay(10)
+            while (!fixture.episodeStaged && System.nanoTime() < stagedDeadline) {
+                fixture.pumpMainQueue()
+                delay(10)
+            }
             assertTrue("next episode must be prefetched before the countdown", fixture.episodeStaged)
             fixture.signalTvEnded()
             fixture.awaitPhoneView(5_000L) { it.countdownSeconds != null }
@@ -627,7 +630,10 @@ class TvLinkSimulationTest {
             )
             advancePlayback(fixture, 210_000L)
             val stagedDeadline = System.nanoTime() + 3_000_000_000L
-            while (!fixture.episodeStaged && System.nanoTime() < stagedDeadline) delay(10)
+            while (!fixture.episodeStaged && System.nanoTime() < stagedDeadline) {
+                fixture.pumpMainQueue()
+                delay(10)
+            }
             assertTrue("staged handoff must arrive before link loss", fixture.episodeStaged)
             fixture.takeLinkDown()
             fixture.signalTvEnded()
@@ -698,13 +704,19 @@ class TvLinkSimulationTest {
     }
     private suspend fun awaitLaunchCount(fixture: TvLinkSimulationFixture, count: Long) {
         val deadline = System.nanoTime() + 5_000_000_000L
-        while (fixture.tvLaunchNavigations < count && System.nanoTime() < deadline) delay(20)
+        while (fixture.tvLaunchNavigations < count && System.nanoTime() < deadline) {
+            fixture.pumpMainQueue()
+            delay(20)
+        }
         assertEquals(count, fixture.tvLaunchNavigations)
     }
 
     private suspend fun awaitStaged(fixture: TvLinkSimulationFixture) {
         val deadline = System.nanoTime() + 3_000_000_000L
-        while (!fixture.episodeStaged && System.nanoTime() < deadline) delay(10)
+        while (!fixture.episodeStaged && System.nanoTime() < deadline) {
+            fixture.pumpMainQueue()
+            delay(10)
+        }
         assertTrue("next episode must be staged", fixture.episodeStaged)
     }
 
@@ -922,6 +934,62 @@ class TvLinkSimulationTest {
             } finally {
                 fixture.close()
             }
+        }
+    }
+
+    @Test
+    fun receiver_main_thread_socket_write_failure_closes_session_cleanly_and_reconnects() = runBlocking<Unit> {
+        val fixture = TvLinkSimulationFixture(folder.newFolder())
+        try {
+            fixture.start()
+            fixture.sendAndAwaitPlaying(episode(), listOf(link()), operationId = "op-tv-fatal")
+            val oldToken = requireNotNull(fixture.phoneTarget).sessionToken
+            val session = requireNotNull(fixture.tvSession)
+            assertTrue(session.isLive())
+            // Pre-encryption encode/validation errors stay non-fatal.
+            assertFalse(session.sendStatus(com.lagradost.cloudstream3.lanlink.wire.HandoffStatus("id", com.lagradost.cloudstream3.lanlink.wire.HandoffState.REJECTED, null)))
+            assertTrue("encode error must not close session", session.isLive())
+            // A throwable from the socket write (designated main thread) must close at once.
+            assertFalse(session.sendKeepAlive())
+            assertFalse("fatal socket write closed the session", session.isLive())
+            val deadline = System.nanoTime() + 8_000_000_000L
+            while (fixture.phoneTarget?.sessionToken == oldToken && System.nanoTime() < deadline) {
+                fixture.pumpMainQueue()
+                delay(20)
+            }
+            assertNotEquals("phone reconnects with a fresh session", oldToken, fixture.phoneTarget?.sessionToken)
+            fixture.awaitPhoneView(5_000L) { it.visible && it.active && it.playing }
+            fixture.sendPhoneAction(PlayerAction.pause)
+            fixture.awaitPhoneView(5_000L) { !it.playing && it.active }
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun phone_main_thread_socket_write_failure_ends_session_cleanly_and_reconnects() = runBlocking<Unit> {
+        val fixture = TvLinkSimulationFixture(folder.newFolder())
+        try {
+            fixture.start()
+            fixture.sendAndAwaitPlaying(episode(), listOf(link()), operationId = "op-phone-fatal")
+            val oldToken = requireNotNull(fixture.phoneTarget).sessionToken
+            val oldTvSession = requireNotNull(fixture.tvSession)
+            assertFalse("fatal phone write fails", fixture.sendPhoneCommandOnDesignatedMain())
+            val deadline = System.nanoTime() + 8_000_000_000L
+            while ((fixture.phoneTarget?.sessionToken == oldToken ||
+                    fixture.tvSession === oldTvSession ||
+                    fixture.tvSession?.isLive() != true) && System.nanoTime() < deadline
+            ) {
+                fixture.pumpMainQueue()
+                delay(20)
+            }
+            assertNotEquals("phone session replaced after fatal write", oldToken, fixture.phoneTarget?.sessionToken)
+            assertTrue("TV accepted fresh live session", fixture.tvSession?.isLive() == true && fixture.tvSession !== oldTvSession)
+            fixture.awaitPhoneView(5_000L) { it.visible && it.active && it.playing }
+            fixture.sendPhoneAction(PlayerAction.pause)
+            fixture.awaitPhoneView(5_000L) { !it.playing && it.active }
+        } finally {
+            fixture.close()
         }
     }
 

@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -592,10 +593,17 @@ internal fun TvLinkPlayerSheet(
                             OutlinedButton(
                                 onClick = { onSeekBy(-10_000L) },
                                 enabled = seekEnabled,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp),
-                            ) { Text(PlayerMediaText.SEEK_BACK_10) }
+                            ) {
+                                Text(
+                                    text = PlayerMediaText.SEEK_BACK_10,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
                             Button(
                                 onClick = onTogglePlayPause,
                                 enabled = PlayerMediaText.canPlayPause(view),
@@ -617,10 +625,17 @@ internal fun TvLinkPlayerSheet(
                             OutlinedButton(
                                 onClick = { onSeekBy(10_000L) },
                                 enabled = seekEnabled,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp),
-                            ) { Text(PlayerMediaText.SEEK_FORWARD_10) }
+                            ) {
+                                Text(
+                                    text = PlayerMediaText.SEEK_FORWARD_10,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
                         }
                     }
 

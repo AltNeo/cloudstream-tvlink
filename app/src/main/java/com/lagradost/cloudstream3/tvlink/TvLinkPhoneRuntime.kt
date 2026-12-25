@@ -1265,7 +1265,14 @@ internal class TvLinkPhoneRuntime(
                 socket.send(ciphertext)
                 true
             },
+            onFatalWriteError = { failFatalSession() },
         )
+
+        private fun failFatalSession() {
+            val alreadyClosed = closed.get()
+            close()
+            if (!alreadyClosed) onSessionEnded(this)
+        }
         private var monitorThread: Thread? = null
         private val keepAlive: TvLinkSessionKeepAlive? = if (sessionKeepAliveEnabled) {
             TvLinkSessionKeepAlive(scheduler) {
