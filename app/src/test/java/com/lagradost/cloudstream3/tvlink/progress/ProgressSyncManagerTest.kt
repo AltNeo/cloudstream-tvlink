@@ -259,9 +259,8 @@ class ProgressSyncManagerTest {
         tvRig.managerARef.onLocalResumeWriteForTest(-202, -1001, 2, 1, 2_000L)
         tvRig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 2_000L, false)
         tvRig.connect()
-        val tvCard = tvRig.managerBRef.currentState()?.cards?.values?.firstOrNull { !it.finishedRemoved }
-        assertNotNull("TV keeps card metadata for phone-resolve in sync state", tvCard)
-        assertTrue("TV does not write unverified raw resume id upstream", tvRig.portB.resumes.isEmpty())
+        assertEquals("TV imports card into empty raw slots for phone-resolve", 2, tvRig.portB.resumes[-202]?.episode)
+        assertEquals("Placeholder Show", tvRig.portB.headers[-202]?.name)
     }
 
     @Test
@@ -283,18 +282,57 @@ class ProgressSyncManagerTest {
         assertTrue(rig.logs.any { it.contains("progress sync backup") && it.contains("cards=") })
     }
     @Test
-    fun review1_remote_card_and_position_never_write_unverified_raw_ids_upstream() {
-        val rig = Rig(bIsTv = true, bExtensions = mutableSetOf("Other"))
+    fun review1_remote_card_and_position_never_write_unverified_raw_ids_upstream_on_phone() {
+        val rig = Rig(bIsTv = false)
         rig.portA.seed()
         rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 2, 1, 2_000L)
         rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 2_000L, false)
         rig.managerARef.onLocalPosWriteForTest(-1001, 50_000L, 300_000L, 2_100L)
         rig.portA.positions[-1001] = ProgressStoredPosition(50_000L, 300_000L)
         rig.connect()
-        val b = rig.managerBRef
-        assertNotNull("TV sync state keeps the remote card for phone-resolve", b.currentState()?.cards?.values?.firstOrNull { !it.finishedRemoved })
-        assertTrue("remote raw resume id must not be written to upstream without local identity", rig.portB.resumes.isEmpty())
-        assertTrue("remote raw episode id must not be written to position upstream", rig.portB.positions.isEmpty())
+        assertNull("phone unverified remote card is skipped", rig.managerBRef.currentState()?.cards?.values?.firstOrNull { !it.finishedRemoved })
+        assertTrue("remote raw resume id must not be written without identity", rig.portB.resumes.isEmpty())
+        assertTrue("remote raw episode id must not be written without identity", rig.portB.positions.isEmpty())
+    }
+
+    @Test
+    fun review1b_tv_imports_only_into_empty_raw_slots_and_tracks_updates_and_removals() {
+        val rig = Rig(bIsTv = true, bExtensions = mutableSetOf())
+        rig.portA.seed()
+        rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 2, 1, 2_000L)
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 2_000L, false)
+        rig.managerARef.onLocalPosWriteForTest(-1001, 50_000L, 300_000L, 2_100L)
+        rig.portA.positions[-1001] = ProgressStoredPosition(50_000L, 300_000L)
+        rig.connect()
+        assertEquals("empty raw slot imports header", "Placeholder Show", rig.portB.headers[-202]?.name)
+        assertEquals("empty raw slot imports resume", 2, rig.portB.resumes[-202]?.episode)
+        assertEquals("empty raw slot imports position", 50_000L, rig.portB.positions[-1001]?.positionMs)
+        assertNotNull(rig.managerBRef.currentState()?.cards?.values?.firstOrNull { !it.finishedRemoved })
+        // Later updates and finish removal of the same imported key work through normal raw IDs.
+        rig.managerARef.onLocalPosWriteForTest(-1001, 80_000L, 300_000L, 6_000L)
+        rig.portA.positions[-1001] = ProgressStoredPosition(80_000L, 300_000L)
+        rig.link.pump()
+        assertEquals(80_000L, rig.portB.positions[-1001]?.positionMs)
+        rig.managerARef.onLocalResumeRemovedForTest(-202, finishedByPlayer = true, nowMs = 8_000L)
+        rig.portA.removeResume(-202)
+        rig.link.pump()
+        assertNull("imported key finish removal clears upstream", rig.portB.resumes[-202])
+
+        // If local raw slots already have anything and identity is unproven, skip and count.
+        val occupied = Rig(bIsTv = true, bExtensions = mutableSetOf())
+        occupied.portA.seed()
+        occupied.portB.resumes[-202] = ProgressStoredResume(-202, -999, 1, 1, 100L, false)
+        occupied.portB.positions[-1001] = ProgressStoredPosition(900_000L, 3_000_000L)
+        occupied.managerARef.onLocalResumeWriteForTest(-202, -1001, 2, 1, 2_000L)
+        occupied.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 2_000L, false)
+        occupied.managerARef.onLocalPosWriteForTest(-1001, 50_000L, 300_000L, 2_100L)
+        occupied.portA.positions[-1001] = ProgressStoredPosition(50_000L, 300_000L)
+        occupied.connect()
+        assertNull("occupied unproven slot is skipped", occupied.managerBRef.currentState()?.cards?.values?.firstOrNull { !it.finishedRemoved })
+        assertNull(occupied.portB.headers[-202])
+        assertEquals(900_000L, occupied.portB.positions[-1001]?.positionMs)
+        assertEquals(1, occupied.portB.resumes.size)
+        assertTrue(occupied.logs.any { it.contains("progress sync") && it.contains("skipped=") })
     }
 
     @Test

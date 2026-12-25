@@ -105,7 +105,7 @@ class HomeViewModel : ViewModel() {
                     )
                 }
             }
-            return (resumeWatchingResult ?: emptyList()) + com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressRuntime.syncedTvCards()
+            return resumeWatchingResult
         }
     }
 

@@ -32,6 +32,7 @@ internal data class ProgressStoredHeader(
     val name: String,
     val poster: String?,
     val cacheTimeMs: Long,
+    val imported: Boolean = false,
 )
 
 internal data class ProgressStoredResume(
@@ -72,6 +73,7 @@ internal data class PersistedCardInfo(
     val name: String,
     val poster: String?,
     val cacheTimeMs: Long,
+    val imported: Boolean = false,
 )
 
 @Serializable
@@ -86,6 +88,7 @@ internal data class PersistedEpisodeInfo(
     val season: Int?,
     /** Opaque remote wire id; only included in wire entries, never trusted as a local key. */
     val remoteEpisodeId: Int? = null,
+    val imported: Boolean = false,
 )
 
 @Serializable

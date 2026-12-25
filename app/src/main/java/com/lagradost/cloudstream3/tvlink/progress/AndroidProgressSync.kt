@@ -139,28 +139,6 @@ internal object TvLinkProgressRuntime {
     fun onPlayerActive(rawEpisodeId: Int?) { manager?.onPlayerActive(rawEpisodeId) }
     fun onPlayerClosed() { manager?.onPlayerClosed() }
 
-    /** TV-only phone-resolve cards from sync state (no raw peer id written to upstream). */
-    fun syncedTvCards(): List<ResumeWatchingResult> {
-        if (!managerIsTv) return emptyList()
-        val cards = manager?.syncedUnresolvedCards() ?: return emptyList()
-        return cards.map { card ->
-            val type = TvType.entries.firstOrNull { it.name == card.typeName } ?: TvType.Others
-            ResumeWatchingResult(
-                name = card.name,
-                url = card.url,
-                apiName = card.apiName,
-                type = type,
-                posterUrl = card.poster,
-                watchPos = if (card.durationMs > 0L) PosDur(card.positionMs, card.durationMs) else null,
-                id = card.episodeId,
-                parentId = card.parentId,
-                episode = card.episode,
-                season = card.season,
-                isFromDownload = false,
-            )
-        }
-    }
-
     fun attachPhoneHost(activity: FragmentActivity) {
         if (managerIsTv || observedActivities.containsKey(activity)) return
         val callbacks = object : FragmentManager.FragmentLifecycleCallbacks() {

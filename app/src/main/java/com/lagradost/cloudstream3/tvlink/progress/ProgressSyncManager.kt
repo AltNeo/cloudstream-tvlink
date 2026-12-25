@@ -27,20 +27,6 @@ import java.util.UUID
  * identities/upstream keys, clock exchange, paging, active-player deferral, local-only hand
  * removal, finish syncing, settings gating and local backups.
  */
-internal data class ProgressSyncedCard(
-    val apiName: String,
-    val url: String,
-    val typeName: String,
-    val name: String,
-    val poster: String?,
-    val parentId: Int,
-    val episodeId: Int,
-    val episode: Int,
-    val season: Int?,
-    val positionMs: Long,
-    val durationMs: Long,
-)
-
 internal class TvLinkProgressSyncManager(
     private val port: ProgressUpstreamPort,
     private val persistence: ProgressPersistence,
@@ -767,12 +753,39 @@ internal class TvLinkProgressSyncManager(
                 return CardApply(current, ApplyOutcome.SKIPPED)
             }
         }
-        val localParentKnown = trustedParentId != null || localHeader != null
-        if (!localParentKnown && existingCardInfo == null && wire.meta == null) {
-            return CardApply(current, ApplyOutcome.SKIPPED)
-        }
         val parentId = candidateParentId
-        val localEpisodeId = localEp?.episodeId
+        var effectiveLocalParentKnown = trustedParentId != null || localHeader != null
+        var effectiveLocalEpisodeId = localEp?.episodeId
+        var importedNow = false
+        if (!effectiveLocalParentKnown) {
+            val meta = wire.meta
+            val hasUnresolvedTracked = existingCardInfo != null || (localEp != null && localEp.episodeId != null)
+            if (!hasUnresolvedTracked && meta != null &&
+                (existingCardInfo == null || !existingCardInfo.imported) &&
+                (localEp == null || !localEp.imported)
+            ) {
+                val rawParentOccupied = localHeader != null ||
+                    current.rawParents.containsKey(parentId) ||
+                    current.cardInfos.values.any { it.localParentKnown && it.parentId == parentId } ||
+                    (try { port.readResume(parentId) } catch (_: Throwable) { null }) != null ||
+                    current.rawManualRemoved.containsKey(parentId)
+                val rawEpisodeOccupied = current.rawEpisodes.containsKey(wireEpisodeId) ||
+                    current.pendingPositions.containsKey(wireEpisodeId) ||
+                    current.episodeInfos.values.any { it.episodeId == wireEpisodeId } ||
+                    (try { port.readPosition(wireEpisodeId) } catch (_: Throwable) { null }) != null
+                if (port.isTv && !rawParentOccupied && !rawEpisodeOccupied) {
+                    effectiveLocalParentKnown = true
+                    effectiveLocalEpisodeId = wireEpisodeId
+                    importedNow = true
+                } else {
+                    return CardApply(current, ApplyOutcome.SKIPPED)
+                }
+            } else {
+                return CardApply(current, ApplyOutcome.SKIPPED)
+            }
+        }
+        val localEpisodeId = effectiveLocalEpisodeId
+        val localParentKnown = effectiveLocalParentKnown
         val resolvedCardInfo = run {
             var info = existingCardInfo
             if (localHeader != null) {
@@ -790,11 +803,13 @@ internal class TvLinkProgressSyncManager(
                 name = wire.meta?.name?.let { cleanProgressLabel(it, 256) }?.ifBlank { api } ?: api,
                 poster = canonicalPoster(wire.meta?.poster),
                 cacheTimeMs = (wire.meta?.cacheTimeMs ?: 0L).coerceAtLeast(0L),
+                imported = importedNow,
             )
         }
         var updatedCardInfo = resolvedCardInfo.copy(
             parentId = parentId,
             localParentKnown = resolvedCardInfo.localParentKnown || localParentKnown,
+            imported = resolvedCardInfo.imported || importedNow,
         )
         var headerWrite: ProgressStoredHeader? = null
         if (localParentKnown && localHeader == null && (existingCardInfo == null || !existingCardInfo.localParentKnown)) {
@@ -815,7 +830,9 @@ internal class TvLinkProgressSyncManager(
         val resolvedEpisodeInfo = if (localEp != null) {
             localEp.copy(
                 parentId = if (localEp.parentId == 0) parentId else localEp.parentId,
+                episodeId = localEp.episodeId ?: if (importedNow) wireEpisodeId else null,
                 remoteEpisodeId = localEp.remoteEpisodeId ?: wireEpisodeId,
+                imported = localEp.imported || importedNow,
             )
         } else {
             PersistedEpisodeInfo(
@@ -823,10 +840,11 @@ internal class TvLinkProgressSyncManager(
                 url = url,
                 dubKey = dub,
                 parentId = parentId,
-                episodeId = null,
+                episodeId = if (importedNow) wireEpisodeId else null,
                 episode = episode,
                 season = wire.season,
                 remoteEpisodeId = wireEpisodeId,
+                imported = importedNow,
             )
         }
         val tombstonedAt = listOfNotNull(
@@ -866,6 +884,13 @@ internal class TvLinkProgressSyncManager(
                     )
                 }
             }
+            if (importedNow && localEpisodeId != null) {
+                nextState.positions[epKey]?.let { pos ->
+                    TvLinkProgressHooks.suppressHooks {
+                        port.writePosition(localEpisodeId, pos.positionMs, pos.durationMs)
+                    }
+                }
+            }
             return CardApply(applyActiveIfNeeded(updated, localEpisodeId, epKey), ApplyOutcome.APPLIED)
         }
         return CardApply(updated, ApplyOutcome.DEFERRED)
@@ -892,6 +917,14 @@ internal class TvLinkProgressSyncManager(
             return PositionApply(current, ApplyOutcome.SKIPPED)
         }
         val localEpisodeId = localEp?.episodeId
+        if (localEpisodeId == null) {
+            val rawOccupied = current.rawEpisodes.containsKey(wire.episodeId) ||
+                current.pendingPositions.containsKey(wire.episodeId) ||
+                current.episodeInfos.values.any { it.episodeId == wire.episodeId } ||
+                (try { port.readPosition(wire.episodeId) } catch (_: Throwable) { null }) != null
+            if (rawOccupied) return PositionApply(current, ApplyOutcome.SKIPPED)
+            if (!port.isTv && !port.hasExtension(api)) return PositionApply(current, ApplyOutcome.SKIPPED)
+        }
         val resolvedEpInfo = if (localEp != null) {
             localEp.copy(remoteEpisodeId = localEp.remoteEpisodeId ?: wire.episodeId)
         } else {
@@ -1086,34 +1119,6 @@ internal class TvLinkProgressSyncManager(
             log("progress sync restore cards=${restored.state.cards.size} positions=${restored.state.positions.size}")
             return true
         }
-    }
-
-    internal fun syncedUnresolvedCards(): List<ProgressSyncedCard> = synchronized(lock) {
-        val current = ensureDataLocked() ?: return emptyList()
-        val out = ArrayList<ProgressSyncedCard>()
-        for (card in current.state.cards.values) {
-            if (card.finishedRemoved) continue
-            val info = current.cardInfos[card.cardKey] ?: continue
-            if (info.localParentKnown) continue
-            val epKey = card.episodeKey ?: continue
-            val ep = current.episodeInfos[epKey] ?: continue
-            val remoteId = ep.remoteEpisodeId ?: continue
-            val pos = current.state.positions[epKey]
-            out += ProgressSyncedCard(
-                apiName = info.apiName,
-                url = info.url,
-                typeName = info.typeName,
-                name = info.name,
-                poster = info.poster,
-                parentId = info.parentId,
-                episodeId = remoteId,
-                episode = ep.episode,
-                season = ep.season,
-                positionMs = pos?.positionMs ?: 0L,
-                durationMs = pos?.durationMs ?: 0L,
-            )
-        }
-        out
     }
 
     // ---- testing helpers ----
