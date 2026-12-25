@@ -1101,6 +1101,41 @@ class ProgressSyncManagerTest {
     }
 
     @Test
+    fun a_state_card_that_never_reached_the_store_is_not_mistaken_for_a_hand_removal() {
+        // QA 2b: the old build left the card in the sync state only; the next reconcile saw "no resume" and
+        // wrote a hand-removal tombstone, which then blocked the card for good.
+        val rig = Rig(bIsTv = true, bExtensions = mutableSetOf())
+        rig.portA.seed()
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 1, 1, 1_000L, false)
+        rig.portA.positions[-1001] = ProgressStoredPosition(60_000L, 150_000L)
+        rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 1, 1, 1_000L)
+        rig.managerARef.onLocalPosWriteForTest(-1001, 60_000L, 150_000L, 1_100L)
+        rig.connect(); rig.link.pump()
+        rig.actorB.drain(advanceMs = 3_000L)
+        // Craft what the old build persisted: ids never resolved, nothing in the store, stale fingerprint.
+        val saved = rig.persistB.load("profile")!!
+        val cardKey = saved.state.cards.keys.single()
+        val epKey = saved.state.cards.values.single().episodeKey!!
+        val crafted = saved.copy(
+            cardInfos = saved.cardInfos + (cardKey to saved.cardInfos[cardKey]!!.copy(localParentKnown = false)),
+            episodeInfos = saved.episodeInfos + (epKey to saved.episodeInfos[epKey]!!.copy(episodeId = null)),
+            rawParents = emptyMap(), rawEpisodes = emptyMap(), fingerprint = "stale",
+        )
+        Thread { rig.persistB.save("profile", crafted) }.also { it.start() }.join() // persistence is off-main only
+        rig.portB.resumes.clear(); rig.portB.positions.clear()
+        val reborn = restart(rig, "reb").let {
+            TvLinkProgressSyncManager(
+                port = rig.portB, persistence = rig.persistB, transport = rig.link.transportFor({ rig.managerARef }),
+                authorizePeer = { _, _ -> true }, clock = { rig.now },
+                actor = ManualExec("rb-actor"), lane = ManualExec("rb-lane"),
+            )
+        }
+        val state = reborn.currentState()!!
+        assertTrue("no tombstone for a card that never lived in the store", state.manualRemoved.isEmpty())
+        assertNotNull("the card is still there", state.cards[cardKey])
+    }
+
+    @Test
     fun b1_a_hand_removal_is_on_disk_before_the_debounce_so_a_kill_cannot_bring_the_card_back() {
         val rig = Rig()
         rig.portA.seed()

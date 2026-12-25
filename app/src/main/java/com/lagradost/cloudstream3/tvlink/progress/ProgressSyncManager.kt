@@ -221,7 +221,11 @@ internal class TvLinkProgressSyncManager(
         }.keys
         for (cardKey in dropped) {
             // Gone upstream and the hook never told us (lost in a kill): leave a local tombstone, not a silent drop.
-            cur = cur.copy(state = cur.state.localManualRemove(cardKey, now))
+            // An entry that never reached the store is not a removal: keep it, the heal pass writes it.
+            val card = cur.state.cards[cardKey] ?: continue
+            if (existedUpstreamLocked(cur, cardKey, card)) {
+                cur = cur.copy(state = cur.state.localManualRemove(cardKey, now))
+            }
         }
         return cur.copy(fingerprint = fingerprint)
     }
@@ -1029,6 +1033,13 @@ internal class TvLinkProgressSyncManager(
         return reconcileKeysLocked(start, epKeys, cardKeys)
     }
 
+    /** The card had local ids, so a resume really existed in the store once (it is not just a state entry). */
+    private fun existedUpstreamLocked(cur: PersistedProgress, cardKey: String, card: CardRecord): Boolean {
+        val info = cur.cardInfos[cardKey] ?: return false
+        val ep = card.episodeKey?.let { cur.episodeInfos[it] }
+        return info.localParentKnown && ep?.episodeId != null
+    }
+
     private fun reconcileKeysLocked(
         start: PersistedProgress,
         epKeys: Collection<String>,
@@ -1069,8 +1080,10 @@ internal class TvLinkProgressSyncManager(
                 if (queued != null && mine(queued.account)) {
                     // The hook told us which it was (finished by the player vs removed by hand): believe it.
                     resumeRemovedLocked(cur, parentId, queued.finished, queued.atMs)?.let { cur = it }
-                } else if (card != null && !card.finishedRemoved) {
+                } else if (card != null && !card.finishedRemoved && existedUpstreamLocked(cur, cardKey, card)) {
                     // Removed by hand and the hook is still queued: honour it before anything is rewritten.
+                    // (Only a card that really lived in the store can have been removed: an entry that never
+                    // reached it, e.g. an unresolved import, is healed instead.)
                     cur = cur.copy(
                         state = cur.state.localManualRemove(cardKey, now),
                         rawManualRemoved = cur.rawManualRemoved + (parentId to now),
