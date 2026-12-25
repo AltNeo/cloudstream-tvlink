@@ -18,7 +18,11 @@ class ProgressSyncManagerTest {
         private val extensions: MutableSet<String> = mutableSetOf("P"),
         private val profile: () -> String = { "profile" },
     ) : ProgressUpstreamPort {
-        override fun currentProfileKey(): String = profile()
+        private val mainThread: Thread = Thread.currentThread()
+        private fun noMain() {
+            if (Thread.currentThread() === mainThread) throw IllegalStateException("upstream store touched on the main thread")
+        }
+        override fun currentProfileKey(): String { noMain(); return profile() }
         val headers = HashMap<Int, ProgressStoredHeader>()
         val backupHeaders = HashMap<Int, ProgressStoredHeader>()
         val resumes = HashMap<Int, ProgressStoredResume>()
@@ -35,66 +39,83 @@ class ProgressSyncManagerTest {
             headers[parentId] = ProgressStoredHeader(api, url, typeName, name, null, 100L)
         }
 
-        override fun hasExtension(apiName: String): Boolean = apiName in extensions
-        override fun readHeader(parentId: Int): ProgressStoredHeader? = headers[parentId]
-        override fun readHeaderBackup(parentId: Int): ProgressStoredHeader? = backupHeaders[parentId]
+        override fun hasExtension(apiName: String): Boolean { noMain(); return apiName in extensions }
+        override fun readHeader(parentId: Int): ProgressStoredHeader? { noMain(); return headers[parentId] }
+        override fun readHeaderBackup(parentId: Int): ProgressStoredHeader? { noMain(); return backupHeaders[parentId] }
         override fun writeHeader(parentId: Int, header: ProgressStoredHeader) {
+            noMain()
             headers[parentId] = header
         }
-        override fun readResumeIds(): List<Int> = resumes.keys.toList()
-        override fun readResume(parentId: Int): ProgressStoredResume? = resumes[parentId]
+        override fun readResumeIds(): List<Int> { noMain(); return resumes.keys.toList() }
+        override fun readResume(parentId: Int): ProgressStoredResume? { noMain(); return resumes[parentId] }
         override fun writeResume(resume: ProgressStoredResume) {
+            noMain()
             resumes[resume.parentId] = resume
         }
         override fun removeResume(parentId: Int) {
+            noMain()
             resumes.remove(parentId)
         }
-        override fun readPosition(episodeId: Int): ProgressStoredPosition? = positions[episodeId]
+        override fun readPosition(episodeId: Int): ProgressStoredPosition? { noMain(); return positions[episodeId] }
         override fun writePosition(episodeId: Int, positionMs: Long, durationMs: Long) {
+            noMain()
             positions[episodeId] = ProgressStoredPosition(positionMs, durationMs)
         }
-        override fun dubKey(parentId: Int): String? = dubs[parentId]
+        override fun dubKey(parentId: Int): String? { noMain(); return dubs[parentId] }
     }
 
     private class QueueLink {
         private data class Item(val target: ProgressSyncTvHook, val peer: String, val token: String, val gen: Long, val payload: Any?)
         private val queue = ArrayDeque<Item>()
         var dropEntryPages = false
-        var sentEntryPages = 0
-        var sentSummaryPages = 0
-        var sentClocks = 0
+        @Volatile var sentEntryPages = 0
+        @Volatile var sentSummaryPages = 0
+        @Volatile var sentClocks = 0
+        var execs: List<ManualExec> = emptyList()
+        @Volatile var mainThread: Thread? = null
+        private fun noMain() {
+            if (Thread.currentThread() === mainThread) throw IllegalStateException("socket send on the main thread")
+        }
+        private fun add(item: Item) = synchronized(queue) { queue += item }
 
         fun transportFor(
             target: () -> ProgressSyncTvHook,
             sourcePeer: String = "peer",
         ): ProgressSyncTransport = object : ProgressSyncTransport {
             override fun sendClock(peerId: String, token: String, generation: Long, clock: ProgressClock): Boolean {
-                sentClocks++
-                queue += Item(target(), sourcePeer, token, generation, clock)
+                noMain(); sentClocks++
+                add(Item(target(), sourcePeer, token, generation, clock))
                 return true
             }
             override fun sendSummaryPage(peerId: String, token: String, generation: Long, page: ProgressSummaryPage): Boolean {
-                sentSummaryPages++
-                queue += Item(target(), sourcePeer, token, generation, page)
+                noMain(); sentSummaryPages++
+                add(Item(target(), sourcePeer, token, generation, page))
                 return true
             }
             override fun sendRequestPage(peerId: String, token: String, generation: Long, page: ProgressRequestPage): Boolean {
-                queue += Item(target(), sourcePeer, token, generation, page)
+                add(Item(target(), sourcePeer, token, generation, page))
                 return true
             }
             override fun sendEntryPage(peerId: String, token: String, generation: Long, page: ProgressEntryPage): Boolean {
-                sentEntryPages++
+                noMain(); sentEntryPages++
                 if (dropEntryPages) return true
-                queue += Item(target(), sourcePeer, token, generation, page)
+                add(Item(target(), sourcePeer, token, generation, page))
                 return true
             }
         }
 
-        fun pump(max: Int = 100) {
-            var count = 0
-            while (queue.isNotEmpty() && count++ < max) {
-                val item = queue.removeFirst()
-                item.target.onProgressPayload(item.peer, item.token, item.gen, item.payload!!)
+        /** Runs every lane (virtual time advanced past the debounce) and delivers frames until quiet. */
+        fun pump(max: Int = 200) {
+            var rounds = 0
+            while (rounds++ < max) {
+                var busy = false
+                for (exec in execs) if (exec.drain(advanceMs = 10_000L)) busy = true
+                val item = synchronized(queue) { if (queue.isEmpty()) null else queue.removeFirst() }
+                if (item != null) {
+                    busy = true
+                    item.target.onProgressPayload(item.peer, item.token, item.gen, item.payload!!)
+                }
+                if (!busy) return
             }
         }
     }
@@ -115,7 +136,13 @@ class ProgressSyncManagerTest {
         val persistA = InMemoryProgressPersistence()
         val persistB = InMemoryProgressPersistence()
         val link = QueueLink()
-        val logs = ArrayList<String>()
+        val actorA = ManualExec("actor-a"); val laneA = ManualExec("lane-a")
+        val actorB = ManualExec("actor-b"); val laneB = ManualExec("lane-b")
+        init {
+            link.execs = listOf(actorA, laneA, actorB, laneB)
+            link.mainThread = Thread.currentThread()
+        }
+        val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
         var now = 1_000_000L
         var managerA: TvLinkProgressSyncManager? = null
         var managerB: TvLinkProgressSyncManager? = null
@@ -128,6 +155,7 @@ class ProgressSyncManagerTest {
                 isSyncEnabled = { aEnabled },
                 clock = { now + aSkew },
                 log = { logs += "A:$it" },
+                actor = actorA, lane = laneA,
             )
         }
         val managerBRef: TvLinkProgressSyncManager by lazy {
@@ -139,6 +167,7 @@ class ProgressSyncManagerTest {
                 isSyncEnabled = { bEnabled },
                 clock = { now + bSkew },
                 log = { logs += "B:$it" },
+                actor = actorB, lane = laneB,
             )
         }
 
@@ -187,7 +216,7 @@ class ProgressSyncManagerTest {
         rig.connect()
         // Finish on A removes B's card too.
         rig.managerARef.onLocalResumeRemovedForTest(-202, finishedByPlayer = true, nowMs = 8_000L)
-        rig.portA.removeResume(-202)
+        rig.portA.resumes.remove(-202)
         rig.link.pump()
         assertNull("finish removal clears B upstream card", rig.portB.resumes[-202])
         assertNull(rig.managerBRef.currentState()?.cards?.values?.firstOrNull { !it.finishedRemoved })
@@ -200,7 +229,7 @@ class ProgressSyncManagerTest {
         rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 9_100L, false)
         rig.link.pump()
         rig.managerBRef.onLocalResumeRemovedForTest(-202, finishedByPlayer = false, nowMs = 10_000L)
-        rig.portB.removeResume(-202)
+        rig.portB.resumes.remove(-202)
         rig.link.pump()
         assertNotNull("A keeps card after B hand removal", rig.portA.resumes[-202])
         assertNull("B card stays gone", rig.managerBRef.currentState()?.cards?.values?.firstOrNull { !it.finishedRemoved })
@@ -314,7 +343,7 @@ class ProgressSyncManagerTest {
         rig.link.pump()
         assertEquals(80_000L, rig.portB.positions[-1001]?.positionMs)
         rig.managerARef.onLocalResumeRemovedForTest(-202, finishedByPlayer = true, nowMs = 8_000L)
-        rig.portA.removeResume(-202)
+        rig.portA.resumes.remove(-202)
         rig.link.pump()
         assertNull("imported key finish removal clears upstream", rig.portB.resumes[-202])
 
@@ -473,6 +502,8 @@ class ProgressSyncManagerTest {
         val rig2 = Rig(aIsTv = true, bIsTv = true)
         rig2.portB.backupHeaders[-202] = ProgressStoredHeader("P", "https://media.example/show?opaque=1", "TvSeries", "Backup Show", null, 50L)
         rig2.portB.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 1_000L, false)
+        rig2.managerBRef.currentState() // state exists (it is created when the peer is approved)
+        rig2.portB.resumes.clear() // upstream drops the whole folder, then the hook runs
         rig2.managerBRef.onLocalAllResumeRemoved(5_000L)
         rig2.portA.seed()
         rig2.managerARef.onLocalResumeWriteForTest(-202, -1001, 2, 1, 1_000L)
