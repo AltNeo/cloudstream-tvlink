@@ -20,6 +20,8 @@ import kotlinx.coroutines.launch
 internal data class PhoneRemoteState(
     /** A live session with the TV exists. */
     val linked: Boolean = false,
+    /** Lost a previously live session and is waiting for reconnect. */
+    val reconnecting: Boolean = false,
     /** The TV answered with a remote status for this session (old TVs never do). */
     val supported: Boolean = false,
     val front: Boolean = true,
@@ -89,12 +91,17 @@ internal class PhoneRemoteController(
 
     private fun onTarget(target: TvLinkPhoneTarget?) = synchronized(lock) {
         if (target != null && sameSession(current, target)) return@synchronized
+        val hadLiveLink = current != null && mutable.value.linked
         current = target
         beat?.cancel(); beat = null // lost link releases a held key; nothing replays on reconnect
         debounce?.cancel(); debounce = null
         lastSq = -1L
         typed = ""
-        mutable.value = PhoneRemoteState(linked = target != null, lastTvMessageMs = lastTvMessage)
+        mutable.value = PhoneRemoteState(
+            linked = target != null,
+            reconnecting = target == null && hadLiveLink,
+            lastTvMessageMs = lastTvMessage,
+        )
         if (target == null) {
             early.clear()
         } else {

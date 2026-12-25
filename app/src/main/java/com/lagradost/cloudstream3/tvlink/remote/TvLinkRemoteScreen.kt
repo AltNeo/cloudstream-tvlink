@@ -60,6 +60,8 @@ import androidx.compose.ui.window.DialogProperties
 import com.lagradost.cloudstream3.lanlink.wire.RemoteKeyCode
 import com.lagradost.cloudstream3.tvlink.TvLink
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 
 /** User-facing strings and pure status logic for the remote screen. */
 internal object RemoteScreenText {
@@ -73,7 +75,7 @@ internal object RemoteScreenText {
 
     /** [tvHeardRecently]: the TV sent any TV Link message in the last 10 s, so silence is not "old version". */
     fun status(state: PhoneRemoteState, waitedForStatus: Boolean, tvHeardRecently: Boolean = false): String = when {
-        !state.linked -> NOT_CONNECTED
+        !state.linked -> if (state.reconnecting) WAITING else NOT_CONNECTED
         !state.supported -> when {
             !waitedForStatus -> "Connecting to the remote..."
             tvHeardRecently -> WAITING
@@ -98,6 +100,35 @@ internal object RemoteScreenText {
         "next" -> ImeAction.Next
         "none" -> ImeAction.Default
         else -> ImeAction.Done
+    }
+}
+
+/** Visibility is independent of the media bar, sheet, page or TV player state. */
+internal object TvLinkRemoteVisibility {
+    fun visible(userRequestedOpen: Boolean, tvLinkAvailable: Boolean): Boolean =
+        userRequestedOpen && tvLinkAvailable
+}
+
+/**
+ * Process-level remote screen request. The screen is hosted from the activity-root overlay, not
+ * inside the media bar/sheet/player, so it survives player close, episode changes, navigation and
+ * activity rotation until the user closes it or TV Link is gone.
+ */
+internal object TvLinkRemoteHost {
+    private val mutableTvName = MutableStateFlow<String?>(null)
+    val tvName: StateFlow<String?> = mutableTvName
+
+    fun open(tvName: String) {
+        if (TvLink.phoneRemote == null) return
+        mutableTvName.value = tvName.trim().take(64).ifBlank { "TV" }
+    }
+
+    fun close() {
+        mutableTvName.value = null
+    }
+
+    internal fun clear() {
+        mutableTvName.value = null
     }
 }
 

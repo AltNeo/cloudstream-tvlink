@@ -287,6 +287,22 @@ internal fun TvLinkHandoffHostContent(
         consentPromptToShow(consentState, uiRole, resumed, eligible)
     }
 
+    val remoteName by com.lagradost.cloudstream3.tvlink.remote.TvLinkRemoteHost.tvName.collectAsState()
+    val remoteAvailable = role == TvLinkUiRole.PHONE && TvLink.phoneRemote != null
+    val showRemote = role == TvLinkUiRole.PHONE && resumed &&
+        com.lagradost.cloudstream3.tvlink.remote.TvLinkRemoteVisibility.visible(
+            userRequestedOpen = remoteName != null,
+            tvLinkAvailable = remoteAvailable,
+        )
+    if (role == TvLinkUiRole.PHONE && remoteName != null && !remoteAvailable) {
+        LaunchedEffect(Unit) { com.lagradost.cloudstream3.tvlink.remote.TvLinkRemoteHost.close() }
+    }
+    if (showRemote) {
+        com.lagradost.cloudstream3.tvlink.remote.TvLinkRemoteDialog(
+            tvName = remoteName ?: "TV",
+            onDismiss = com.lagradost.cloudstream3.tvlink.remote.TvLinkRemoteHost::close,
+        )
+    }
     Box(modifier = Modifier.fillMaxSize()) {
         phone?.let { parts ->
             val ui by parts.controller.state.collectAsState()

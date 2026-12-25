@@ -211,4 +211,23 @@ class RemoteUnitTest {
         assertTrue(threads.none { it === caller })
         assertEquals(listOf(1, 3), got.toList()) // in order, the stale 2 replaced by 3
     }
+    @Test fun remote_visibility_depends_only_on_user_open_and_tvlink_availability() {
+        assertFalse(TvLinkRemoteVisibility.visible(userRequestedOpen = false, tvLinkAvailable = true))
+        assertFalse(TvLinkRemoteVisibility.visible(userRequestedOpen = true, tvLinkAvailable = false))
+        assertTrue(TvLinkRemoteVisibility.visible(userRequestedOpen = true, tvLinkAvailable = true))
+    }
+
+    @Test fun losing_and_regaining_the_link_shows_waiting_while_reconnecting() {
+        val targets = MutableStateFlow(listOf(tvA))
+        val c = controller(targets, ArrayList())
+        c.onStatus(tvA, RemoteStatus(1, front = true))
+        assertTrue(c.state.value.linked)
+        targets.value = emptyList()
+        assertTrue(c.state.value.reconnecting)
+        assertEquals(RemoteScreenText.WAITING, RemoteScreenText.status(c.state.value, true))
+        targets.value = listOf(tvB)
+        assertTrue(c.state.value.linked)
+        assertFalse(c.state.value.reconnecting)
+    }
+
 }
