@@ -151,6 +151,7 @@ internal object TvLinkProgressRuntime {
     fun onSettingChanged(peerId: String) { manager?.onSyncSettingChanged(peerId) }
     fun onPlayerActive(rawEpisodeId: Int?) { manager?.onPlayerActive(rawEpisodeId) }
     fun onPlayerClosed() { manager?.onPlayerClosed() }
+    fun onUpstreamRestored() { manager?.onUpstreamRestored() }
     fun onAppBackground() { manager?.flushNow() }
 
     /** An account was deleted: forget its sync state and backups (the TV Link binding is revoked by TvLink). */

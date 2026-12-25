@@ -73,6 +73,9 @@ internal class TvLinkProgressSyncManager(
     private val sessions = LinkedHashMap<String, SyncSession>()
     private var activeRawEpisodeId: Int? = null
     @Volatile private var playerAttached = false
+    private var lastPlayingSaveMs = Long.MIN_VALUE / 2
+    private var restoreMode = false
+    private companion object { const val PLAYING_SAVE_MS = 5_000L }
     @Volatile private var attachedEpisodeHint: Int? = null
     private var persistPending = false
     private var summaryPending = false
@@ -105,9 +108,8 @@ internal class TvLinkProgressSyncManager(
         val ids = try { port.readResumeIds().sorted() } catch (_: Throwable) { return "" }
         val sb = StringBuilder()
         for (id in ids) {
-            val episode = try { port.readResume(id)?.episodeId } catch (_: Throwable) { null }
-            val stamp = try { port.readResume(id)?.updateTime } catch (_: Throwable) { null }
-            sb.append(id).append(':').append(episode ?: 0).append('@').append(stamp ?: 0L).append(';')
+            val r = try { port.readResume(id) } catch (_: Throwable) { null } // one read per entry
+            sb.append(id).append(':').append(r?.episodeId ?: 0).append('@').append(r?.updateTime ?: 0L).append(';')
         }
         return ids.size.toString() + "-" + sb.toString().hashCode().toString(16)
     }
@@ -228,32 +230,41 @@ internal class TvLinkProgressSyncManager(
         if (port.currentProfileKey() == key) value.copy(fingerprint = fingerprintNow()) else value
 
     /** Stores [updated] as the live state; disk write is debounced unless [now]. */
-    private fun persistLocked(updated: PersistedProgress, now: Boolean = false) {
+    private fun persistLocked(updated: PersistedProgress, now: Boolean = false, flushDelayMs: Long = debounceMs) {
         val key = loadedProfileKey ?: return
         data = updated
         if (now) {
+            flushTimer?.cancel(); flushTimer = null // the pending trailing flush is covered by this save
             persistence.save(key, stamped(key, updated))
             persistPending = false
+            if (summaryPending) scheduleFlushLocked() // the summary still goes out on its own timer
         } else {
             persistPending = true
-            scheduleFlushLocked()
+            scheduleFlushLocked(flushDelayMs)
         }
     }
 
-    private fun scheduleFlushLocked() {
+    private fun scheduleFlushLocked(delayMs: Long = debounceMs) {
         if (flushTimer != null) return
-        flushTimer = actor.schedule(debounceMs) { flushTimer = null; flushLocked() }
+        flushTimer = actor.schedule(delayMs) { flushTimer = null; flushLocked(fromTimer = true) }
     }
 
     /** Writes pending state and sends the summary to live sessions; also called on player close. */
-    private fun flushLocked() {
+    private fun flushLocked(fromTimer: Boolean = false) {
         flushTimer?.cancel()
         flushTimer = null
         val current = data ?: return
         val key = loadedProfileKey ?: return
         if (persistPending) {
-            persistPending = false
-            persistence.save(key, stamped(key, current))
+            val sinceSave = clock() - lastPlayingSaveMs
+            if (fromTimer && playerAttached && sinceSave < PLAYING_SAVE_MS) {
+                // Playing: the summary may go out, but the state is written at most every 5 s.
+                scheduleFlushLocked((PLAYING_SAVE_MS - sinceSave).coerceAtLeast(1L))
+            } else {
+                persistPending = false
+                lastPlayingSaveMs = clock()
+                persistence.save(key, stamped(key, current))
+            }
         }
         if (summaryPending) {
             summaryPending = false
@@ -425,8 +436,31 @@ internal class TvLinkProgressSyncManager(
         if (!mine(event.account)) return // saved under another account: never lands in this one
         val current = ensureDataLocked() ?: return
         // While a player is attached every tick is saved at once: pause/background/kill must not lose the viewing.
-        persistLocked(posWriteLocked(current, episodeId, event), now = playerAttached)
+        val t = clock()
+        val due = playerAttached && t - lastPlayingSaveMs >= PLAYING_SAVE_MS
+        if (due) lastPlayingSaveMs = t
+        persistLocked(
+            posWriteLocked(current, episodeId, event), now = due,
+            flushDelayMs = if (playerAttached) (PLAYING_SAVE_MS - (t - lastPlayingSaveMs)).coerceIn(0L, PLAYING_SAVE_MS) else debounceMs,
+        )
         summaryDirtyLocked()
+    }
+
+    /**
+     * CloudStream restored a backup: every value that differs from our state is taken as undated, so a
+     * restored (older) position never inherits the newer date and is never pushed as "latest".
+     */
+    fun onUpstreamRestored() {
+        if (!TvLinkProgressHooks.active) return
+        actor.execute {
+            flushLocked()
+            val cur = ensureDataLocked() ?: return@execute
+            restoreMode = true
+            try {
+                persistLocked(reconcileKeysLocked(cur, cur.episodeInfos.keys.toList(), cur.state.cards.keys.toList()), now = true)
+                summaryDirtyLocked()
+            } finally { restoreMode = false }
+        }
     }
 
     /** App went to the background: write pending state now. */
@@ -1008,7 +1042,7 @@ internal class TvLinkProgressSyncManager(
                 // A DATED record stays dated: upstream was written after that save, so its time is a safe
                 // lower bound and the viewing is not lost to an older, farther place elsewhere.
                 // No record or an undated one: undated, so it can never beat a dated value.
-                val keepDate = rec != null && rec.dated
+                val keepDate = rec != null && rec.dated && !restoreMode
                 cur = cur.copy(
                     state = cur.state.copy(
                         positions = cur.state.positions + (

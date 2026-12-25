@@ -929,6 +929,48 @@ class ProgressSyncManagerTest {
     }
 
     @Test
+    fun while_playing_the_state_is_saved_about_every_five_seconds_and_at_once_on_close() {
+        val rig = Rig()
+        rig.portA.seed()
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 1, 1, 1_000L, false)
+        rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 1, 1, 1_000L)
+        rig.connect(); rig.link.pump()
+        rig.managerARef.onPlayerActive(-1001)
+        rig.actorA.drain(advanceMs = 3_000L)
+        val before = rig.persistA.saves
+        for (sec in 1..10) { // one tick per second for 10 s
+            rig.now += 1_000L
+            rig.portA.positions[-1001] = ProgressStoredPosition(sec * 1_000L + 20_000L, 300_000L)
+            rig.managerARef.onLocalPosWriteForTest(-1001, sec * 1_000L + 20_000L, 300_000L, rig.now)
+            rig.actorA.drain(advanceMs = 1_000L)
+        }
+        val during = rig.persistA.saves - before
+        assertTrue("saves while playing are throttled (was $during over 10 s)", during in 1..3)
+        val beforeClose = rig.persistA.saves
+        rig.managerARef.onLocalPosWriteForTest(-1001, 40_000L, 300_000L, rig.now + 10)
+        rig.managerARef.onPlayerClosed()
+        rig.actorA.drain(advanceMs = 0L)
+        assertTrue("closing saves at once", rig.persistA.saves > beforeClose)
+    }
+
+    @Test
+    fun after_a_cloudstream_restore_even_a_small_one_values_stay_undated() {
+        val rig = Rig()
+        rig.portA.seed()
+        rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 2, 1, 2_000L)
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 2_000L, false)
+        rig.managerARef.onLocalPosWriteForTest(-1001, 50_000L, 300_000L, 2_100L)
+        rig.portA.positions[-1001] = ProgressStoredPosition(50_000L, 300_000L)
+        rig.connect(); rig.link.pump()
+        rig.portA.positions[-1001] = ProgressStoredPosition(10_000L, 300_000L) // restored, older
+        rig.managerARef.onUpstreamRestored()
+        rig.actorA.drain(advanceMs = 0L)
+        val rec = rig.managerARef.currentState()!!.positions.values.single()
+        assertEquals(10_000L, rec.positionMs)
+        assertFalse("a restored value never inherits the newer date", rec.dated)
+    }
+
+    @Test
     fun b1_a_hand_removal_is_on_disk_before_the_debounce_so_a_kill_cannot_bring_the_card_back() {
         val rig = Rig()
         rig.portA.seed()
