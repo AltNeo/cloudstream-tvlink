@@ -965,4 +965,52 @@ class ActorPhoneReviewCoverageTest {
         } finally { h.stop() }
     }
 
+    @Test
+    fun lock_right_after_play_tap_with_slow_search_sends_with_existing_binding() = runBlocking<Unit> {
+        val readEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseRead = java.util.concurrent.CountDownLatch(1)
+        val cache = FakeCache().also { c ->
+            c.onRead = {
+                readEntered.countDown()
+                releaseRead.await(3, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        }
+        val port = SessionPort(context(eligible = true))
+        val h = Harness(cache = cache, sessionPort = port)
+        try {
+            seed(h.store)
+            val req = request("op-slow-locked")
+            val job = h.launchSend(req)
+            assertTrue("preflight entered", readEntered.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            port.session = context(eligible = false) // phone locked while links resolve
+            releaseRead.countDown()
+            val deadline = System.nanoTime() + 3_000_000_000L
+            while (h.transport.handoffs.isEmpty() && System.nanoTime() < deadline) delay(10)
+            assertEquals("handoff sent while locked using binding", 1, h.transport.handoffs.size)
+            assertTrue("no consent offered", h.transport.offers.isEmpty())
+            assertTrue("no consent decision", h.transport.decisions.isEmpty())
+            job.cancel()
+        } finally {
+            releaseRead.countDown()
+            h.stop()
+        }
+    }
+
+    @Test
+    fun consent_refused_while_locked_without_existing_binding() = runBlocking<Unit> {
+        val h = Harness(sessionPort = SessionPort(context(eligible = false)))
+        try {
+            val job = h.launchSend(request("op-consent-locked"))
+            val update = awaitUpdate(h.backend, "op-consent-locked") {
+                it is TvHandoffStatus.CantPlay && it.failure == HandoffFailure.NOT_READY
+            }
+            assertEquals(HandoffFailure.NOT_READY, (update.status as TvHandoffStatus.CantPlay).failure)
+            job.join()
+            assertTrue("consent must not start while locked", h.transport.offers.isEmpty())
+            assertTrue(h.transport.decisions.isEmpty())
+            assertTrue(h.transport.handoffs.isEmpty())
+            assertTrue(h.store.bindingFor(peerId) == null)
+        } finally { h.stop() }
+    }
+
 }

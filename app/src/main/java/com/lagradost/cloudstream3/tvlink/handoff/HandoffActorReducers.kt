@@ -326,7 +326,7 @@ private class PhoneRun(initial: PhoneActorState) {
         effects += PhoneNotice(eid, op.origin, op.actorOpId, HandoffText.ALREADY_SENDING, at, at)
         return this
     }
-    private fun gateFailure(op: PhoneReducerOperation): HandoffFailure? {
+    private fun gateFailure(op: PhoneReducerOperation, requireHost: Boolean = true): HandoffFailure? {
         val ctx = st.ctx ?: return HandoffFailure.DISCONNECTED
         if (ctx.origin() != op.origin) return HandoffFailure.DISCONNECTED
         val s = ctx.session
@@ -334,7 +334,8 @@ private class PhoneRun(initial: PhoneActorState) {
         val p = s.localProfile ?: return HandoffFailure.PHONE_PROFILE_LOCKED
         if (p.locked) return HandoffFailure.PHONE_PROFILE_LOCKED
         if (p != op.phoneProfile) return HandoffFailure.PROFILE_MISMATCH
-        if (!s.playGranted || !s.eligibleLocalHost || !s.localAuthorized) return HandoffFailure.NOT_READY
+        val allowed = if (requireHost) s.isConsentEligible() else s.canSendWithBinding()
+        if (!allowed) return HandoffFailure.NOT_READY
         return null
     }
     private fun checkGate(op: PhoneReducerOperation, at: Long): Boolean {
@@ -401,7 +402,7 @@ private class PhoneRun(initial: PhoneActorState) {
         if (profile?.locked == true) { reject(HandoffFailure.PHONE_PROFILE_LOCKED); return }
         if (profile == null || !ProfileBindingBounds.isValidProfile(profile)) { reject(HandoffFailure.PROFILE_MISMATCH); return }
         if (ctx.session.authenticatedPeerId != event.peerId) { reject(HandoffFailure.NOT_READY); return }
-        if (!ctx.session.playGranted || !ctx.session.eligibleLocalHost || !ctx.session.localAuthorized) { reject(HandoffFailure.NOT_READY); return }
+        if (!ctx.session.canSendWithBinding()) { reject(HandoffFailure.NOT_READY); return }
         if (ctx.origin() != event.origin) { reject(HandoffFailure.NOT_READY); return }
         val opId = nextOp()
         val op = PhoneReducerOperation(opId, req.operationId, event.peerId, event.tvName, req, ctx.origin(), profile, event.drops)
@@ -435,7 +436,7 @@ private class PhoneRun(initial: PhoneActorState) {
                     finishFailure(op, HandoffFailure.PHONE_PROFILE_LOCKED, null, hold = false, at = event.at)
                     return
                 }
-                if (!s.playGranted || !s.eligibleLocalHost || !s.localAuthorized) {
+                if (!s.canSendWithBinding()) {
                     finishFailure(op, HandoffFailure.NOT_READY, null, hold = false, at = event.at)
                     return
                 }
@@ -455,14 +456,14 @@ private class PhoneRun(initial: PhoneActorState) {
             }
             if (phase is PhonePlaying) {
                 if (profileChanged && new != null) revokeForCtx(new, old, event.at)
-                if (profileChanged || new == null || new.origin() != op.origin || !isLiveEligible(new.session) || new.session.localProfile != op.phoneProfile) {
+                if (profileChanged || new == null || new.origin() != op.origin || !new.session.canSendWithBinding() || new.session.localProfile != op.phoneProfile) {
                     st = st.copy(phase = PhoneIdle, status = TvHandoffStatus.Idle, inFlight = emptyMap())
                 }
                 return
             }
             if (phase is PhoneCancelled) {
                 if (profileChanged && new != null) revokeForCtx(new, old, event.at)
-                if (profileChanged || new == null || new.origin() != op.origin || !isLiveEligible(new.session) || new.session.localProfile != op.phoneProfile) {
+                if (profileChanged || new == null || new.origin() != op.origin || !new.session.canSendWithBinding() || new.session.localProfile != op.phoneProfile) {
                     st = st.copy(phase = PhoneIdle, status = TvHandoffStatus.Idle, inFlight = emptyMap())
                 }
                 return
@@ -474,11 +475,12 @@ private class PhoneRun(initial: PhoneActorState) {
             val f = if (new == null || new.origin() != op.origin) HandoffFailure.DISCONNECTED
             else {
                 val s = new!!.session
+                val allowed = if (phase is PhoneConsenting) s.isConsentEligible() else s.canSendWithBinding()
                 when {
                     !s.pinned || !s.authenticated -> HandoffFailure.DISCONNECTED
                     s.localProfile?.locked == true -> HandoffFailure.PHONE_PROFILE_LOCKED
                     s.localProfile != op.phoneProfile -> HandoffFailure.PROFILE_MISMATCH
-                    !s.playGranted || !s.eligibleLocalHost || !s.localAuthorized -> HandoffFailure.NOT_READY
+                    !allowed -> HandoffFailure.NOT_READY
                     else -> null
                 }
             }
@@ -515,6 +517,15 @@ private class PhoneRun(initial: PhoneActorState) {
                     val ref = ProfileBindingRef(bv.phoneAccountKeyIndex, bv.tvAccountKeyIndex, bv.bindingId)
                     startSend(op, ref, event.at)
                 } else {
+                    val p = ctx.session.localProfile
+                    if (p?.locked == true) {
+                        finishFailure(op, HandoffFailure.PHONE_PROFILE_LOCKED, null, at = event.at)
+                        return this
+                    }
+                    if (!ctx.session.isConsentEligible()) {
+                        finishFailure(op, HandoffFailure.NOT_READY, null, at = event.at)
+                        return this
+                    }
                     val eid = id()
                     add(PhoneNewId(eid, op.origin, op.actorOpId, IdPurpose.CONSENT_REQUEST_ID, event.at, event.at + ACTOR_EFFECT_BOUND_MS),
                         PendingEffect<PhoneInFlight>(PhoneInFlight.NewId(IdPurpose.CONSENT_REQUEST_ID), event.at + ACTOR_EFFECT_BOUND_MS))
@@ -753,7 +764,7 @@ private class PhoneRun(initial: PhoneActorState) {
                 val op = p.op
                 if (event.origin != op.origin || event.actorOpId != op.actorOpId) return drop("phone-foreign-status", event.at)
                 if (p.handoffId == null || event.status.id != p.handoffId) return drop("phone-status-id", event.at)
-                val f = gateFailure(op)
+                val f = gateFailure(op, requireHost = false)
                 if (f != null) { finishFailure(op, f, null, hold = f == HandoffFailure.DISCONNECTED, at = event.at); return this }
                 when (event.status.state) {
                     HandoffState.RECEIVED -> return this
