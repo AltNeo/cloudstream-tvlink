@@ -431,7 +431,9 @@ internal class TvLinkReceiverRuntime(
             reader?.cancel(true)
             transport?.let { live ->
                 synchronized(lock) { transports.remove(live) }
-                closeQuietly(live)
+                // Once a LiveSession exists only its closer frees the transport (under the writer lock, after
+                // the writer left); touching it here could zero the keys under a writer.
+                if (liveEntry == null) closeQuietly(live)
             }
             synchronized(lock) { sockets.remove(socket) }
             closeQuietly(socket)
@@ -767,7 +769,9 @@ internal class TvLinkReceiverRuntime(
         presence.publishPending()
         ownedListener?.close()
         ownedSockets.forEach(::closeQuietly)
-        ownedTransports.forEach(::closeQuietly)
+        // Transports of live sessions were released by closeLiveSession's closer above; only the rest is freed here.
+        val liveTransports = ownedSessions.map { it.transport }.toSet()
+        ownedTransports.filterNot { it in liveTransports }.forEach(::closeQuietly)
         pairingWindow.close()
         ownedAlarms?.cancel()
         ownedAcceptor?.shutdownNow()

@@ -52,7 +52,10 @@ internal class ReceiverSessionTransport(
     private val closeOnFailure: () -> Unit = {},
     private val authorizeControlCheck: () -> Boolean = { authorizePlayCheck() },
 ) : ReceiverHandoffSession, ProfileBindingTransport {
+    /** Guards withLive actions and the close transition only; never held across a socket write. */
     private val lock = Any()
+    /** Orders sequence numbers with their writes; a stuck socket write blocks other senders, never main callers. */
+    private val sendLock = Any()
     private val sequence = AtomicLong(0L)
     @Volatile
     private var closed = false
@@ -67,7 +70,7 @@ internal class ReceiverSessionTransport(
 
     fun authorizeControl(): Boolean = isLive() && authorizeControlCheck()
 
-    private fun encodeAndSend(build: () -> WireEnvelope): Boolean = synchronized(lock) {
+    private fun encodeAndSend(build: () -> WireEnvelope): Boolean = synchronized(sendLock) {
         if (closed || !liveCheck()) return false
         try {
             sendEnvelope(build())
