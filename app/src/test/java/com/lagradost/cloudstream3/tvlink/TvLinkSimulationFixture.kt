@@ -45,6 +45,7 @@ import com.lagradost.cloudstream3.tvlink.TvLaunchHostPort
 import com.lagradost.cloudstream3.tvlink.TvLaunchHostSnapshot
 import com.lagradost.cloudstream3.tvlink.TvLaunchSession
 import com.lagradost.cloudstream3.tvlink.player.EpisodeNavUi
+import com.lagradost.cloudstream3.tvlink.player.EpisodeOutboundLane
 import com.lagradost.cloudstream3.tvlink.player.PlayerBridgeController
 import com.lagradost.cloudstream3.tvlink.player.PlayerEpisodeTracker
 import com.lagradost.cloudstream3.tvlink.player.PlayerSnapshotBroadcaster
@@ -78,6 +79,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -111,7 +113,8 @@ internal class SimulationClock : AutoCloseable {
     fun nowNanos(): Long = synchronized(lock) { nowNanos }
     val nowMs: Long get() = nowNanos() / 1_000_000L
 
-    fun newScheduler(): SimulationScheduler = SimulationScheduler(this)
+    fun newScheduler(offloadActions: Boolean = false): SimulationScheduler =
+        SimulationScheduler(this, offloadActions)
 
     internal fun schedule(deadlineNanos: Long, action: () -> Unit): Task {
         val task = synchronized(lock) {
@@ -154,10 +157,16 @@ internal class SimulationClock : AutoCloseable {
 /** Per-owner virtual scheduler view; close cancels only this owner's alarms. */
 internal class SimulationScheduler(
     private val clock: SimulationClock,
+    private val offloadActions: Boolean = false,
 ) : PhoneDeadlineScheduler {
     private val closed = AtomicBoolean(false)
     private val owned = CopyOnWriteArraySet<SimulationClock.Task>()
     private val fired = AtomicLong(0L)
+    private val worker: ExecutorService? = if (offloadActions) {
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "tvlink-sim-scheduled").apply { isDaemon = true }
+        }
+    } else null
 
     val firedCount: Long get() = fired.get()
 
@@ -167,8 +176,25 @@ internal class SimulationScheduler(
         if (closed.get()) return TransportAlarm { }
         val task = clock.schedule(deadlineNanos) {
             if (!closed.get()) {
-                fired.incrementAndGet()
-                action()
+                val execute = {
+                    if (!closed.get()) {
+                        fired.incrementAndGet()
+                        action()
+                    }
+                }
+                val exec = worker
+                if (exec == null) {
+                    execute()
+                } else {
+                    val latch = CountDownLatch(1)
+                    try {
+                        exec.execute {
+                            try { execute() } finally { latch.countDown() }
+                        }
+                        latch.await()
+                    } catch (_: Throwable) {
+                    }
+                }
             }
         }
         owned += task
@@ -182,6 +208,7 @@ internal class SimulationScheduler(
         if (!closed.compareAndSet(false, true)) return
         owned.forEach { it.cancel() }
         owned.clear()
+        worker?.shutdownNow()
     }
 }
 
@@ -362,23 +389,17 @@ internal class SimTvPlayerBridge(
     private val tvName: String = "Living Room TV",
     private var defaultDurationMs: Long = 4L * 60L * 60L * 1000L,
     private val autoplayEnabled: () -> Boolean = { true },
+    private val runOnMain: (() -> Unit) -> Unit = { it() },
 ) : AutoCloseable, TvEpisodeNavTvHook {
     private val lock = Any()
     private var episodePort: TvLinkReceiverSessionPort? = null
-    private var episodeSenderSession: ReceiverSessionTransport? = null
+    @Volatile private var episodeSenderSession: ReceiverSessionTransport? = null
+    private val episodeOutbound = EpisodeOutboundLane(log = { TvLinkLog.log(it) })
     private val episodeTracker = PlayerEpisodeTracker(
         nowMs = { clock.nowMs },
         autoplayEnabled = autoplayEnabled,
-        sendRequest = { request ->
-            episodeSenderSession?.let { session ->
-                try { session.isLive() && session.sendContinueWatchingRequest(request) } catch (_: Throwable) { false }
-            } ?: false
-        },
-        sendCancel = { cancel ->
-            episodeSenderSession?.let { session ->
-                try { if (session.isLive()) session.sendContinueWatchingCancel(cancel) } catch (_: Throwable) {}
-            }
-        },
+        sendRequest = { request, onResult -> sendEpisodeRequest(request, onResult) },
+        sendCancel = { cancel -> sendEpisodeCancel(cancel) },
         launchStaged = { handoff, peer, done ->
             val port = episodePort
             if (port == null) done(false) else port.launchStagedEpisodeHandoff(handoff, peer, done)
@@ -416,6 +437,22 @@ internal class SimTvPlayerBridge(
 
     val episodeUi: EpisodeNavUi get() = episodeTracker.ui.value
     val episodeStaged: Boolean get() = episodeTracker.hasStagedHandoff()
+
+    private fun sendEpisodeRequest(
+        request: com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingRequest,
+        onResult: (Boolean) -> Unit,
+    ) {
+        episodeOutbound.sendRequest(
+            session = episodeSenderSession,
+            request = request,
+            isPending = episodeTracker::isRequestPending,
+            onResult = onResult,
+        )
+    }
+
+    private fun sendEpisodeCancel(cancel: com.lagradost.cloudstream3.lanlink.wire.ContinueWatchingCancel) {
+        episodeOutbound.sendCancel(episodeSenderSession, cancel)
+    }
 
     fun attachEpisodePort(port: TvLinkReceiverSessionPort) {
         episodePort = port
@@ -713,20 +750,22 @@ internal class SimTvPlayerBridge(
     }
 
     fun onEpisodeCommand(session: ReceiverSessionTransport, command: PlayerEpisodeCommand) {
-        synchronized(lock) {
-            if (closed) return
-            controller.refreshGeneration()?.let(broadcaster::publish)
-            val executed = controller.executeEpisodeCommand(
-                command = command,
-                authorized = { session.isLive() && session.authorizeControl() },
-                action = {
-                    episodeTracker.onCommand(command.action)
-                    true
-                },
-            )
-            if (executed) {
-                refreshEpisodeTracker()
-                publishAfterAction()
+        runOnMain {
+            synchronized(lock) {
+                if (closed) return@synchronized
+                controller.refreshGeneration()?.let(broadcaster::publish)
+                val executed = controller.executeEpisodeCommand(
+                    command = command,
+                    authorized = { session.isLive() && session.authorizeControl() },
+                    action = {
+                        episodeTracker.onCommand(command.action)
+                        true
+                    },
+                )
+                if (executed) {
+                    refreshEpisodeTracker()
+                    publishAfterAction()
+                }
             }
         }
     }
@@ -890,8 +929,16 @@ internal class TvLinkSimulationFixture(
 
     init {
         TvLinkLog.sink = { message -> logMessages += message }
+        TvLinkSocketWriteGuard.beforeSocketWrite = {
+            if (Thread.currentThread() === designatedMainThread) {
+                throw RuntimeException("NetworkOnMainThreadException")
+            }
+        }
     }
 
+    private val designatedMainThread: Thread = Thread.currentThread()
+    private val mainQueue = java.util.concurrent.ConcurrentLinkedQueue<() -> Unit>()
+    private val previousSocketGuard: (() -> Unit)? = TvLinkSocketWriteGuard.beforeSocketWrite
     private val bindExecutor: ExecutorService = Executors.newFixedThreadPool(2)
     private val tvLaunchHost = SimTvLaunchHost { generator -> onTvNavigate(generator) }
     var continueWatchingHook: ContinueWatchingTvHook? = null
@@ -905,6 +952,8 @@ internal class TvLinkSimulationFixture(
     private var phoneStateSink = kotlinx.coroutines.flow.MutableStateFlow(TvLinkPhoneState())
     private var phonePlayerSink = kotlinx.coroutines.flow.MutableStateFlow(PlayerRemoteView())
     private var receiverPort: TvLinkReceiverSessionPort? = null
+    @Volatile internal var tvSession: ReceiverSessionTransport? = null
+        private set
     private var receiverAuth: ReceiverLiveAuthorization? = null
     private var tvRuntime: TvLinkReceiverRuntime? = null
     private var tvBridge: SimTvPlayerBridge? = null
@@ -982,7 +1031,9 @@ internal class TvLinkSimulationFixture(
         tvBindingStore = ProfileBindingStore(tvBindingDir)
         val auth = receiverLiveAuthorization().also { it.authorizeMain() }
         receiverAuth = auth
-        val bridge = SimTvPlayerBridge(clock, tvDeviceName, tvPlayerDurationMs) { autoplayNextEnabled }
+        val bridge = SimTvPlayerBridge(clock, tvDeviceName, tvPlayerDurationMs, { autoplayNextEnabled }) {
+            runOnDesignatedMain(it)
+        }
         tvBridge = bridge
         val port = createProductionReceiverSessionPort(
             bindingStore = tvBindingStore,
@@ -1013,8 +1064,14 @@ internal class TvLinkSimulationFixture(
             },
             onConsentState = { _, _ -> },
             resumePositionWriter = TvResumePositionWriter(tvResumeStore, Dispatchers.IO),
-            onPlayerSessionOpened = { session -> bridge.onSessionOpened(session) },
-            onPlayerSessionClosed = { session -> bridge.onSessionClosed(session) },
+            onPlayerSessionOpened = { session ->
+                tvSession = session
+                bridge.onSessionOpened(session)
+            },
+            onPlayerSessionClosed = { session ->
+                if (tvSession === session) tvSession = null
+                bridge.onSessionClosed(session)
+            },
             onPlayerCommand = { session, command -> bridge.onCommand(session, command) },
             onPlayerOptionCommand = { session, command -> bridge.onOptionCommand(session, command) },
             onPlayerVolumeCommand = { session, command -> bridge.onVolumeCommand(session, command) },
@@ -1032,7 +1089,7 @@ internal class TvLinkSimulationFixture(
         auth: ReceiverLiveAuthorization,
     ) {
         val priorScheduler = tvKeepAliveScheduler
-        val schedulerWrapper = clock.newScheduler()
+        val schedulerWrapper = clock.newScheduler(offloadActions = true)
         tvKeepAliveScheduler = schedulerWrapper
         var lastFailure: Throwable? = null
         repeat(8) {
@@ -1133,7 +1190,7 @@ internal class TvLinkSimulationFixture(
             maxRetryMillis = 400L,
             localDeviceName = { phoneDeviceName },
             sessionSchedulerFactory = {
-                clock.newScheduler().also { phoneKeepAliveSchedulers += it }
+                clock.newScheduler(offloadActions = true).also { phoneKeepAliveSchedulers += it }
             },
             sessionKeepAliveEnabled = keepAliveEnabled,
         )
@@ -1216,6 +1273,7 @@ internal class TvLinkSimulationFixture(
         phoneScope.launch { phoneWiring.backend.send(tvDeviceId, request) }
         val deadline = System.nanoTime() + 8_000_000_000L
         while (true) {
+            pumpMainQueue()
             val update = phoneWiring.backend.status.value
             val status = update.status
             if (update.operationId == operationId) {
@@ -1256,10 +1314,12 @@ internal class TvLinkSimulationFixture(
     suspend fun awaitPhoneView(timeoutMs: Long = 5_000L, predicate: (PlayerRemoteView) -> Boolean): PlayerRemoteView {
         val deadline = System.nanoTime() + timeoutMs * 1_000_000L
         while (System.nanoTime() < deadline) {
+            pumpMainQueue()
             val value = phoneController.state.value
             if (predicate(value)) return value
             delay(10)
         }
+        pumpMainQueue()
         val last = phoneController.state.value
         throw AssertionError("phone view timeout last=$last status=${phoneWiring.backend.status.value}")
     }
@@ -1290,6 +1350,7 @@ internal class TvLinkSimulationFixture(
     private suspend fun awaitPhoneTargetChangedToken(previousToken: String?) {
         val deadline = System.nanoTime() + 6_000_000_000L
         while (System.nanoTime() < deadline) {
+            pumpMainQueue()
             val target = phoneRuntime.targets.value.firstOrNull()
             if (target != null && target.sessionToken != previousToken) return
             delay(10)
@@ -1352,6 +1413,18 @@ internal class TvLinkSimulationFixture(
         phoneController.send(action, arg)
     }
 
+    /** Called on the designated main thread to exercise fatal phone-side socket write handling. */
+    internal fun sendPhoneCommandOnDesignatedMain(): Boolean {
+        val target = phoneRuntime.targets.value.firstOrNull() ?: return false
+        return phoneRuntime.sendPlayerCommandBlocking(
+            com.lagradost.cloudstream3.lanlink.wire.PlayerCommand("hardening", "gen", com.lagradost.cloudstream3.lanlink.wire.PlayerAction.pause),
+            target.peerId,
+            phoneDeviceId,
+            target.sessionToken,
+            target.sessionGeneration,
+        )
+    }
+
     fun sendPhoneEpisode(action: com.lagradost.cloudstream3.lanlink.wire.PlayerEpisodeAction) {
         phoneController.sendEpisode(action)
     }
@@ -1364,12 +1437,26 @@ internal class TvLinkSimulationFixture(
         requireNotNull(tvBridge).attachNativePlayer(episode, episodes, index)
     }
 
+    internal fun pumpMainQueue() {
+        while (true) {
+            val next = mainQueue.poll() ?: return
+            try { next() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun runOnDesignatedMain(block: () -> Unit) {
+        if (Thread.currentThread() === designatedMainThread) block() else mainQueue += block
+    }
+
     private suspend fun waitUntil(timeoutMs: Long, predicate: () -> Boolean) {
         val deadline = System.nanoTime() + timeoutMs * 1_000_000L
         while (System.nanoTime() < deadline) {
+            pumpMainQueue()
             if (predicate()) return
             delay(10)
         }
+        pumpMainQueue()
+        if (predicate()) return
         throw AssertionError("fixture condition timeout after ${timeoutMs}ms")
     }
 
@@ -1395,5 +1482,6 @@ internal class TvLinkSimulationFixture(
         try { bindExecutor.shutdownNow() } catch (_: Throwable) {}
         try { clock.close() } catch (_: Throwable) {}
         TvLinkLog.sink = previousLogSink
+        TvLinkSocketWriteGuard.beforeSocketWrite = previousSocketGuard
     }
 }

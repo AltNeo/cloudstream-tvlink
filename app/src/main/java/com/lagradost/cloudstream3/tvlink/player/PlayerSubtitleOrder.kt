@@ -161,6 +161,40 @@ internal object PlayerSubtitleOrder {
     }
 }
 
+
+/** Cleans a subtitle option label without dropping meaningful suffixes or repeating the language. */
+internal object PlayerSubtitleLabel {
+    fun label(originalName: String, nameSuffix: String, languageCode: String? = null): String {
+        val base = originalName.trim()
+        val suffix = nameSuffix.trim()
+        if (base.isEmpty()) return suffix
+        if (suffix.isEmpty()) return base
+        val tag = PlayerSubtitleOrder.normalizedLanguageTag(
+            SubtitleHelper.fromLanguageToTagIETF(languageCode, halfMatch = true)
+                ?: SubtitleHelper.fromLanguageToTagIETF(base, halfMatch = true),
+        )
+        val languageWords = if (tag == null) emptyList() else {
+            buildList {
+                SubtitleHelper.fromTagToEnglishLanguageName(tag)?.let { add(it) }
+                SubtitleHelper.fromTagToEnglishLanguageName(tag.substringBefore('-'))?.let { add(it) }
+                add(tag)
+                add(tag.substringBefore('-'))
+            }.filter { it.isNotBlank() }.distinctBy { it.lowercase(Locale.ROOT) }
+        }
+        val cleanedSuffix = suffix.split(Regex("\\s+"))
+            .filterNot { token ->
+                languageWords.any { word ->
+                    word.equals(token, ignoreCase = true) ||
+                        token.trim('.', ',', ':', ';', '-', '(', ')', '[', ']').equals(word, ignoreCase = true)
+                }
+            }
+            .joinToString(" ")
+            .trim()
+        if (cleanedSuffix.isEmpty() || cleanedSuffix.equals(base, ignoreCase = true)) return base
+        return "$base $cleanedSuffix"
+    }
+}
+
 /** Human-readable audio labels; never exposes "und" tokens or MIME types. */
 internal object PlayerAudioLabel {
     const val DEFAULT_AUDIO = "Default audio"

@@ -105,7 +105,7 @@ internal class PlayerEpisodeTracker(
     private val nowMs: () -> Long,
     private val autoplayEnabled: () -> Boolean,
     private val newRequestId: () -> String = { UUID.randomUUID().toString() },
-    private val sendRequest: (ContinueWatchingRequest) -> Boolean,
+    private val sendRequest: (ContinueWatchingRequest, (Boolean) -> Unit) -> Unit,
     private val sendCancel: (ContinueWatchingCancel) -> Unit = {},
     private val launchStaged: (Handoff, String?, (Boolean) -> Unit) -> Unit,
     private val nativePrevious: () -> Unit = {},
@@ -376,17 +376,55 @@ internal class PlayerEpisodeTracker(
             direction = direction,
             neighborEpisodeId = neighbor?.id,
         )
-        val sent = try { sendRequest(request) } catch (_: Throwable) { false }
-        if (!sent) {
-            closedRequestIds.add(id)
-            return false
-        }
         pendingRequestId = id
         pendingDirection = direction
         pendingKind = kind
         pendingManual = manual
         notice = null
+        try {
+            sendRequest(request) { ok -> onRequestSendResult(id, ok) }
+        } catch (_: Throwable) {
+            onRequestSendResult(id, false)
+        }
         return true
+    }
+
+    /** True while [requestId] is still the active send; used by the worker lane before sending. */
+    fun isRequestPending(requestId: String): Boolean = synchronized(lock) {
+        pendingRequestId == requestId && requestId !in closedRequestIds
+    }
+
+    /** Async worker send result; stale/cancelled results are dropped. Never holds a send lock. */
+    fun onRequestSendResult(requestId: String, ok: Boolean) {
+        synchronized(lock) {
+            if (requestId in closedRequestIds) return
+            if (pendingRequestId != requestId) return
+            if (ok) return
+            val kind = pendingKind
+            pendingRequestId = null
+            pendingDirection = null
+            pendingKind = RequestKind.NONE
+            pendingManual = false
+            closedRequestIds.add(requestId)
+            while (closedRequestIds.size > MAX_CLOSED_REQUESTS) closedRequestIds.remove(closedRequestIds.first())
+            when (kind) {
+                RequestKind.PREFETCH -> {
+                    prefetchFailed = true
+                    publishLocked()
+                }
+                RequestKind.END_RETRY -> {
+                    findingTitle = null
+                    failAfterRetryLocked()
+                }
+                RequestKind.MANUAL -> {
+                    findingTitle = null
+                    notice = EPISODE_UNREACHABLE_TEXT
+                    launchOnReady = false
+                    publishLocked()
+                }
+                RequestKind.NONE -> Unit
+            }
+        }
     }
 
     private fun launchStagedLocked(handoff: Handoff) {

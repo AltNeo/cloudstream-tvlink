@@ -146,7 +146,7 @@ class PlayerEpisodeWireTest {
         val tracker = PlayerEpisodeTracker(
             nowMs = { 0L },
             autoplayEnabled = { true },
-            sendRequest = { false },
+            sendRequest = { _, onResult -> onResult(false) },
             launchStaged = { _, _, done -> done(false) },
             nativePrevious = {},
             nativeNext = {},

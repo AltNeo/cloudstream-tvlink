@@ -21,6 +21,7 @@ import com.lagradost.cloudstream3.tvlink.player.PlayerOptionKeys
 import com.lagradost.cloudstream3.tvlink.player.PlayerQualityTruth
 import com.lagradost.cloudstream3.tvlink.player.PlayerRemoteSource
 import com.lagradost.cloudstream3.tvlink.player.PlayerSourceSwitch
+import com.lagradost.cloudstream3.tvlink.player.PlayerSubtitleLabel
 import com.lagradost.cloudstream3.tvlink.player.PlayerSubtitleOrder
 import com.lagradost.cloudstream3.tvlink.player.TvAudioVolumeMonitor
 import com.lagradost.cloudstream3.tvlink.player.playerGenerationKey
@@ -451,10 +452,11 @@ internal class PlayerRemotePort(
         for (entry in boundedWithSelected(subsList, subMax, selectedSub)) {
             val index = entry.index
             val sub = subsList[index]
-            val rawLabel = listOfNotNull(
-                sub.originalName.trim().takeIf { it.isNotEmpty() },
-                sub.nameSuffix.trim().takeIf { it.isNotEmpty() },
-            ).joinToString(" ")
+            val rawLabel = PlayerSubtitleLabel.label(
+                sub.originalName,
+                sub.nameSuffix,
+                sub.languageCode,
+            )
             subtitleRows += OptionRow(
                 PlayerOptionKeys.subtitleKey(sub),
                 labelOr(rawLabel, "Subtitle ${index + 1}"),

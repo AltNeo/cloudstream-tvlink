@@ -83,6 +83,12 @@ private class SocketTimedFrameSource(
     }
 }
 
+/** Test-only hook run when a socket frame is about to be written (after Noise encryption). */
+internal object TvLinkSocketWriteGuard {
+    @Volatile
+    var beforeSocketWrite: (() -> Unit)? = null
+}
+
 private class TvLinkSocketBinding(
     private val socket: Socket,
     private val transport: TimedInboundTransport,
@@ -106,6 +112,7 @@ private class TvLinkSocketBinding(
                 frame.write(source, offset, length)
                 length
             }, payload)
+            TvLinkSocketWriteGuard.beforeSocketWrite?.invoke()
             try {
                 val output = socket.getOutputStream()
                 output.write(frame.toByteArray())

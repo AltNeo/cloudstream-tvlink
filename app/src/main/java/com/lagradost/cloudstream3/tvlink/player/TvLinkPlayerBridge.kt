@@ -65,17 +65,12 @@ internal object TvLinkPlayerBridge : TvEpisodeNavTvHook {
     private val hosts = WeakHashMap<FragmentActivity, FragmentManager.FragmentLifecycleCallbacks>()
     private var episodePort: TvLinkReceiverSessionPort? = null
     @Volatile private var episodeSenderSession: ReceiverSessionTransport? = null
+    private val episodeOutbound = EpisodeOutboundLane(log = { TvLinkLog.log(it) })
     private val episodeTracker = PlayerEpisodeTracker(
         nowMs = ::nowMonotonic,
         autoplayEnabled = ::autoplayNextEnabled,
-        sendRequest = { request -> episodeSenderSession?.let { session ->
-            try { session.isLive() && session.sendContinueWatchingRequest(request) } catch (_: Throwable) { false }
-        } ?: false },
-        sendCancel = { cancel ->
-            episodeSenderSession?.let { session ->
-                try { if (session.isLive()) session.sendContinueWatchingCancel(cancel) } catch (_: Throwable) {}
-            }
-        },
+        sendRequest = { request, onResult -> sendEpisodeRequest(request, onResult) },
+        sendCancel = { cancel -> sendEpisodeCancel(cancel) },
         launchStaged = { handoff, peer, done ->
             val port = episodePort
             if (port == null) done(false) else port.launchStagedEpisodeHandoff(handoff, peer, done)
@@ -94,6 +89,19 @@ internal object TvLinkPlayerBridge : TvEpisodeNavTvHook {
     private var controllerSource: PlayerRemotePort? = null
     private var attachedFragment: GeneratorPlayer? = null
     private var periodicScheduled = false
+
+    private fun sendEpisodeRequest(request: ContinueWatchingRequest, onResult: (Boolean) -> Unit) {
+        episodeOutbound.sendRequest(
+            session = episodeSenderSession,
+            request = request,
+            isPending = episodeTracker::isRequestPending,
+            onResult = onResult,
+        )
+    }
+
+    private fun sendEpisodeCancel(cancel: ContinueWatchingCancel) {
+        episodeOutbound.sendCancel(episodeSenderSession, cancel)
+    }
 
     private fun localEpisodeAction(action: PlayerEpisodeAction) {
         onMain {
