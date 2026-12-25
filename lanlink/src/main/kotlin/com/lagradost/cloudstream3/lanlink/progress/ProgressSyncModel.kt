@@ -1,12 +1,14 @@
 package com.lagradost.cloudstream3.lanlink.progress
 
 import kotlin.math.abs
+import kotlinx.serialization.Serializable
 
 /**
  * Pure sync model for Continue Watching cards and episode positions. No Android/CloudStream
  * dependencies; the app adapts DataStore rows and exact identity matching into these records.
  * Keys are opaque stable identities owned by the adapter and are never logged.
  */
+@Serializable
 data class CardRecord(
     val cardKey: String,
     val episodeKey: String?,
@@ -18,6 +20,7 @@ data class CardRecord(
             "timeMs=$timeMs, finishedRemoved=$finishedRemoved)"
 }
 
+@Serializable
 data class PositionRecord(
     val episodeKey: String,
     val positionMs: Long,
@@ -59,6 +62,7 @@ fun progressClockOffset(peerSentAtMs: Long, localReceivedAtMs: Long): Long =
 fun progressConvertRemoteTime(remoteTimeMs: Long, peerOffsetMs: Long, localNowMs: Long): Long =
     (remoteTimeMs - peerOffsetMs).coerceAtMost(localNowMs)
 
+@Serializable
 data class ProgressSyncState(
     val cards: Map<String, CardRecord> = emptyMap(),
     val positions: Map<String, PositionRecord> = emptyMap(),
@@ -107,24 +111,22 @@ data class ProgressSyncState(
             timeMs = if (dated) timeMs else 0L,
             dated = dated,
         )
-        val merged = mergePosition(positions[episodeKey], incoming) ?: return this
-        return copy(positions = positions + (episodeKey to merged))
+        val next = if (dated) incoming else (mergePosition(positions[episodeKey], incoming) ?: incoming)
+        return copy(positions = positions + (episodeKey to next))
     }
 
     fun localResume(cardKey: String, episodeKey: String, timeMs: Long): ProgressSyncState {
         val incoming = CardRecord(cardKey, episodeKey, timeMs, finishedRemoved = false)
-        val merged = mergeCard(cards[cardKey], incoming) ?: return this
         return copy(
-            cards = cards + (cardKey to merged),
+            cards = cards + (cardKey to incoming),
             manualRemoved = manualRemoved - cardKey,
         )
     }
 
     fun localFinishRemove(cardKey: String, timeMs: Long): ProgressSyncState {
         val incoming = CardRecord(cardKey, null, timeMs, finishedRemoved = true)
-        val merged = mergeCard(cards[cardKey], incoming) ?: return this
         return copy(
-            cards = cards + (cardKey to merged),
+            cards = cards + (cardKey to incoming),
             manualRemoved = manualRemoved - cardKey,
         )
     }
