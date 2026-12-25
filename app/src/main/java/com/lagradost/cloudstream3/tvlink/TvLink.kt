@@ -55,6 +55,8 @@ internal object TvLink {
     private val handoffBackendDeferred = CompletableDeferred<TvLinkPhoneHandoff>()
     private var phoneRuntime: TvLinkPhoneRuntime? = null
     private var phonePlayerController: TvLinkPlayerController? = null
+    internal var phoneRemote: com.lagradost.cloudstream3.tvlink.remote.PhoneRemoteController? = null
+        private set
     private var phoneBindingStore: ProfileBindingStore? = null
     @Volatile
     private var phoneHandoffBackend: TvLinkPhoneHandoff? = null
@@ -127,6 +129,16 @@ internal object TvLink {
 
     internal fun lockscreenFinding(tvName: String) { mainScope.launch { lockscreen?.onFinding(tvName) } }
     internal fun lockscreenFindingEnded() { mainScope.launch { lockscreen?.onSendEnded() } }
+    private val remoteHost: com.lagradost.cloudstream3.tvlink.remote.TvRemoteHost? by lazy {
+        receiverContext?.let { ctx ->
+            com.lagradost.cloudstream3.tvlink.remote.TvRemoteHost(ctx.applicationContext, ::resumedActivity)
+        }
+    }
+
+    /** The CloudStream activity currently in front on the TV (null when the app is not in front). */
+    internal fun resumedActivity(): android.app.Activity? =
+        activities.keys.firstOrNull { it.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) }
+
     internal fun onLockscreenDismissed() { lockscreen?.onDismissed() }
     internal fun onLockscreenServiceStopped() { lockscreen?.onServiceStopped() }
     internal fun onLockscreenNetworkChanged(replaceLive: Boolean) { phoneRuntime?.onNetworkChanged(replaceLive) }
@@ -352,9 +364,11 @@ internal object TvLink {
                         },
                         onPlayerSessionOpened = { session ->
                             TvLinkPlayerBridge.onSessionOpened(session)
+                            remoteHost?.onSessionOpened(session)
                         },
                         onPlayerSessionClosed = { session ->
                             TvLinkPlayerBridge.onSessionClosed(session)
+                            remoteHost?.onSessionClosed(session)
                         },
                         onPlayerCommand = { session, command ->
                             TvLinkPlayerBridge.onCommand(session, command)
@@ -368,6 +382,7 @@ internal object TvLink {
                         onPlayerEpisodeCommand = { session, command ->
                             TvLinkPlayerBridge.onEpisodeCommand(session, command)
                         },
+                        onRemotePayload = { session, payload -> remoteHost?.onPayload(session, payload) },
                         continueWatchingHook = TvLinkContinueWatching,
                         phoneNameProvider = { peerId -> receiverState?.peer(peerId)?.name },
                     ).also { port ->
@@ -493,6 +508,15 @@ internal object TvLink {
         )
         playerController.start()
         phonePlayerController = playerController
+        com.lagradost.cloudstream3.tvlink.remote.PhoneRemoteController(
+            scope = mainScope,
+            targets = phone.targets,
+            send = { payload, t -> phone.sendRemote(payload, t.peerId, t.sessionToken, t.sessionGeneration) },
+        ).also { remote ->
+            phone.remoteInboundListener = { target, payload -> remote.onInbound(target, payload) }
+            remote.start()
+            phoneRemote = remote
+        }
         com.lagradost.cloudstream3.tvlink.lockscreen.TvLinkEpisodeNavRegistry.nav = playerController
         mountLockscreen(appContext, phone)
         if (bindingStore == null) {

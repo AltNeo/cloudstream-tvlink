@@ -534,6 +534,18 @@ internal fun TvLinkPlayerSheet(
                         }
                     }
 
+                    var padOpen by remember { mutableStateOf(false) }
+                    OutlinedButton(
+                        onClick = { padOpen = true },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    ) { Text("Open remote (D-pad and typing)") }
+                    if (padOpen) {
+                        com.lagradost.cloudstream3.tvlink.remote.TvLinkRemoteDialog(
+                            tvName = view.tvName,
+                            onDismiss = { padOpen = false },
+                        )
+                    }
+
                     val seekEnabled = PlayerMediaText.canSeek(view)
                     if (view.durationMs > 0L) {
                         var dragValue by remember(view.playerGen) { mutableStateOf<Float?>(null) }

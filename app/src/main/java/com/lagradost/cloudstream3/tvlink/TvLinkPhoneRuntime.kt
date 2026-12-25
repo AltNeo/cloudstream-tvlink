@@ -524,6 +524,33 @@ internal class TvLinkPhoneRuntime(
         }
     }
 
+    /** Remote keys/text for the exact live session; dropped (never queued) when it is not current. */
+    internal suspend fun sendRemote(
+        payload: Any,
+        expectedPeerId: String,
+        expectedSessionToken: String,
+        expectedSessionGeneration: Long,
+    ): Boolean = withContext(ioDispatcher) {
+        val localId = localDeviceId() ?: return@withContext false
+        sendEnvelopeBlocking(
+            expectedPeerId,
+            localId,
+            expectedSessionToken,
+            expectedSessionGeneration,
+        ) { sequence ->
+            when (payload) {
+                is com.lagradost.cloudstream3.lanlink.wire.RemoteKey -> WireCodec.remoteKeyEnvelope(payload, sequence)
+                is com.lagradost.cloudstream3.lanlink.wire.RemoteText -> WireCodec.remoteTextEnvelope(payload, sequence)
+                is com.lagradost.cloudstream3.lanlink.wire.RemoteSubmit -> WireCodec.remoteSubmitEnvelope(payload, sequence)
+                else -> throw IllegalArgumentException("unsupported remote payload")
+            }
+        }
+    }
+
+    /** Every TV -> phone payload of a live session (remote status included), for the remote screen. */
+    @Volatile
+    internal var remoteInboundListener: ((TvLinkPhoneTarget, Any) -> Unit)? = null
+
     override suspend fun sendContinueWatchingResult(
         result: ContinueWatchingResult,
         expectedPeerId: String,
@@ -1362,6 +1389,16 @@ internal class TvLinkPhoneRuntime(
         }
 
         private fun deliverInbound(payload: Any) {
+            remoteInboundListener?.invoke(
+                TvLinkPhoneTarget(
+                    peerId = peerId,
+                    displayName = state.peer(peerId)?.name,
+                    sessionToken = sessionToken,
+                    sessionGeneration = sessionGeneration,
+                ),
+                payload,
+            )
+            if (payload is com.lagradost.cloudstream3.lanlink.wire.RemoteStatus) return
             if (payload is com.lagradost.cloudstream3.lanlink.wire.ProgressClock ||
                 payload is com.lagradost.cloudstream3.lanlink.wire.ProgressSummaryPage ||
                 payload is com.lagradost.cloudstream3.lanlink.wire.ProgressRequestPage ||

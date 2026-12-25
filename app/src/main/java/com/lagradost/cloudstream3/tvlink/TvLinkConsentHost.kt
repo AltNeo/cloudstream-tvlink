@@ -171,6 +171,7 @@ internal class TvLinkReceiverSessionPort(
     private val onPlayerOptionCommand: (ReceiverSessionTransport, PlayerOptionCommand) -> Unit = { _, _ -> },
     private val onPlayerVolumeCommand: (ReceiverSessionTransport, PlayerVolumeCommand) -> Unit = { _, _ -> },
     private val onPlayerEpisodeCommand: (ReceiverSessionTransport, PlayerEpisodeCommand) -> Unit = { _, _ -> },
+    private val onRemotePayload: (ReceiverSessionTransport, Any) -> Unit = { _, _ -> },
     private val continueWatchingHook: ContinueWatchingTvHook? = null,
     private val phoneNameProvider: (String) -> String? = { null },
 ) : ReceiverSessionPort, ContinueWatchingTvPort, AutoCloseable {
@@ -436,6 +437,21 @@ internal class TvLinkReceiverSessionPort(
                 onPlayerEpisodeCommand(session, payload)
             } catch (error: Throwable) {
                 TvLinkFailureLog.log("player-episode", error)
+            }
+            return true
+        }
+        if (payload is com.lagradost.cloudstream3.lanlink.wire.RemoteKey ||
+            payload is com.lagradost.cloudstream3.lanlink.wire.RemoteText ||
+            payload is com.lagradost.cloudstream3.lanlink.wire.RemoteSubmit
+        ) {
+            if (!session.isLive() || !session.authorizeControl()) {
+                TvLinkLog.log("remote drop reason=unauthorized")
+                return true
+            }
+            try {
+                onRemotePayload(session, payload)
+            } catch (error: Throwable) {
+                TvLinkFailureLog.log("remote", error)
             }
             return true
         }

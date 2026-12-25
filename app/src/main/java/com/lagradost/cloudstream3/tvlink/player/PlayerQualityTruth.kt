@@ -18,6 +18,7 @@ internal object PlayerQualityTruth {
     fun hasVideoOverride(parameters: TrackSelectionParameters?): Boolean =
         parameters?.overrides?.values?.any { it.type == C.TRACK_TYPE_VIDEO } == true
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun from(parameters: TrackSelectionParameters?, videos: List<VideoTrack>): State {
         if (parameters == null) return State.Unknown
         val videoOverrides = parameters.overrides.values.filter { it.type == C.TRACK_TYPE_VIDEO }

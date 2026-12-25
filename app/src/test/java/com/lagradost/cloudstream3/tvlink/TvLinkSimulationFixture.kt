@@ -79,6 +79,9 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CopyOnWriteArraySet
+import com.lagradost.cloudstream3.tvlink.remote.TvEditField
+import com.lagradost.cloudstream3.tvlink.remote.TvRemoteCore
+import com.lagradost.cloudstream3.tvlink.remote.TvRemoteEnv
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -835,6 +838,51 @@ internal class SimTvPlayerBridge(
     }
 }
 
+/** Fake focused text field on the TV. */
+internal class SimEdit(
+    override var password: Boolean = false,
+    override var action: String = "search",
+    override var hint: String? = "Search",
+    override var text: String = "",
+) : TvEditField {
+    override val identity: Any get() = this
+    override val multiline: Boolean = false
+    val applied = CopyOnWriteArrayList<String>()
+    val submits = AtomicLong(0L)
+    val keyboardHides = AtomicLong(0L)
+    override fun replaceText(text: String) { this.text = text; applied += text }
+    override fun submit() { submits.incrementAndGet() }
+    override fun hideKeyboard() { keyboardHides.incrementAndGet() }
+}
+
+/** The TV app as seen by the remote: records keys, exposes a settable text field. */
+internal class SimRemoteEnv : TvRemoteEnv {
+    @Volatile var isFront = true
+    @Volatile var hasVolume = true
+    @Volatile var edit: SimEdit? = null
+    val keys = CopyOnWriteArrayList<com.lagradost.cloudstream3.lanlink.remote.RemoteKeySpec>()
+    override fun front() = isFront
+    override fun volumeSupported() = hasVolume
+    override fun focusedEdit(): TvEditField? = edit
+    override fun dispatch(spec: com.lagradost.cloudstream3.lanlink.remote.RemoteKeySpec): Boolean {
+        if (!isFront) return false
+        keys += spec
+        return true
+    }
+    /** Production runs this on the TV UI thread; the sim routes it to the designated main thread. */
+    @Volatile var poster: ((() -> Unit) -> Unit)? = null
+    override fun post(action: () -> Unit) { poster?.invoke(action) ?: action() }
+}
+
+internal fun SimulationClock.remoteTimers(): com.lagradost.cloudstream3.lanlink.remote.RemoteTimers =
+    object : com.lagradost.cloudstream3.lanlink.remote.RemoteTimers {
+        override fun nowMs() = this@remoteTimers.nowMs
+        override fun schedule(delayMs: Long, action: () -> Unit): com.lagradost.cloudstream3.lanlink.remote.RemoteTimerHandle {
+            val task = this@remoteTimers.schedule(this@remoteTimers.nowNanos() + delayMs * 1_000_000L, action)
+            return com.lagradost.cloudstream3.lanlink.remote.RemoteTimerHandle { task.cancel() }
+        }
+    }
+
 internal class SimTvLaunchHost(
     private val onLaunch: (RemoteLinkGenerator) -> Unit,
 ) : TvLaunchHostPort {
@@ -952,6 +1000,10 @@ internal class TvLinkSimulationFixture(
     private var phoneStateSink = kotlinx.coroutines.flow.MutableStateFlow(TvLinkPhoneState())
     private var phonePlayerSink = kotlinx.coroutines.flow.MutableStateFlow(PlayerRemoteView())
     private var receiverPort: TvLinkReceiverSessionPort? = null
+    val remoteEnv = SimRemoteEnv()
+    private var tvRemote: TvRemoteCore<ReceiverSessionTransport>? = null
+    lateinit var phoneRemote: com.lagradost.cloudstream3.tvlink.remote.PhoneRemoteController
+        private set
     @Volatile internal var tvSession: ReceiverSessionTransport? = null
         private set
     private var receiverAuth: ReceiverLiveAuthorization? = null
@@ -1035,6 +1087,15 @@ internal class TvLinkSimulationFixture(
             runOnDesignatedMain(it)
         }
         tvBridge = bridge
+        // Like production: UI-thread work on the designated main thread, status writes on a worker lane
+        // (the socket guard fails any write attempted on the designated main thread).
+        remoteEnv.poster = { runOnDesignatedMain(it) }
+        val statusLane = com.lagradost.cloudstream3.tvlink.remote.LatestWinsSender<com.lagradost.cloudstream3.lanlink.wire.RemoteStatus>()
+        val remote = TvRemoteCore<ReceiverSessionTransport>(
+            remoteEnv, clock.remoteTimers(),
+            { session -> { status -> statusLane.offer(session, status) { session.sendRemoteStatus(it) } } },
+        )
+        tvRemote = remote
         val port = createProductionReceiverSessionPort(
             bindingStore = tvBindingStore,
             launcher = com.lagradost.cloudstream3.tvlink.handoff.TvLauncher(
@@ -1067,11 +1128,14 @@ internal class TvLinkSimulationFixture(
             onPlayerSessionOpened = { session ->
                 tvSession = session
                 bridge.onSessionOpened(session)
+                remote.onSessionOpened(session)
             },
             onPlayerSessionClosed = { session ->
                 if (tvSession === session) tvSession = null
                 bridge.onSessionClosed(session)
+                remote.onSessionClosed(session)
             },
+            onRemotePayload = { session, payload -> remote.onPayload(session, payload) },
             onPlayerCommand = { session, command -> bridge.onCommand(session, command) },
             onPlayerOptionCommand = { session, command -> bridge.onOptionCommand(session, command) },
             onPlayerVolumeCommand = { session, command -> bridge.onVolumeCommand(session, command) },
@@ -1226,6 +1290,21 @@ internal class TvLinkSimulationFixture(
             cwResolvePlayback = { response, episode -> cwResolvePlayback(response, episode) },
         )
         phoneWiring = wiring
+        val virtualSleep: suspend (Long) -> Unit = { ms ->
+            val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val task = clock.schedule(clock.nowNanos() + ms * 1_000_000L) { gate.complete(Unit) }
+            try { gate.await() } finally { task.cancel() }
+        }
+        phoneRemote = com.lagradost.cloudstream3.tvlink.remote.PhoneRemoteController(
+            scope = scope,
+            targets = runtime.targets,
+            send = { payload, t -> runtime.sendRemote(payload, t.peerId, t.sessionToken, t.sessionGeneration) },
+            nowMs = { clock.nowMs },
+            sleep = virtualSleep,
+        ).also { remote ->
+            runtime.remoteInboundListener = { target, payload -> remote.onInbound(target, payload) }
+            remote.start()
+        }
         controller.start()
         com.lagradost.cloudstream3.tvlink.lockscreen.TvLinkEpisodeNavRegistry.nav = controller
         runtime.setForeground(true)
