@@ -1243,7 +1243,8 @@ internal class TvLinkSimulationFixture(
         val schedulerWrapper = clock.newScheduler(offloadActions = true)
         tvKeepAliveScheduler = schedulerWrapper
         var lastFailure: Throwable? = null
-        repeat(8) {
+        // A fixed port (restoreLink) can be held by another process for a moment: retry the bind for ~10 s.
+        repeat(if (bindPort != 0) 100 else 8) {
             val listenerPort = CompletableFuture<Int>()
             val runtime = TvLinkReceiverRuntime(
                 state = tvObserved,
@@ -1277,7 +1278,7 @@ internal class TvLinkSimulationFixture(
             } catch (failure: Throwable) {
                 lastFailure = failure
                 runtime.stop()
-                Thread.sleep(50L)
+                Thread.sleep(if (bindPort != 0) 100L else 50L)
             }
         }
         schedulerWrapper.close()
@@ -1535,13 +1536,26 @@ internal class TvLinkSimulationFixture(
     suspend fun restoreLink() {
         val port = requireNotNull(receiverPort)
         val auth = requireNotNull(receiverAuth)
-        startTvRuntime(tvPortNumber, port, auth)
-        awaitPhoneTargetChangedToken(downTargetToken)
+        // Rebinding the released port can lose a race with other processes on the host; if the phone has not
+        // reconnected after a while, restart the listener once more (bounded) instead of failing the test.
+        var lastFailure: AssertionError? = null
+        repeat(3) {
+            startTvRuntime(tvPortNumber, port, auth)
+            try {
+                awaitPhoneTargetChangedToken(downTargetToken, 8_000L)
+                return
+            } catch (failure: AssertionError) {
+                lastFailure = failure
+                tvRuntime?.stop()
+                tvRuntime = null
+            }
+        }
+        throw lastFailure ?: AssertionError("phone did not reconnect to TV")
     }
 
-    private suspend fun awaitPhoneTargetChangedToken(previousToken: String?) {
+    private suspend fun awaitPhoneTargetChangedToken(previousToken: String?, timeoutMs: Long = 30_000L) {
         // A pure wait: the phone's retry backoff is 100-400 ms, but a loaded build host can stall it for seconds.
-        val deadline = System.nanoTime() + 30_000_000_000L
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
         while (System.nanoTime() < deadline) {
             pumpMainQueue()
             val target = phoneRuntime.targets.value.firstOrNull()

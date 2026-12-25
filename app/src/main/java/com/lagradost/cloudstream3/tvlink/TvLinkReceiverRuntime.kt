@@ -481,6 +481,7 @@ internal class TvLinkReceiverRuntime(
         }
         presence.publishPending()
         if (!firstClose) return
+        live.closer.abortIo() // aborts a writer blocked in a socket write before anything else runs
         live.closeKeepAlive()
         val adapter = live.adapter
         if (adapter != null && adapter.markClosed()) {
@@ -491,8 +492,7 @@ internal class TvLinkReceiverRuntime(
             }
         }
         dispatchGate.closeSession(live.session)
-        closeQuietly(live.transport)
-        closeQuietly(live.socket)
+        live.closer.release() // transport is freed under the writer lock on a worker, never on this thread
     }
 
     private fun runLiveSession(live: LiveSession) {
@@ -785,6 +785,12 @@ internal class TvLinkReceiverRuntime(
         val attempt: Any,
     ) {
         val transportLock = Any()
+        private val keepAliveLock = Any()
+        val closer = TvLinkSessionCloser(
+            lock = transportLock,
+            closeSocket = { closeQuietly(socket) },
+            closeTransport = { closeQuietly(transport) },
+        )
         @Volatile
         var open: Boolean = true
         @Volatile
@@ -795,7 +801,7 @@ internal class TvLinkReceiverRuntime(
         fun acceptDisplayNameOnce(): Boolean = displayNameAccepted.compareAndSet(false, true)
 
         fun attachKeepAlive(sessionKeepAlive: TvLinkSessionKeepAlive) {
-            synchronized(transportLock) {
+            synchronized(keepAliveLock) {
                 if (!open) {
                     sessionKeepAlive.close()
                 } else {
@@ -806,7 +812,7 @@ internal class TvLinkReceiverRuntime(
         }
 
         fun closeKeepAlive() {
-            val owned = synchronized(transportLock) {
+            val owned = synchronized(keepAliveLock) {
                 val current = keepAlive
                 keepAlive = null
                 current

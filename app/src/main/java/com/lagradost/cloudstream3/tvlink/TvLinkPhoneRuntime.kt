@@ -1289,6 +1289,11 @@ internal class TvLinkPhoneRuntime(
         private val resourcesClosed = AtomicBoolean(false)
         private val transportLock = Any()
         private val monitorLock = Any()
+        private val closer = TvLinkSessionCloser(
+            lock = transportLock,
+            closeSocket = { closeQuietly(socket) },
+            closeTransport = { closeQuietly(transport) },
+        )
         private val outbox = TvLinkEnvelopeOutbox(
             lock = transportLock,
             isClosed = { closed.get() },
@@ -1436,8 +1441,8 @@ internal class TvLinkPhoneRuntime(
             } catch (_: Throwable) {
             }
             keepAlive?.close()
-            closeQuietly(socket)
-            synchronized(transportLock) { closeQuietly(transport) }
+            // Never wait for a writer: the socket first (aborts a blocked write), the transport on a worker.
+            closer.release()
             scheduler.close()
         }
 
