@@ -19,6 +19,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
 import android.os.IBinder
+import android.view.KeyEvent
 import android.util.Base64
 import androidx.core.app.NotificationCompat
 import com.lagradost.cloudstream3.R
@@ -91,9 +92,29 @@ class TvLinkPhoneService : Service() {
                 TvLink.onLockscreenDismissed()
                 stopSelf()
             }
+            Intent.ACTION_MEDIA_BUTTON -> handleMediaButtonIntent(intent)
             else -> intent?.action?.let { handle(it) }
         }
         return START_NOT_STICKY
+    }
+
+    private fun handleMediaButtonIntent(intent: Intent) {
+        if (localBusy()) return
+        val event = keyEventFrom(intent) ?: return
+        val playing = TvLink.lockscreenModel().value.view.playing
+        val action = MediaButtonPolicy.actionFor(event.keyCode, event.action, event.repeatCount, playing) ?: return
+        handle(action)
+    }
+
+    private fun keyEventFrom(intent: Intent): KeyEvent? = try {
+        if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT) as? KeyEvent
+        }
+    } catch (_: Throwable) {
+        null
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -114,6 +135,21 @@ class TvLinkPhoneService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private val callback = object : MediaSession.Callback() {
+        override fun onMediaButtonEvent(mediaButtonEvent: Intent): Boolean {
+            if (!localBusy()) {
+                val event = keyEventFrom(mediaButtonEvent)
+                if (event != null) {
+                    val playing = TvLink.lockscreenModel().value.view.playing
+                    val action = MediaButtonPolicy.actionFor(event.keyCode, event.action, event.repeatCount, playing)
+                    if (action != null) {
+                        handle(action)
+                        return true
+                    }
+                }
+            }
+            return super.onMediaButtonEvent(mediaButtonEvent)
+        }
+
         override fun onPlay() = handle(ACTION_PLAY)
         override fun onPause() = handle(ACTION_PAUSE)
         override fun onSkipToNext() = handle(ACTION_NEXT)
@@ -151,12 +187,29 @@ class TvLinkPhoneService : Service() {
         castActive = TvLink.castActive(),
     )
 
+    private fun mediaButtonReceiverIntent(): PendingIntent {
+        val intent = Intent(this, TvLinkPhoneService::class.java)
+            .setAction(Intent.ACTION_MEDIA_BUTTON)
+        return PendingIntent.getService(this, MEDIA_BUTTON_REQUEST_CODE, intent, PI_FLAGS)
+    }
+
     private fun createSession() {
         if (session != null) return
         try {
             session = MediaSession(this, "TvLinkRemote").apply {
                 setCallback(callback)
                 setFlags(MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS or MediaSession.FLAG_HANDLES_MEDIA_BUTTONS)
+                setMediaButtonReceiver(mediaButtonReceiverIntent())
+                val current = lastModel ?: TvLink.lockscreenModel().value
+                setPlaybackState(
+                    playbackState(
+                        LockscreenPlayback.from(
+                            current.view,
+                            TvLinkEpisodeNavRegistry.nav,
+                            current.waiting,
+                        ),
+                    ),
+                )
                 isActive = true
             }
         } catch (error: Throwable) {
@@ -432,6 +485,7 @@ class TvLinkPhoneService : Service() {
         const val ACTION_DISMISS = "tvlink.lockscreen.DISMISS"
         private const val CHANNEL_ID = "tvlink_remote"
         private const val NOTIFICATION_ID = 46911
+        private const val MEDIA_BUTTON_REQUEST_CODE = 46912
         private const val SEEK_STEP_MS = 10_000L
         private val PI_FLAGS = PendingIntent.FLAG_UPDATE_CURRENT or
             (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)

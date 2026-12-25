@@ -1,5 +1,6 @@
 package com.lagradost.cloudstream3.tvlink.lockscreen
 
+import android.view.KeyEvent
 import com.lagradost.cloudstream3.lanlink.wire.PlayerVolume
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -100,6 +101,55 @@ class LockscreenRenderTest {
         assertTrue(tv.sessionActive)
         assertTrue(tv.remoteVolume)
         assertTrue(tv.mediaCardVisible)
+    }
+
+    @Test
+    fun media_button_keys_map_to_the_existing_session_actions() {
+        assertEquals(
+            TvLinkPhoneService.ACTION_PLAY,
+            MediaButtonPolicy.actionFor(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.ACTION_DOWN, 0, playing = false),
+        )
+        assertEquals(
+            TvLinkPhoneService.ACTION_PAUSE,
+            MediaButtonPolicy.actionFor(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.ACTION_DOWN, 0, playing = true),
+        )
+        assertEquals(
+            TvLinkPhoneService.ACTION_PLAY,
+            MediaButtonPolicy.actionFor(KeyEvent.KEYCODE_HEADSETHOOK, KeyEvent.ACTION_DOWN, 0, playing = false),
+        )
+        assertEquals(
+            TvLinkPhoneService.ACTION_PAUSE,
+            MediaButtonPolicy.actionFor(KeyEvent.KEYCODE_HEADSETHOOK, KeyEvent.ACTION_DOWN, 0, playing = true),
+        )
+        assertEquals(
+            TvLinkPhoneService.ACTION_PLAY,
+            MediaButtonPolicy.actionFor(KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.ACTION_DOWN, 0, playing = false),
+        )
+        assertEquals(
+            TvLinkPhoneService.ACTION_PAUSE,
+            MediaButtonPolicy.actionFor(KeyEvent.KEYCODE_MEDIA_PAUSE, KeyEvent.ACTION_DOWN, 0, playing = true),
+        )
+        assertEquals(
+            TvLinkPhoneService.ACTION_NEXT,
+            MediaButtonPolicy.actionFor(KeyEvent.KEYCODE_MEDIA_NEXT, KeyEvent.ACTION_DOWN, 0, playing = true),
+        )
+        assertEquals(
+            TvLinkPhoneService.ACTION_PREV,
+            MediaButtonPolicy.actionFor(KeyEvent.KEYCODE_MEDIA_PREVIOUS, KeyEvent.ACTION_DOWN, 0, playing = true),
+        )
+        // Key-up, repeat and unknown keys are ignored (never double-toggle).
+        assertEquals(
+            null,
+            MediaButtonPolicy.actionFor(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.ACTION_UP, 0, playing = false),
+        )
+        assertEquals(
+            null,
+            MediaButtonPolicy.actionFor(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.ACTION_DOWN, 1, playing = false),
+        )
+        assertEquals(
+            null,
+            MediaButtonPolicy.actionFor(KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.ACTION_DOWN, 0, playing = false),
+        )
     }
 
 }

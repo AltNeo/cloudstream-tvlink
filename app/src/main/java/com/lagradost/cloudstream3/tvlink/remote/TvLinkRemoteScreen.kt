@@ -39,7 +39,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -59,6 +62,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.lagradost.cloudstream3.lanlink.wire.RemoteKeyCode
 import com.lagradost.cloudstream3.tvlink.TvLink
+import com.lagradost.cloudstream3.tvlink.clearActivityFocusAndKeyboard
+import com.lagradost.cloudstream3.tvlink.findUnderlyingActivity
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -167,11 +172,26 @@ internal fun TvLinkRemoteDialog(tvName: String, onDismiss: () -> Unit) {
     LaunchedEffect(state.supported) {
         while (!state.supported) { delay(2_000L); tick++ }
     }
+    val context = LocalContext.current
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val activity = remember(context) { context.findUnderlyingActivity() }
+    val dismiss: () -> Unit = {
+        focus.clearFocus(force = true)
+        keyboard?.hide()
+        clearActivityFocusAndKeyboard(activity)
+        onDismiss()
+    }
+    DisposableEffect(activity) {
+        // Do not keep focus in the page search box behind this dialog.
+        clearActivityFocusAndKeyboard(activity)
+        onDispose { clearActivityFocusAndKeyboard(activity) }
+    }
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = dismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        BackHandler(onBack = onDismiss)
+        BackHandler(onBack = dismiss)
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             TvLinkRemoteContent(
                 state = state,
@@ -184,7 +204,7 @@ internal fun TvLinkRemoteDialog(tvName: String, onDismiss: () -> Unit) {
                 onTap = controller::tap,
                 onText = controller::setText,
                 onSubmit = controller::submit,
-                onClose = onDismiss,
+                onClose = dismiss,
             )
         }
     }
@@ -280,6 +300,15 @@ private fun RemoteTextBox(
         if (state.text != field.text) field = TextFieldValue(state.text, TextRange(state.text.length))
     }
     val label = hint?.takeIf { it.isNotBlank() } ?: "Type on the TV"
+    val context = LocalContext.current
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val submit = {
+        focus.clearFocus(force = true)
+        keyboard?.hide()
+        clearActivityFocusAndKeyboard(context.findUnderlyingActivity())
+        onSubmit()
+    }
     OutlinedTextField(
         value = field,
         onValueChange = {
@@ -297,13 +326,13 @@ private fun RemoteTextBox(
             imeAction = RemoteScreenText.imeAction(action),
         ),
         keyboardActions = KeyboardActions(
-            onSearch = { onSubmit() }, onDone = { onSubmit() }, onGo = { onSubmit() },
-            onSend = { onSubmit() }, onNext = { onSubmit() },
+            onSearch = { submit() }, onDone = { submit() }, onGo = { submit() },
+            onSend = { submit() }, onNext = { submit() },
         ),
     )
     if (action != "none") {
         Button(
-            onClick = onSubmit,
+            onClick = { submit() },
             modifier = Modifier.fillMaxWidth().widthIn(min = 56.dp),
         ) { Text(RemoteScreenText.submitLabel(action)) }
     }
