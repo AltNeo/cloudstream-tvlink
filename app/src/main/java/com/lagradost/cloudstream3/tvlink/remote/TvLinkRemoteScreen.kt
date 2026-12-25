@@ -60,20 +60,30 @@ import androidx.compose.ui.window.DialogProperties
 import com.lagradost.cloudstream3.lanlink.wire.RemoteKeyCode
 import com.lagradost.cloudstream3.tvlink.TvLink
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 
 /** User-facing strings and pure status logic for the remote screen. */
 internal object RemoteScreenText {
     const val TITLE = "TV remote"
     const val CLOSE = "Close remote"
-    const val NOT_CONNECTED = "Not connected to the TV"
     const val NEEDS_UPDATE = "Update CloudStream on the TV to use the remote"
     const val OPEN_APP = "Open CloudStream on the TV"
     const val READY = "Ready"
     const val WAITING = "Waiting for the TV"
+    const val LINK_LOST_GRACE_MS = 8_000L
 
-    /** [tvHeardRecently]: the TV sent any TV Link message in the last 10 s, so silence is not "old version". */
-    fun status(state: PhoneRemoteState, waitedForStatus: Boolean, tvHeardRecently: Boolean = false): String = when {
-        !state.linked -> NOT_CONNECTED
+    /**
+     * [tvHeardRecently]: the TV sent any TV Link message in the last 10 s, so silence is not "old version".
+     * [waitedForLink]: 8 s elapsed without a link; the TV app may be in the background.
+     */
+    fun status(
+        state: PhoneRemoteState,
+        waitedForStatus: Boolean,
+        tvHeardRecently: Boolean = false,
+        waitedForLink: Boolean = waitedForStatus,
+    ): String = when {
+        !state.linked -> if (waitedForLink) OPEN_APP else WAITING
         !state.supported -> when {
             !waitedForStatus -> "Connecting to the remote..."
             tvHeardRecently -> WAITING
@@ -101,6 +111,35 @@ internal object RemoteScreenText {
     }
 }
 
+/** Visibility is independent of the media bar, sheet, page or TV player state. */
+internal object TvLinkRemoteVisibility {
+    fun visible(userRequestedOpen: Boolean, tvLinkAvailable: Boolean): Boolean =
+        userRequestedOpen && tvLinkAvailable
+}
+
+/**
+ * Process-level remote screen request. The screen is hosted from the activity-root overlay, not
+ * inside the media bar/sheet/player, so it survives player close, episode changes, navigation and
+ * activity rotation until the user closes it or TV Link is gone.
+ */
+internal object TvLinkRemoteHost {
+    private val mutableTvName = MutableStateFlow<String?>(null)
+    val tvName: StateFlow<String?> = mutableTvName
+
+    fun open(tvName: String) {
+        if (TvLink.phoneRemote == null) return
+        mutableTvName.value = tvName.trim().take(64).ifBlank { "TV" }
+    }
+
+    fun close() {
+        mutableTvName.value = null
+    }
+
+    internal fun clear() {
+        mutableTvName.value = null
+    }
+}
+
 @Composable
 internal fun TvLinkRemoteDialog(tvName: String, onDismiss: () -> Unit) {
     val controller = TvLink.phoneRemote
@@ -114,6 +153,12 @@ internal fun TvLinkRemoteDialog(tvName: String, onDismiss: () -> Unit) {
         waited = false
         delay(3_000L)
         waited = true
+    }
+    var waitedForLink by remember { mutableStateOf(false) }
+    LaunchedEffect(state.linked) {
+        waitedForLink = false
+        delay(RemoteScreenText.LINK_LOST_GRACE_MS)
+        waitedForLink = true
     }
     // Closing the screen mid-hold must release the key (queued off the main thread by the controller).
     DisposableEffect(controller) { onDispose { controller.releaseHeld() } }
@@ -133,6 +178,7 @@ internal fun TvLinkRemoteDialog(tvName: String, onDismiss: () -> Unit) {
                 tvName = tvName,
                 waitedForStatus = waited,
                 tvHeardRecently = tick >= 0 && controller.heardRecently(),
+                waitedForLink = waitedForLink,
                 onKeyDown = controller::keyDown,
                 onKeyUp = controller::keyUp,
                 onTap = controller::tap,
@@ -150,6 +196,7 @@ internal fun TvLinkRemoteContent(
     tvName: String,
     waitedForStatus: Boolean,
     tvHeardRecently: Boolean,
+    waitedForLink: Boolean = waitedForStatus,
     onKeyDown: (RemoteKeyCode) -> Unit,
     onKeyUp: (RemoteKeyCode) -> Unit,
     onTap: (RemoteKeyCode) -> Unit,
@@ -179,7 +226,7 @@ internal fun TvLinkRemoteContent(
                         style = MaterialTheme.typography.titleLarge,
                     )
                     Text(
-                        RemoteScreenText.status(state, waitedForStatus, tvHeardRecently),
+                        RemoteScreenText.status(state, waitedForStatus, tvHeardRecently, waitedForLink),
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                         style = MaterialTheme.typography.bodyMedium,
                         color = if (usable) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,

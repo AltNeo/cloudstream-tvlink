@@ -142,4 +142,13 @@ class TvLinkBarVisibilityTest {
             ),
         )
     }
+    @Test
+    fun bar_row_insets_bottom_navigation_and_gesture_area_when_nav_not_above_it() {
+        // Result overlay and landscape/hidden bottom nav sit at the window bottom.
+        assertTrue(TvLinkBarVisibility.needsBottomInset(restrictToResultPage = true, bottomNavVisible = true))
+        assertTrue(TvLinkBarVisibility.needsBottomInset(restrictToResultPage = false, bottomNavVisible = false))
+        // Portrait holder is already above nav_view (which carries the bottom inset).
+        assertFalse(TvLinkBarVisibility.needsBottomInset(restrictToResultPage = false, bottomNavVisible = true))
+    }
+
 }

@@ -85,6 +85,29 @@ class HandoffUiTextTest {
             listOf("Playing on Living Room TV"),
             handoffCardText(TvHandoffStatus.Playing("Living Room TV", drops))!!.lines,
         )
+        // Once the phone media bar shows playback, the success card is redundant.
+        assertEquals(
+            null,
+            handoffCardText(
+                TvHandoffStatus.Playing("Living Room TV", drops),
+                mediaBarShowsPlayback = true,
+            ),
+        )
+        // Other status/failure cards stay visible above the bar.
+        assertEquals(
+            listOf("Sending to Living Room TV..."),
+            handoffCardText(
+                TvHandoffStatus.Sending("Living Room TV", drops),
+                mediaBarShowsPlayback = true,
+            )!!.lines,
+        )
+        assertEquals(
+            listOf("Can't play on Living Room TV", "TV is busy"),
+            handoffCardText(
+                TvHandoffStatus.CantPlay("Living Room TV", HandoffFailure.BUSY),
+                mediaBarShowsPlayback = true,
+            )!!.lines,
+        )
         assertEquals(
             listOf("Sending to Living Room TV..."),
             handoffCardText(TvHandoffStatus.Sending("Living Room TV", drops))!!.lines,
@@ -117,4 +140,45 @@ class HandoffUiTextTest {
             HandoffText.reason(HandoffFailure.CONNECT_FAILED, " Living Room TV\n"),
         )
     }
+    @Test
+    fun handoff_card_sits_above_the_full_media_bar_including_countdown_row() {
+        val hostBottom = 2_400
+        val safeBottom = 48
+        val basePadding = 36
+        val gap = 24
+        val barTopWithoutRow = 2_200
+        val barTopWithCountdownRow = 2_050 // row adds height, pushing the bar top up
+
+        val before = HandoffCardPlacement.extraBottomPaddingPx(
+            hostBottomPx = hostBottom,
+            barTopPx = barTopWithoutRow,
+            safeBottomPx = safeBottom,
+            basePaddingPx = basePadding,
+            gapPx = gap,
+        )
+        val after = HandoffCardPlacement.extraBottomPaddingPx(
+            hostBottomPx = hostBottom,
+            barTopPx = barTopWithCountdownRow,
+            safeBottomPx = safeBottom,
+            basePaddingPx = basePadding,
+            gapPx = gap,
+        )
+        assertEquals(150, after - before)
+        assertEquals(
+            barTopWithCountdownRow - gap,
+            hostBottom - (safeBottom + basePadding + after),
+        )
+        // No bar / card lower than top: default safe placement.
+        assertEquals(
+            0,
+            HandoffCardPlacement.extraBottomPaddingPx(
+                hostBottomPx = hostBottom,
+                barTopPx = null,
+                safeBottomPx = safeBottom,
+                basePaddingPx = basePadding,
+                gapPx = gap,
+            ),
+        )
+    }
+
 }

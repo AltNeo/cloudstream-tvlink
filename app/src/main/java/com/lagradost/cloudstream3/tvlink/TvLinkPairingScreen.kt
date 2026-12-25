@@ -287,13 +287,6 @@ private fun PhonePairingContent(
     var uriText by remember { mutableStateOf("") }
     var addressText by remember { mutableStateOf("") }
     var pasteOpen by remember { mutableStateOf(false) }
-    var remoteFor by remember { mutableStateOf<String?>(null) }
-    state.peers.firstOrNull { it.id == remoteFor }?.let { peer ->
-        com.lagradost.cloudstream3.tvlink.remote.TvLinkRemoteDialog(
-            tvName = peer.name,
-            onDismiss = { remoteFor = null },
-        )
-    }
     val controls = tvLinkControls(state, pasteOpen, uriText).associate { it.id to it.enabled }
     fun submitUri() {
         if (uriText.isBlank()) return // nothing to pair; never report an error for an empty field
@@ -361,7 +354,7 @@ private fun PhonePairingContent(
                 )
                 FocusButton(
                     text = "Remote",
-                    onClick = { remoteFor = peer.id },
+                    onClick = { com.lagradost.cloudstream3.tvlink.remote.TvLinkRemoteHost.open(peer.name) },
                     enabled = state.livePeerId == peer.id && state.liveStatus == TvLinkPhoneStatus.READY,
                     outlined = true,
                 )
