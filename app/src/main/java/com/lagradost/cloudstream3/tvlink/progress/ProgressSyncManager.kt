@@ -99,7 +99,8 @@ internal class TvLinkProgressSyncManager(
         val sb = StringBuilder()
         for (id in ids) {
             val episode = try { port.readResume(id)?.episodeId } catch (_: Throwable) { null }
-            sb.append(id).append(':').append(episode ?: 0).append(';')
+            val stamp = try { port.readResume(id)?.updateTime } catch (_: Throwable) { null }
+            sb.append(id).append(':').append(episode ?: 0).append('@').append(stamp ?: 0L).append(';')
         }
         return ids.size.toString() + "-" + sb.toString().hashCode().toString(16)
     }
@@ -784,7 +785,10 @@ internal class TvLinkProgressSyncManager(
     ) {
         // Local saves that raced ahead of the actor are ingested first, so an apply never clobbers them.
         val current = reconcileLocalLocked(start, page)
-        if (current !== start) persistLocked(current)
+        if (current !== start) {
+            persistLocked(current)
+            summaryDirtyLocked()
+        }
         val changing = countChangingEntriesLocked(page, session, current)
         if (changing > 0 && (session.announced[page.syncId] ?: 0) > 20 && session.backedRounds.add(page.syncId)) {
             backupLocked(current, "merge")

@@ -64,10 +64,23 @@ class ProgressSyncManagerTest {
         override fun dubKey(parentId: Int): String? { noMain(); return dubs[parentId] }
     }
 
+    private class CountingPersistence(
+        private val delegate: InMemoryProgressPersistence = InMemoryProgressPersistence(),
+    ) : ProgressPersistence by delegate {
+        private val mainThread: Thread = Thread.currentThread()
+        @Volatile var saves = 0
+        override fun save(profileKey: String, value: PersistedProgress) {
+            if (Thread.currentThread() === mainThread) throw IllegalStateException("persistence on the main thread")
+            saves++
+            delegate.save(profileKey, value)
+        }
+    }
+
     private class QueueLink {
         private data class Item(val target: ProgressSyncTvHook, val peer: String, val token: String, val gen: Long, val payload: Any?)
         private val queue = ArrayDeque<Item>()
         var dropEntryPages = false
+        @Volatile var failAll = false
         @Volatile var sentEntryPages = 0
         @Volatile var sentSummaryPages = 0
         @Volatile var sentClocks = 0
@@ -83,21 +96,22 @@ class ProgressSyncManagerTest {
             sourcePeer: String = "peer",
         ): ProgressSyncTransport = object : ProgressSyncTransport {
             override fun sendClock(peerId: String, token: String, generation: Long, clock: ProgressClock): Boolean {
-                noMain(); sentClocks++
+                noMain(); if (failAll) return false; sentClocks++
                 add(Item(target(), sourcePeer, token, generation, clock))
                 return true
             }
             override fun sendSummaryPage(peerId: String, token: String, generation: Long, page: ProgressSummaryPage): Boolean {
-                noMain(); sentSummaryPages++
+                noMain(); if (failAll) return false; sentSummaryPages++
                 add(Item(target(), sourcePeer, token, generation, page))
                 return true
             }
             override fun sendRequestPage(peerId: String, token: String, generation: Long, page: ProgressRequestPage): Boolean {
+                if (failAll) return false
                 add(Item(target(), sourcePeer, token, generation, page))
                 return true
             }
             override fun sendEntryPage(peerId: String, token: String, generation: Long, page: ProgressEntryPage): Boolean {
-                noMain(); sentEntryPages++
+                noMain(); if (failAll) return false; sentEntryPages++
                 if (dropEntryPages) return true
                 add(Item(target(), sourcePeer, token, generation, page))
                 return true
@@ -133,8 +147,8 @@ class ProgressSyncManagerTest {
         var profile = "profile"
         val portA = FakePort(aIsTv, aExtensions) { profile }
         val portB = FakePort(bIsTv, bExtensions) { profile }
-        val persistA = InMemoryProgressPersistence()
-        val persistB = InMemoryProgressPersistence()
+        val persistA = CountingPersistence()
+        val persistB = CountingPersistence()
         val link = QueueLink()
         val actorA = ManualExec("actor-a"); val laneA = ManualExec("lane-a")
         val actorB = ManualExec("actor-b"); val laneB = ManualExec("lane-b")
@@ -532,4 +546,219 @@ class ProgressSyncManagerTest {
         assertEquals("existing header cache must never be overwritten", 10L, rig.portB.headers[-202]?.cacheTimeMs)
     }
 
+
+    // ================= actor / data-safety tests (batch 3 fix pass 2) =================
+
+    private fun wirePos(
+        parent: Int, episodeId: Int, ep: Int, positionMs: Long, timeMs: Long,
+        url: String = "https://media.example/show?opaque=1",
+    ) = com.lagradost.cloudstream3.lanlink.wire.ProgressPositionWire(
+        apiName = "P", url = url, dubKey = null, parentId = parent, episodeId = episodeId,
+        episode = ep, season = 1, positionMs = positionMs, durationMs = 300_000L, timeMs = timeMs, dated = true,
+    )
+
+    @Test
+    fun hook_storm_is_coalesced_and_persisted_and_sent_only_after_the_debounce() {
+        val rig = Rig()
+        rig.portA.seed()
+        rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 2, 1, 1_000L)
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 1_000L, false)
+        rig.connect()
+        val savesBefore = rig.persistA.saves
+        val summariesBefore = rig.link.sentSummaryPages
+        for (i in 1..300) rig.managerARef.onLocalPosWriteForTest(-1001, i * 1_000L, 600_000L, 2_000L + i)
+        rig.actorA.drain(advanceMs = 0L)
+        rig.laneA.drain()
+        assertEquals("no disk write per tick", savesBefore, rig.persistA.saves)
+        assertEquals("no summary per tick", summariesBefore, rig.link.sentSummaryPages)
+        assertTrue("one debounce timer pending", rig.actorA.pendingTimers() >= 1)
+        assertEquals("state already holds the newest tick", 300_000L, rig.managerARef.currentState()?.positions?.values?.single()?.positionMs)
+        rig.actorA.drain(advanceMs = 2_000L)
+        rig.laneA.drain()
+        assertEquals("one flush writes once", savesBefore + 1, rig.persistA.saves)
+        assertTrue("one summary after the debounce", rig.link.sentSummaryPages > summariesBefore)
+    }
+
+    @Test
+    fun hooks_do_nothing_until_a_peer_is_approved_and_a_throwing_listener_never_escapes() {
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val throwing = object : ProgressHookListener {
+            override fun onLocalPosWrite(episodeId: Int, positionMs: Long, durationMs: Long, nowMs: Long) { calls.incrementAndGet(); error("boom") }
+            override fun onLocalResumeWrite(parentId: Int, episodeId: Int?, episode: Int?, season: Int?, updateTime: Long?, nowMs: Long) { calls.incrementAndGet(); error("boom") }
+            override fun onLocalResumeRemoved(parentId: Int, finishedByPlayer: Boolean, nowMs: Long) { calls.incrementAndGet(); error("boom") }
+            override fun onLocalAllResumeRemoved(nowMs: Long) { calls.incrementAndGet(); error("boom") }
+        }
+        try {
+            TvLinkProgressHooks.clear()
+            TvLinkProgressHooks.install(throwing)
+            TvLinkProgressHooks.onLocalPosWrite(1, 1L, 60_000L)
+            TvLinkProgressHooks.onLocalResumeWrite(1, 1, 1, 1, null)
+            assertEquals("never paired: nothing is called", 0, calls.get())
+            TvLinkProgressHooks.active = true
+            TvLinkProgressHooks.onLocalPosWrite(1, 1L, 60_000L)
+            TvLinkProgressHooks.onLocalResumeWrite(1, 1, 1, 1, null)
+            TvLinkProgressHooks.onLocalResumeRemoved(1)
+            TvLinkProgressHooks.onLocalAllResumeRemoved()
+            assertEquals("listener ran, its failure was swallowed", 4, calls.get())
+        } finally {
+            TvLinkProgressHooks.clear()
+        }
+    }
+
+    @Test
+    fun a_failed_summary_send_is_not_activation_and_is_retried_by_the_next_trigger_and_once_after_5s() {
+        val rig = Rig()
+        rig.portA.seed()
+        rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 2, 1, 2_000L)
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 2_000L, false)
+        rig.managerA = rig.managerARef; rig.managerB = rig.managerBRef
+        rig.link.failAll = true
+        rig.managerARef.onProgressSessionOpened("peer", "tok", 1L)
+        rig.actorA.drain(); rig.laneA.drain(); rig.actorA.drain()
+        assertEquals(0, rig.link.sentSummaryPages)
+        rig.link.failAll = false
+        rig.actorA.drain(advanceMs = 5_000L) // the single 5 s retry
+        rig.laneA.drain()
+        assertTrue("retried after 5 s", rig.link.sentSummaryPages > 0)
+        // Trigger path: a later local save re-activates when nothing else did.
+        val rig2 = Rig()
+        rig2.portA.seed()
+        rig2.managerARef.onLocalResumeWriteForTest(-202, -1001, 2, 1, 2_000L)
+        rig2.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 2_000L, false)
+        rig2.managerA = rig2.managerARef; rig2.managerB = rig2.managerBRef
+        rig2.link.failAll = true
+        rig2.managerARef.onProgressSessionOpened("peer", "tok", 1L)
+        rig2.actorA.drain(); rig2.laneA.drain(); rig2.actorA.drain()
+        rig2.link.failAll = false
+        rig2.managerARef.onLocalPosWriteForTest(-1001, 40_000L, 300_000L, 3_000L)
+        rig2.actorA.drain(advanceMs = 2_000L); rig2.laneA.drain()
+        assertTrue("next trigger resends", rig2.link.sentSummaryPages > 0)
+    }
+
+    @Test
+    fun auto_advance_keeps_the_new_episode_protected_while_remote_entries_arrive() {
+        val rig = Rig()
+        rig.portA.seed(); rig.portB.seed()
+        rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 1, 1, 1_000L)
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 1, 1, 1_000L, false)
+        rig.managerBRef.onLocalResumeWriteForTest(-202, -1001, 1, 1, 900L)
+        rig.portB.resumes[-202] = ProgressStoredResume(-202, -1001, 1, 1, 900L, false)
+        rig.managerBRef.onLocalResumeWriteForTest(-202, -1002, 2, 1, 900L)
+        rig.connect()
+        // A's player attaches with an unknown id (0), saves ep1, then auto-advances to ep2.
+        rig.managerARef.onPlayerActive(0)
+        rig.managerARef.onLocalPosWriteForTest(-1001, 280_000L, 300_000L, 2_000L)
+        rig.portA.positions[-1001] = ProgressStoredPosition(280_000L, 300_000L)
+        rig.managerARef.onLocalResumeWriteForTest(-202, -1002, 2, 1, 5_000L)
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1002, 2, 1, 5_000L, false)
+        rig.managerARef.onLocalPosWriteForTest(-1002, 10_000L, 300_000L, 5_100L)
+        rig.portA.positions[-1002] = ProgressStoredPosition(10_000L, 300_000L)
+        rig.link.pump()
+        // B watched ep2 later and further: it must not touch A's upstream while A plays ep2.
+        rig.managerBRef.onLocalResumeWriteForTest(-202, -1002, 2, 1, 6_000L)
+        rig.portB.resumes[-202] = ProgressStoredResume(-202, -1002, 2, 1, 6_000L, false)
+        rig.managerBRef.onLocalPosWriteForTest(-1002, 55_000L, 300_000L, 6_100L)
+        rig.portB.positions[-1002] = ProgressStoredPosition(55_000L, 300_000L)
+        rig.link.pump()
+        assertEquals("playing ep2 untouched", 10_000L, rig.portA.positions[-1002]?.positionMs)
+        assertEquals("card untouched while playing", 5_000L, rig.portA.resumes[-202]?.updateTime)
+        rig.managerARef.onPlayerClosed()
+        rig.link.pump()
+        assertEquals("compared again after the player closed", 55_000L, rig.portA.positions[-1002]?.positionMs)
+        assertEquals(6_000L, rig.portA.resumes[-202]?.updateTime)
+    }
+
+    @Test
+    fun an_apply_never_overwrites_a_local_save_whose_hook_is_still_queued() {
+        val rig = Rig()
+        rig.portA.seed(); rig.portB.seed()
+        rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 2, 1, 1_000L)
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 1_000L, false)
+        rig.managerARef.onLocalPosWriteForTest(-1001, 20_000L, 300_000L, 1_100L)
+        rig.portA.positions[-1001] = ProgressStoredPosition(20_000L, 300_000L)
+        rig.connect()
+        // The apply is already queued on A's actor when the player's save lands upstream (hook still to come).
+        val entry = com.lagradost.cloudstream3.lanlink.wire.ProgressEntryPage(
+            "race", 0, false, positions = listOf(wirePos(-202, -1001, 2, 60_000L, 2_000L)),
+        )
+        rig.managerARef.onProgressPayload("peer", "tok", 1L, entry)
+        rig.portA.positions[-1001] = ProgressStoredPosition(90_000L, 300_000L)
+        rig.managerARef.onLocalPosWriteForTest(-1001, 90_000L, 300_000L, 3_000L)
+        rig.link.pump()
+        assertEquals("the player's newer save survives", 90_000L, rig.portA.positions[-1001]?.positionMs)
+        assertEquals(90_000L, rig.managerARef.currentState()?.positions?.values?.single()?.positionMs)
+        assertEquals("peer converges to it", 90_000L, rig.managerBRef.currentState()?.positions?.values?.single()?.positionMs)
+    }
+
+    @Test
+    fun a_merge_announcing_more_than_20_changes_backs_up_real_upstream_values_and_restore_returns_them() {
+        val rig = Rig(bIsTv = true, bExtensions = mutableSetOf())
+        for (i in 0 until 25) {
+            rig.portA.seed(parentId = 1000 + i, url = "https://media.example/show$i")
+            rig.managerARef.onLocalResumeWriteForTest(1000 + i, 2000 + i, 1, 1, 10_000L + i)
+            rig.portA.resumes[1000 + i] = ProgressStoredResume(1000 + i, 2000 + i, 1, 1, 10_000L + i, false)
+        }
+        // B already owns one unrelated card and a position that sync must be able to give back.
+        rig.portB.seed(parentId = 7000, url = "https://media.example/own")
+        rig.portB.resumes[7000] = ProgressStoredResume(7000, 7100, 1, 1, 500L, false)
+        rig.portB.positions[7100] = ProgressStoredPosition(33_000L, 300_000L)
+        rig.connect()
+        assertTrue("B imported A's cards", rig.portB.resumes.size > 1)
+        assertTrue(rig.logs.any { it.startsWith("B:") && it.contains("reason=merge") })
+        assertTrue("restore succeeds", rig.managerBRef.restoreLatestBackup())
+        assertEquals("exactly the pre-merge upstream", setOf(7000), rig.portB.resumes.keys)
+        assertEquals(33_000L, rig.portB.positions[7100]?.positionMs)
+    }
+
+    @Test
+    fun an_imported_card_gives_way_to_the_local_ids_when_the_tv_plays_it_itself() {
+        val rig = Rig(bIsTv = true, bExtensions = mutableSetOf())
+        rig.portA.seed()
+        rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 2, 1, 2_000L)
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 2_000L, false)
+        rig.managerARef.onLocalPosWriteForTest(-1001, 50_000L, 300_000L, 2_100L)
+        rig.portA.positions[-1001] = ProgressStoredPosition(50_000L, 300_000L)
+        rig.connect()
+        assertNotNull("imported under the phone's ids", rig.portB.resumes[-202])
+        // The TV's own extension builds different ids for the very same episode.
+        rig.portB.seed(parentId = -303)
+        rig.managerBRef.onLocalResumeWriteForTest(-303, -5001, 2, 1, 9_000L)
+        rig.portB.resumes[-303] = ProgressStoredResume(-303, -5001, 2, 1, 9_000L, false)
+        rig.managerBRef.onLocalPosWriteForTest(-5001, 70_000L, 300_000L, 9_100L)
+        rig.portB.positions[-5001] = ProgressStoredPosition(70_000L, 300_000L)
+        rig.link.pump()
+        assertNull("duplicate imported card is gone", rig.portB.resumes[-202])
+        assertEquals("phone gets the TV's viewing", 70_000L, rig.portA.positions[-1001]?.positionMs)
+        rig.managerBRef.onLocalPosWriteForTest(-5001, 85_000L, 300_000L, 12_000L)
+        rig.portB.positions[-5001] = ProgressStoredPosition(85_000L, 300_000L)
+        rig.link.pump()
+        assertEquals("later TV progress keeps syncing", 85_000L, rig.portA.positions[-1001]?.positionMs)
+    }
+
+    @Test
+    fun a_restored_cloudstream_backup_rebuilds_sync_state_as_undated_and_keeps_the_old_state_as_backup() {
+        val rig = Rig()
+        rig.portA.seed()
+        rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 2, 1, 2_000L)
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 2_000L, false)
+        rig.managerARef.onLocalPosWriteForTest(-1001, 50_000L, 300_000L, 2_100L)
+        rig.portA.positions[-1001] = ProgressStoredPosition(50_000L, 300_000L)
+        rig.connect()
+        rig.link.pump()
+        val backupsBefore = rig.persistA.backupCount("profile")
+        // CloudStream's own backup restore swaps upstream data without any hook.
+        rig.portA.resumes.clear()
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 100L, false)
+        rig.portA.positions[-1001] = ProgressStoredPosition(250_000L, 300_000L)
+        val restarted = TvLinkProgressSyncManager(
+            port = rig.portA, persistence = rig.persistA,
+            transport = rig.link.transportFor({ rig.managerBRef }),
+            authorizePeer = { _, _ -> true }, clock = { rig.now },
+            actor = ManualExec("restart-actor"), lane = ManualExec("restart-lane"),
+        )
+        val state = restarted.currentState()!!
+        assertTrue("positions rebuilt undated", state.positions.values.none { it.dated })
+        assertEquals(250_000L, state.positions.values.single().positionMs)
+        assertEquals("old state kept as a backup", backupsBefore + 1, rig.persistA.backupCount("profile"))
+    }
 }
