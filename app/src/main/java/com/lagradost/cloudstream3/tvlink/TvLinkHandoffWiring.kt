@@ -96,7 +96,7 @@ internal fun createProductionPhoneHandoff(
             if (live == null || live.peerId != target.peerId ||
                 live.sessionToken != target.sessionToken ||
                 live.sessionGeneration != target.sessionGeneration ||
-                !context.isConsentEligible()
+                !context.canSendWithBinding()
             ) return@ContinueWatchingPhoneResolver false
             val binding = bindingStore.bindingFor(target.peerId)
                 ?: return@ContinueWatchingPhoneResolver false
