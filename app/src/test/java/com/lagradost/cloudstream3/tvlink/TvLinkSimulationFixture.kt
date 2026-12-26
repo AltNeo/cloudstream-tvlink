@@ -855,7 +855,8 @@ internal class SimProgressStore(
     val headers = ConcurrentHashMap<Int, com.lagradost.cloudstream3.tvlink.progress.ProgressStoredHeader>()
     val resumes = ConcurrentHashMap<Int, com.lagradost.cloudstream3.tvlink.progress.ProgressStoredResume>()
     val positions = ConcurrentHashMap<Int, com.lagradost.cloudstream3.tvlink.progress.ProgressStoredPosition>()
-    override fun currentProfileKey(): String { guard(); return "main" }
+    @Volatile var profile: String = "main"
+    override fun currentProfileKey(): String { guard(); return profile }
     override fun hasExtension(apiName: String): Boolean { guard(); return true }
     override fun readHeader(parentId: Int): com.lagradost.cloudstream3.tvlink.progress.ProgressStoredHeader? { guard(); return headers[parentId] }
     override fun readHeaderBackup(parentId: Int): com.lagradost.cloudstream3.tvlink.progress.ProgressStoredHeader? { guard(); return null }
@@ -1040,6 +1041,22 @@ internal class TvLinkSimulationFixture(
         private set
     /** Set before [start] to run the real progress-sync managers over the real session wiring. */
     var withProgress = false
+    /** Real-wiring rule: sync runs only while an approved binding names the current profile (phone "2", TV "4"). */
+    var bindingGatedProgress = false
+    private fun progressAuthorized(store: () -> ProfileBindingStore, isTv: Boolean): (String, String) -> Boolean = { peer, profile ->
+        !bindingGatedProgress || store().bindingFor(peer)?.let {
+            profile == (if (isTv) it.tvAccountKeyIndex else it.phoneAccountKeyIndex).toString()
+        } == true
+    }
+    fun revokeBindings() {
+        val tvSeenPhone = tvStateStore.peers().firstOrNull()?.deviceId
+        phoneBindingStore.revokeBinding(tvDeviceId)
+        if (tvSeenPhone != null) tvBindingStore.revokeBinding(tvSeenPhone)
+    }
+    fun declinedApproval(): Boolean {
+        val d = com.lagradost.cloudstream3.lanlink.wire.ProfileBindingDecision("r", false, ProfileBindingStore.newBindingId())
+        return phoneBindingStore.recordApprovedBinding(tvDeviceId, "r", d.bindingId!!, ProfileSnapshot(2, "Phone Profile"), ProfileSnapshot(4, "Living Room Profile"), d, d)
+    }
     val phoneProgressStore = SimProgressStore(isTv = false) { guardNotMain("progress store (phone)") }
     val tvProgressStore = SimProgressStore(isTv = true) { guardNotMain("progress store (tv)") }
     var phoneProgress: com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressSyncManager? = null
@@ -1142,7 +1159,7 @@ internal class TvLinkSimulationFixture(
     }
 
     private fun startTvProcess() {
-        tvBindingStore = ProfileBindingStore(tvBindingDir)
+        tvBindingStore = ProfileBindingStore(tvBindingDir).also { it.onChanged = { tvProgress?.onAuthorizationChanged() } }
         val auth = receiverLiveAuthorization().also { it.authorizeMain() }
         receiverAuth = auth
         val bridge = SimTvPlayerBridge(clock, tvDeviceName, tvPlayerDurationMs, { autoplayNextEnabled }) {
@@ -1224,7 +1241,7 @@ internal class TvLinkSimulationFixture(
                         guardNotMain("progress socket send (tv)"); return port.sendProgressPayload(peerId, token, generation, page)
                     }
                 },
-                authorizePeer = { _, _ -> true },
+                authorizePeer = progressAuthorized({ tvBindingStore }, isTv = true),
                 debounceMs = 50L,
                 retryMs = 300L,
             )
@@ -1296,7 +1313,7 @@ internal class TvLinkSimulationFixture(
     }
 
     private fun startPhoneProcess() {
-        phoneBindingStore = ProfileBindingStore(phoneBindingDir)
+        phoneBindingStore = ProfileBindingStore(phoneBindingDir).also { it.onChanged = { phoneProgress?.onAuthorizationChanged() } }
         val stateSink = kotlinx.coroutines.flow.MutableStateFlow(TvLinkPhoneState())
         val playerSink = kotlinx.coroutines.flow.MutableStateFlow(PlayerRemoteView())
         phoneStateSink = stateSink
@@ -1360,7 +1377,7 @@ internal class TvLinkSimulationFixture(
                     guardNotMain("progress socket send (phone)"); return progressRuntime?.sendProgressPayloadBlocking(peerId, token, generation, page) ?: false
                 }
             },
-            authorizePeer = { _, _ -> true },
+            authorizePeer = progressAuthorized({ phoneBindingStore }, isTv = false),
             debounceMs = 50L,
             retryMs = 300L,
         )

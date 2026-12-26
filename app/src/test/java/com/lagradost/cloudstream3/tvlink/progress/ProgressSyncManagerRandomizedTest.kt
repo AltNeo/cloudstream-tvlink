@@ -164,6 +164,8 @@ class ProgressSyncManagerRandomizedTest {
         val persistence: InMemoryProgressPersistence = InMemoryProgressPersistence(),
         var skewMs: Long = 0L,
         var now: Long = 1_000_000L,
+        /** Profiles the user approved for the peer; production allows only the bound one. */
+        val approved: Set<String> = setOf("main", "alt"),
     ) {
         lateinit var manager: TvLinkProgressSyncManager
         var actor = ManualExec("actor")
@@ -175,7 +177,7 @@ class ProgressSyncManagerRandomizedTest {
                 port = store,
                 persistence = persistence,
                 transport = transport,
-                authorizePeer = { _, _ -> true },
+                authorizePeer = { _, profile -> profile in approved },
                 clock = { clock() },
                 log = { synchronized(log) { log += "$peer:$it" } },
                 actor = ManualExec("actor").also { actor = it },
@@ -377,8 +379,8 @@ class ProgressSyncManagerRandomizedTest {
             // Differing id schemes on identical raw ranges: ids of different episodes collide. Sync must then skip
             // (never write into a slot of another identity); it can legitimately not converge for those episodes.
             val schemesDiffer = storeA.epPermuted != storeB.epPermuted
-            val a = Device(storeA)
-            val b = Device(storeB)
+            val a = Device(storeA, approved = setOf("main"))
+            val b = Device(storeB, approved = setOf("main"))
             link.execs = { a.execs() + b.execs() }
             a.newManager(link.transport({ b.manager }, "A"), "A", logs)
             b.newManager(link.transport({ a.manager }, "B"), "B", logs)

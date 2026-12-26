@@ -346,7 +346,9 @@ internal object TvLink {
             receiverState = state
             if (runtimeRole == TvLinkUiRole.PHONE) {
                 phoneBindingStore = try {
-                    ProfileBindingStore(File(appContext.noBackupFilesDir, "tvlink"))
+                    ProfileBindingStore(File(appContext.noBackupFilesDir, "tvlink")).also {
+                        it.onChanged = { com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressRuntime.onAuthorizationChanged() }
+                    }
                 } catch (_: Throwable) {
                     null
                 }
@@ -355,6 +357,7 @@ internal object TvLink {
                 receiverSessionPort = try {
                     val bindingStore = ProfileBindingStore(File(appContext.noBackupFilesDir, "tvlink"))
                     tvBindingStore = bindingStore
+                    bindingStore.onChanged = { com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressRuntime.onAuthorizationChanged() }
                     TvLinkReceiverBridge.installBindingStore(bindingStore)
                     val launcher = createProductionTvLauncher(
                         bindingStore = bindingStore,
