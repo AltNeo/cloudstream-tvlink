@@ -1,3 +1,51 @@
+# CloudStream + TV Link
+
+This is an unofficial fork of [CloudStream](https://github.com/recloudstream/cloudstream) that connects the app on your phone to the app on your TV. Everything else works as it does in CloudStream.
+
+## What TV Link adds
+
+- **Play on TV:** find something on your phone and send it to the TV. The TV gets the link your phone found, so it doesn't need the same extension.
+- **Controls on your phone:** play, pause, seek, volume, source, subtitles, audio track and quality, in the app and on the lock screen. The volume keys change the TV's volume.
+- **Next episode:** a 10-second countdown on the TV, which you can cancel from either device. It works while the phone is locked.
+- **Phone as remote:** arrows, OK, Back, Home and typing into the TV's search box.
+- **Synced Continue Watching:** stop on one device and carry on from the same place on the other. The latest viewing wins. You can turn it off for each paired device.
+
+The two devices talk directly over your home network, and the connection is encrypted. There is no account and no server.
+
+## Set it up
+
+1. Install this version on both the phone and the TV, on the same network. There is no ready-made download yet, so [build it](#build) first.
+2. On the TV, open **Settings > TV Link** and choose **Show QR code**.
+3. On the phone, open **Settings > TV Link**, choose **Scan QR code** and scan the TV.
+4. Play something on the phone and choose **Play on** your TV. The first time, approve the profile.
+
+## Build
+
+You need JDK 17 and the Android SDK.
+
+```
+./gradlew assemblePrereleaseDebug
+```
+
+The APK is written to `app/build/outputs/apk/prerelease/debug/`.
+
+## Good to know
+
+- The remote and typing only work inside CloudStream, not in other TV apps.
+- CloudStream has to be open on the TV for the phone to connect.
+- Profiles with a PIN lock don't sync, and switching profiles on the phone needs a new approval.
+- Removing a title on one device doesn't remove it from the other.
+- DRM streams and torrents can't be sent to the TV.
+- It has been tested on one phone and one TV so far. Headset buttons haven't been tested.
+
+The design is described in [ARCHITECTURE.md](design/lanlink/ARCHITECTURE.md), and open items are in [BACKLOG.md](design/lanlink/tasks/BACKLOG.md).
+
+Please don't report TV Link problems to the CloudStream team. They don't maintain this fork.
+
+---
+
+The original CloudStream README follows. Its download link is for the official app, which doesn't include TV Link.
+
 # CloudStream
 
 **⚠️ Warning: By default, this app doesn't provide any video sources; you have to install extensions to add functionality to the app.**
