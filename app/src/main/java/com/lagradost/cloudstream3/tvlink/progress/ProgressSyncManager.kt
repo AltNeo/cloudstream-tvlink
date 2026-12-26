@@ -71,6 +71,8 @@ internal class TvLinkProgressSyncManager(
     private var data: PersistedProgress? = null
     private var loadedProfileKey: String? = null
     private val sessions = LinkedHashMap<String, SyncSession>()
+    /** Every live transport session, authorized or not: approval/profile changes re-evaluate these. */
+    private val links = LinkedHashMap<String, Triple<String, String, Long>>()
     private var activeRawEpisodeId: Int? = null
     @Volatile private var playerAttached = false
     private var lastPlayingSaveMs = Long.MIN_VALUE / 2
@@ -142,6 +144,7 @@ internal class TvLinkProgressSyncManager(
             flushOldAccountLocked()
             sessions.clear()
             activeRawEpisodeId = null
+            if (links.isNotEmpty()) actor.execute { reevaluateLinksLocked() } // links outlive a profile switch
         }
         val loaded = persistence.load(key)
         val fingerprint = fingerprintNow()
@@ -775,21 +778,50 @@ internal class TvLinkProgressSyncManager(
 
     override fun onProgressSessionOpened(peerId: String, token: String, generation: Long) {
         actor.execute {
-            val profile = port.currentProfileKey() ?: return@execute
-            if (!authorizePeer(peerId, profile)) return@execute
-            TvLinkProgressHooks.active = true // from now on local saves are tracked
-            var opened = ensureDataLocked() ?: return@execute
-            val key = loadedProfileKey ?: return@execute
-            val healedOnOpen = try { healLocked(opened) } catch (_: Throwable) { opened }
-            if (healWrote) { healWrote = false; homePending = true; scheduleHomeRefreshLocked() }
-            if (healedOnOpen != opened) { persistLocked(healedOnOpen, now = true); opened = healedOnOpen }
-            attachedEpisodeHint?.takeIf { playerAttached && it != 0 }?.let { id ->
-                activeRawEpisodeId = id
-                opened.rawEpisodes[id]?.let { persistLocked(markActiveLocked(opened, id, it)) }
+            links[sessionKey(peerId, token, generation)] = Triple(peerId, token, generation)
+            openSessionLocked(peerId, token, generation)
+        }
+    }
+
+    private fun openSessionLocked(peerId: String, token: String, generation: Long) {
+        val profile = port.currentProfileKey() ?: return
+        if (!authorizePeer(peerId, profile)) return
+        TvLinkProgressHooks.active = true // from now on local saves are tracked
+        var opened = ensureDataLocked() ?: return
+        val key = loadedProfileKey ?: return
+        val healedOnOpen = try { healLocked(opened) } catch (_: Throwable) { opened }
+        if (healWrote) { healWrote = false; homePending = true; scheduleHomeRefreshLocked() }
+        if (healedOnOpen != opened) { persistLocked(healedOnOpen, now = true); opened = healedOnOpen }
+        attachedEpisodeHint?.takeIf { playerAttached && it != 0 }?.let { id ->
+            activeRawEpisodeId = id
+            opened.rawEpisodes[id]?.let { persistLocked(markActiveLocked(opened, id, it)) }
+        }
+        val session = SyncSession(peerId, token, generation, key)
+        sessions[sessionKey(peerId, token, generation)] = session
+        activateIfEnabledLocked(session)
+    }
+
+    /**
+     * The approval (binding) or the profile changed while links are up: sessions that are no longer authorized
+     * stop at once; links that now are authorized start syncing without a reconnect.
+     */
+    fun onAuthorizationChanged() {
+        actor.execute { reevaluateLinksLocked() }
+    }
+
+    private fun reevaluateLinksLocked() {
+        val profile = port.currentProfileKey()
+        for ((k, link) in links.entries.toList()) {
+            val ok = profile != null && authorizePeer(link.first, profile)
+            val existing = sessions[k]
+            if (!ok) {
+                sessions.remove(k)
+            } else if (existing == null || existing.profileKey != profile) {
+                sessions.remove(k)
+                openSessionLocked(link.first, link.second, link.third)
+            } else {
+                activateIfEnabledLocked(existing)
             }
-            val session = SyncSession(peerId, token, generation, key)
-            sessions[sessionKey(peerId, token, generation)] = session
-            activateIfEnabledLocked(session)
         }
     }
 
@@ -829,7 +861,10 @@ internal class TvLinkProgressSyncManager(
     }
 
     override fun onProgressSessionClosed(peerId: String, token: String, generation: Long) {
-        actor.execute { sessions.remove(sessionKey(peerId, token, generation)) }
+        actor.execute {
+            sessions.remove(sessionKey(peerId, token, generation))
+            links.remove(sessionKey(peerId, token, generation))
+        }
     }
 
     override fun onProgressPayload(peerId: String, token: String, generation: Long, payload: Any): Boolean {

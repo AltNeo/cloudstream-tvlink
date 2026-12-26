@@ -38,6 +38,10 @@ class ProfileBindingStore(
     private val file = AtomicFile(File(directory, FILE_NAME))
     private var bindings = LinkedHashMap<String, ProfileBinding>()
 
+    /** Called after the stored bindings changed (approve, revoke, forget); must not block. */
+    @Volatile var onChanged: (() -> Unit)? = null
+    private fun changed() { try { onChanged?.invoke() } catch (_: Throwable) {} }
+
     init {
         directory.mkdirs()
         bindings = load()
@@ -102,6 +106,7 @@ class ProfileBindingStore(
             return false
         }
         bindings = updated
+        changed()
         true
     }
 
@@ -179,6 +184,7 @@ class ProfileBindingStore(
             return false
         }
         bindings = updated
+        changed()
         return true
     }
 
@@ -189,6 +195,7 @@ class ProfileBindingStore(
      */
     private fun failClosedLocked() {
         bindings = LinkedHashMap()
+        changed()
         val base = file.baseFile
         val backup = File(base.path + ".bak")
         val pending = File(base.path + ".new")
