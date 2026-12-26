@@ -103,7 +103,9 @@ class ProgressSyncRandomizedTest {
 
         fun mergeCard(local: RefCard?, incoming: RefCard): RefCard? {
             if (local == null) return incoming
-            if (incoming.timeMs != local.timeMs) return if (incoming.timeMs > local.timeMs) incoming else local
+            val diff = incoming.timeMs - local.timeMs
+            if (abs(diff) > 2_000L) return if (diff > 0L) incoming else local
+            if (incoming.finishedRemoved == local.finishedRemoved && incoming.episodeKey == local.episodeKey) return local
             if (incoming.finishedRemoved != local.finishedRemoved) {
                 return if (!incoming.finishedRemoved) incoming else local
             }
@@ -179,19 +181,35 @@ class ProgressSyncRandomizedTest {
         }
     }
 
+    // Mirrors ProgressSync.requests: a dated entry is asked for only when missing, against an undated local
+    // value, or clearly newer than the local one (beyond the 2 s conversion tolerance).
+    private fun RefDevice.takeCard(k: String, v: RefCard, from: RefDevice, trueNow: Long) {
+        val t = remoteTime(from.skewMs, v.timeMs, trueNow)
+        val local = cards[k]
+        if (local == null || t > local.timeMs + 2_000L) applyCard(k, v.copy(timeMs = t))
+    }
+
+    private fun RefDevice.takePos(k: String, v: RefPos, from: RefDevice, trueNow: Long) {
+        val local = positions[k]
+        val t = if (v.dated) remoteTime(from.skewMs, v.timeMs, trueNow) else 0L
+        val ask = when {
+            local == null -> true
+            !v.dated -> !local.dated
+            !local.dated -> true
+            else -> t > local.timeMs + 2_000L
+        }
+        if (ask) applyPos(k, v.copy(timeMs = t))
+    }
+
     private fun refSync(a: RefDevice, b: RefDevice, trueNow: Long) {
         val cardsA = a.cards.toMap()
         val posA = a.positions.toMap()
         val cardsB = b.cards.toMap()
         val posB = b.positions.toMap()
-        cardsB.forEach { (k, v) -> a.applyCard(k, v.copy(timeMs = a.remoteTime(b.skewMs, v.timeMs, trueNow))) }
-        posB.forEach { (k, v) ->
-            a.applyPos(k, v.copy(timeMs = if (v.dated) a.remoteTime(b.skewMs, v.timeMs, trueNow) else 0L))
-        }
-        cardsA.forEach { (k, v) -> b.applyCard(k, v.copy(timeMs = b.remoteTime(a.skewMs, v.timeMs, trueNow))) }
-        posA.forEach { (k, v) ->
-            b.applyPos(k, v.copy(timeMs = if (v.dated) b.remoteTime(a.skewMs, v.timeMs, trueNow) else 0L))
-        }
+        cardsB.forEach { (k, v) -> a.takeCard(k, v, b, trueNow) }
+        posB.forEach { (k, v) -> a.takePos(k, v, b, trueNow) }
+        cardsA.forEach { (k, v) -> b.takeCard(k, v, a, trueNow) }
+        posA.forEach { (k, v) -> b.takePos(k, v, a, trueNow) }
     }
 
     @Test
@@ -310,18 +328,32 @@ class ProgressSyncRandomizedTest {
             val bCards = b.visibleCards()
             for (card in (aCards.keys + bCards.keys)) {
                 val manuallyRemoved = card in manualEver
-                if (!manuallyRemoved) {
+                // Two viewings of one card within the 2 s clock tolerance are not told apart by a time-only
+                // summary (idle devices must exchange nothing), so they may legitimately stay different.
+                val ta = a.state.cards[card]?.timeMs?.minus(a.skewMs)
+                val tb = b.state.cards[card]?.timeMs?.minus(b.skewMs)
+                val withinTolerance = ta != null && tb != null && abs(ta - tb) <= 2_500L
+                if (!manuallyRemoved && !withinTolerance) {
                     assertEquals("card converges seed=$seed card=$card", aCards[card], bCards[card])
                 }
             }
-            assertEquals("positions converge seed=$seed", a.visiblePositions(), b.visiblePositions())
+            val tolEps = a.state.positions.keys.filter { ep ->
+                val x = a.state.positions[ep]; val y = b.state.positions[ep]
+                x != null && y != null && x.dated && y.dated && abs((x.timeMs - a.skewMs) - (y.timeMs - b.skewMs)) <= 2_500L
+            }.toSet()
+            assertEquals(
+                "positions converge seed=$seed",
+                a.visiblePositions().filterKeys { it !in tolEps },
+                b.visiblePositions().filterKeys { it !in tolEps },
+            )
             val refACards = refA.cards.filterValues { !it.finishedRemoved }.mapValues { it.value.episodeKey }
             val refBCards = refB.cards.filterValues { !it.finishedRemoved }.mapValues { it.value.episodeKey }
             assertEquals("cards match reference A seed=$seed", aCards, refACards)
             assertEquals("cards match reference B seed=$seed", bCards, refBCards)
             assertEquals("positions match reference seed=$seed", a.visiblePositions(), refA.positions.mapValues { it.value.positionMs to it.value.durationMs })
-            assertEquals("ref positions converge seed=$seed", refA.positions.mapValues { it.value.positionMs to it.value.durationMs }, refB.positions.mapValues { it.value.positionMs to it.value.durationMs })
+            assertEquals("ref positions converge seed=$seed", refA.positions.filterKeys { it !in tolEps }.mapValues { it.value.positionMs to it.value.durationMs }, refB.positions.filterKeys { it !in tolEps }.mapValues { it.value.positionMs to it.value.durationMs })
             for ((ep, expected) in latestDated) {
+                if (ep in tolEps) continue
                 assertEquals(
                     "latest dated viewing survives seed=$seed ep=$ep",
                     expected,
@@ -430,7 +462,7 @@ class ProgressSyncRandomizedTest {
         assertEquals("newer local save on active episode survives", 20_000L, state.positions["E"]?.positionMs)
         var localNewer = ProgressSyncState().localResume("C", "E", base).setActive("C", "E")
         localNewer = localNewer.applyRemote(ProgressRemoteEntry.Card(CardRecord("C", "E2", base + 5_000L)))
-        localNewer = localNewer.localResume("C", "E", base + 7_000L).clearActive()
+        localNewer = localNewer.localResume("C", "E", base + 9_000L).clearActive()
         assertEquals("newer local viewing survives close", "E", localNewer.cards["C"]?.episodeKey)
     }
 

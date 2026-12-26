@@ -243,7 +243,11 @@ data class ProgressSyncState(
 
     private fun mergeCard(local: CardRecord?, incoming: CardRecord): CardRecord? {
         if (local == null) return incoming
-        if (incoming.timeMs != local.timeMs) return if (incoming.timeMs > local.timeMs) incoming else local
+        val diff = incoming.timeMs - local.timeMs
+        // Within the tolerance the times only differ by clock-conversion error: same content keeps the
+        // local record untouched (no time rewrite, so no ping-pong); other content uses the tie-break.
+        if (abs(diff) > EQUAL_WINDOW_MS) return if (diff > 0L) incoming else local
+        if (incoming.finishedRemoved == local.finishedRemoved && incoming.episodeKey == local.episodeKey) return local
         if (incoming.finishedRemoved != local.finishedRemoved) {
             return if (!incoming.finishedRemoved) incoming else local
         }
@@ -320,8 +324,8 @@ object ProgressSync {
                 requests += remote.keyHash
                 continue
             }
-            // Newer or equal within 2 s (farther compare) needs the value; clearly older does not.
-            if (remoteTime >= localTime - ProgressSyncState.EQUAL_WINDOW_MS) {
+            // Only clearly newer (beyond the conversion tolerance) needs the value: idle devices exchange nothing.
+            if (remoteTime > localTime + ProgressSyncState.EQUAL_WINDOW_MS) {
                 requests += remote.keyHash
             }
         }

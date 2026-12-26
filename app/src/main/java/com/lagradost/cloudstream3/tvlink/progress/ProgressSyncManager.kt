@@ -1176,7 +1176,7 @@ internal class TvLinkProgressSyncManager(
                 return CardApply(current, ApplyOutcome.SKIPPED)
             }
             val wireRemovedAt = current.rawManualRemoved[wire.parentId]
-            if (wireRemovedAt != null && timeMs <= wireRemovedAt) {
+            if (wireRemovedAt != null && timeMs <= wireRemovedAt + ProgressSyncState.EQUAL_WINDOW_MS) {
                 return CardApply(current, ApplyOutcome.SKIPPED)
             }
             val localId = existing.takeIf { it.localParentKnown }?.parentId
@@ -1249,7 +1249,7 @@ internal class TvLinkProgressSyncManager(
             current.rawManualRemoved[existingCardInfo?.parentId ?: wire.parentId],
             current.rawManualRemoved[wire.parentId],
         ).maxOrNull()
-        if (tombstonedAt != null && timeMs <= tombstonedAt) {
+        if (tombstonedAt != null && timeMs <= tombstonedAt + ProgressSyncState.EQUAL_WINDOW_MS) {
             return CardApply(current, ApplyOutcome.SKIPPED)
         }
         // ---- A: is the parent id proven? ----

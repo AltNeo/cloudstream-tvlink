@@ -329,6 +329,27 @@ class ProgressSyncManagerRandomizedTest {
             storeB.profile = "main"
             openSession(link, a, b, token = "main-$seed", gen = 3L)
             assertNotNull(storeA.byProfile["main"]?.resumes?.get(parentId(storeA, title)))
+            // Clock-measurement error: many reconnects with jittered offsets must not creep any time
+            // later than the last viewing (+2 s tolerance), in each device's own clock.
+            val lastViewing = trueNow
+            val baseA = a.skewMs
+            val baseB = b.skewMs
+            for (r in 0 until 20) {
+                // The offset is measured while the clocks read a little off, then they read true again.
+                a.skewMs = baseA + rng.nextInt(801) - 400L
+                b.skewMs = baseB + rng.nextInt(801) - 400L
+                trueNow += 60_000L; a.now = trueNow; b.now = trueNow
+                a.manager.onProgressSessionClosed("B", "main-$seed", 3L)
+                b.manager.onProgressSessionClosed("A", "main-$seed", 3L)
+                openSession(link, a, b, token = "j$r-$seed", gen = 4L + r)
+                a.skewMs = baseA; b.skewMs = baseB
+            }
+            for ((dev, name) in listOf(a to "A", b to "B")) {
+                val st = dev.manager.currentState() ?: continue
+                val limit = lastViewing + dev.skewMs + 2_000L
+                st.cards.values.forEach { assertTrue("seed $seed $name card time creep", it.timeMs <= limit) }
+                st.positions.values.filter { it.dated }.forEach { assertTrue("seed $seed $name position time creep", it.timeMs <= limit) }
+            }
             seedsRun++
         }
         val elapsedMs = (System.nanoTime() - started) / 1_000_000L
@@ -510,6 +531,8 @@ class ProgressSyncManagerRandomizedTest {
                         for (k in pa2.keys + pb2.keys) {
                             val x = pa2[k]; val y = pb2[k]
                             if (x == null || y == null || x.positionMs == y.positionMs) continue
+                            // Two dated viewings within the 2 s tolerance are not told apart by a time-only summary.
+                            if (x.dated && y.dated && kotlin.math.abs(x.timeMs - y.timeMs) <= 2_500L) continue
                             // ruling 3: a dated value never replaces a farther UNDATED one, so a
                             // difference is legal only while one side is undated.
                             assertTrue("seed $seed synced state converged $trace $x vs $y", !x.dated || !y.dated)

@@ -253,8 +253,8 @@ class ProgressSyncManagerTest {
         assertNotNull("A keeps card after B hand removal", rig.portA.resumes[-202])
         assertNull("B card stays gone", rig.managerBRef.currentState()?.cards?.values?.firstOrNull { !it.finishedRemoved })
         // Newer viewing on A restores card on B.
-        rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 2, 1, 12_000L)
-        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 12_000L, false)
+        rig.managerARef.onLocalResumeWriteForTest(-202, -1001, 2, 1, 15_000L)
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 2, 1, 15_000L, false)
         rig.link.pump()
         assertNotNull("newer viewing restores B", rig.portB.resumes[-202])
     }
@@ -671,9 +671,9 @@ class ProgressSyncManagerTest {
         rig.portA.positions[-1002] = ProgressStoredPosition(10_000L, 300_000L)
         rig.link.pump()
         // B watched ep2 later and further: it must not touch A's upstream while A plays ep2.
-        rig.managerBRef.onLocalResumeWriteForTest(-202, -1002, 2, 1, 6_000L)
-        rig.portB.resumes[-202] = ProgressStoredResume(-202, -1002, 2, 1, 6_000L, false)
-        rig.managerBRef.onLocalPosWriteForTest(-1002, 55_000L, 300_000L, 6_100L)
+        rig.managerBRef.onLocalResumeWriteForTest(-202, -1002, 2, 1, 9_000L)
+        rig.portB.resumes[-202] = ProgressStoredResume(-202, -1002, 2, 1, 9_000L, false)
+        rig.managerBRef.onLocalPosWriteForTest(-1002, 55_000L, 300_000L, 9_100L)
         rig.portB.positions[-1002] = ProgressStoredPosition(55_000L, 300_000L)
         rig.link.pump()
         assertEquals("playing ep2 untouched", 10_000L, rig.portA.positions[-1002]?.positionMs)
@@ -681,7 +681,7 @@ class ProgressSyncManagerTest {
         rig.managerARef.onPlayerClosed()
         rig.link.pump()
         assertEquals("compared again after the player closed", 55_000L, rig.portA.positions[-1002]?.positionMs)
-        assertEquals(6_000L, rig.portA.resumes[-202]?.updateTime)
+        assertEquals(9_000L, rig.portA.resumes[-202]?.updateTime)
     }
 
     @Test
@@ -695,11 +695,11 @@ class ProgressSyncManagerTest {
         rig.connect()
         // The apply is already queued on A's actor when the player's save lands upstream (hook still to come).
         val entry = com.lagradost.cloudstream3.lanlink.wire.ProgressEntryPage(
-            "race", 0, false, positions = listOf(wirePos(-202, -1001, 2, 60_000L, 2_000L)),
+            "race", 0, false, positions = listOf(wirePos(-202, -1001, 2, 60_000L, 5_000L)),
         )
         rig.managerARef.onProgressPayload("peer", "tok", 1L, entry)
         rig.portA.positions[-1001] = ProgressStoredPosition(90_000L, 300_000L)
-        rig.managerARef.onLocalPosWriteForTest(-1001, 90_000L, 300_000L, 3_000L)
+        rig.managerARef.onLocalPosWriteForTest(-1001, 90_000L, 300_000L, 9_000L)
         rig.link.pump()
         assertEquals("the player's newer save survives", 90_000L, rig.portA.positions[-1001]?.positionMs)
         assertEquals(90_000L, rig.managerARef.currentState()?.positions?.values?.single()?.positionMs)
@@ -1185,6 +1185,34 @@ class ProgressSyncManagerTest {
         assertEquals(1, rig.managerARef.currentState()?.cards?.size)
         assertEquals("""{"id":61617,"type":"tv"}""", rig.portB.headers[-202]?.url)
         assertEquals(60_000L, rig.portB.positions[-1001]?.positionMs)
+    }
+
+    @Test
+    fun idle_devices_exchange_a_summary_and_then_nothing_across_200_reconnects_with_clock_error() {
+        val rig = Rig(bIsTv = true, bExtensions = mutableSetOf())
+        playOnSource(rig, rig.portA, rig.managerARef, -202, -1001, """{"id":1}""")
+        playOnSource(rig, rig.portA, rig.managerARef, -203, -1002, "https://media.example/b")
+        rig.connect(); rig.link.pump()
+        rig.managerARef.onProgressSessionClosed("peer", "tok", 1L); rig.managerBRef.onProgressSessionClosed("peer", "tok", 1L)
+        rig.link.pump()
+        val stateA = rig.managerARef.currentState()
+        val stateB = rig.managerBRef.currentState()
+        val resumesA = HashMap(rig.portA.resumes); val resumesB = HashMap(rig.portB.resumes)
+        val backupsA = rig.persistA.backupCount("profile"); val backupsB = rig.persistB.backupCount("profile")
+        val pagesBefore = rig.link.sentEntryPages
+        val rng = java.util.Random(7)
+        for (i in 0 until 200) {
+            rig.aSkew = (rng.nextInt(1_001) - 500).toLong(); rig.bSkew = (rng.nextInt(1_001) - 500).toLong()
+            rig.now += 60_000L
+            rig.managerARef.onProgressSessionOpened("peer", "t$i", 10L + i); rig.managerBRef.onProgressSessionOpened("peer", "t$i", 10L + i)
+            rig.link.pump()
+            rig.managerARef.onProgressSessionClosed("peer", "t$i", 10L + i); rig.managerBRef.onProgressSessionClosed("peer", "t$i", 10L + i)
+            rig.link.pump()
+        }
+        assertEquals("no entry pages", pagesBefore, rig.link.sentEntryPages)
+        assertEquals(stateA, rig.managerARef.currentState()); assertEquals(stateB, rig.managerBRef.currentState())
+        assertEquals(resumesA, rig.portA.resumes); assertEquals(resumesB, rig.portB.resumes)
+        assertEquals(backupsA, rig.persistA.backupCount("profile")); assertEquals(backupsB, rig.persistB.backupCount("profile"))
     }
 
     @Test
