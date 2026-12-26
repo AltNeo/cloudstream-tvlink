@@ -59,6 +59,9 @@ app/src/main/java/com/lagradost/cloudstream3/tvlink/   (NEW package, Android glu
 | H7 | `app/src/main/java/com/lagradost/cloudstream3/ui/result/ResultViewModel2.kt` | `ACTION_CLICK_DEFAULT` else branch, after Cast check, before existing `getPlayerAction`/`handleEpisodeClickEvent`: import + `// region TvLink` fenced `TvLinkPlayChoice.intercept(...)` returning to upstream when not intercepted or cancelled; plus fenced `handleAutoStart` only, replacing both `START_ACTION_RESUME_LATEST` / `START_ACTION_LOAD_EP` dispatch actions with `if (TvLinkPlayChoice.hasConnectedTarget()) ACTION_CLICK_DEFAULT else getPlayerAction(activity)` | ≤8 added, 0 deleted for default hook; ≤6 changed (4 add, 2 del) for auto-start |
 | H8 | `app/src/main/java/com/lagradost/cloudstream3/ui/result/ResultFragmentPhone.kt` | `resumeAction` only: import + `// region TvLink` fenced `if (TvLinkPlayChoice.hasConnectedTarget()) ACTION_CLICK_DEFAULT else storedData.playerAction`; unchanged upstream action when no TV connected | ≤7 changed |
 | H9 | `app/src/main/java/com/lagradost/cloudstream3/ui/search/SearchHelper.kt` | one line in `SEARCH_ACTION_PLAY_FILE` `ResumeWatchingResult` non-download else branch before `loadSearchResult`: `if(com.lagradost.cloudstream3.tvlink.TvLinkContinueWatching.tryResume(activity,card)) return` | 1 |
+| H10 | `app/src/main/java/com/lagradost/cloudstream3/utils/DataStoreHelper.kt` | four one-line `TvLinkProgressHooks` calls after upstream's own writes (`setViewPos`, `setLastWatched`, `removeLastWatched`, `deleteAllResumeStateIds`) | 6 |
+| H11 | `app/src/main/java/com/lagradost/cloudstream3/utils/BackupUtils.kt` | one line after a restore: restored values count as undated for sync | 1 |
+| H12 | `app/src/main/java/com/lagradost/cloudstream3/ui/account/AccountViewModel.kt`, `AccountViewModel2.kt` | one line each: `TvLink.onAccountDeleted(keyIndex)` | 2 |
 
 Dropped vs v0.1: Application-level init, nav-graph destination, overlay ComposeView, wrappers in `onViewCreated` (doesn't exist in GeneratorPlayer).
 
@@ -69,7 +72,7 @@ Dropped vs v0.1: Application-level init, nav-graph destination, overlay ComposeV
 - Prefs listener on `rebuild_preference` (strong reference held).
 - `GeneratorPlayer.newInstance(gen, 0, syncData)` + our own `NavOptions`.
 
-**Upstream edits.** Only the H1–H8 paths in the table should change upstream files. Keep those edits minimal and avoid reformatting. New fork files live in `lanlink/**`, `design/**`, `AGENTS.md`/`CLAUDE.md`, and `app/src/{main,test,androidTest}/java/com/lagradost/cloudstream3/tvlink/**`. When syncing upstream, preserve history and resolve conflicts in the TV Link fork paths.
+**Upstream edits.** Only the H1–H12 paths in the table should change upstream files. Keep those edits minimal and avoid reformatting. New fork files live in `lanlink/**`, `design/**`, `AGENTS.md`/`CLAUDE.md`, and `app/src/{main,test,androidTest}/java/com/lagradost/cloudstream3/tvlink/**`. When syncing upstream, preserve history and resolve conflicts in the TV Link fork paths.
 
 Keep the Noise engine and its private runtime dependency internal to `:lanlink`. Keep v1 UI strings in the allowlisted TV Link code. Drive device UI via existing instrumentation or framework UiAutomation in the allowlisted Android test package.
 
@@ -274,6 +277,9 @@ How they're executed:
 ---
 
 ## 8. Sync (two-way merge)
+
+> **As built (v1).** Sync covers Continue Watching cards and episode positions only. The latest *viewing* wins, not the farthest position. Clocks are compared by an offset exchanged with every summary, with one 2 s tolerance; there is no logical clock. A removal by hand stays on that device; finishing an episode syncs. Undated positions from before sync never replace dated or farther ones, and a finished undated position yields to any dated viewing. A title url is an opaque id (JSON or plain ids are normal). One actor thread owns all state (`tvlink/progress/`), upstream hooks only enqueue, and socket writes never run on the main thread. The first sync keeps its own backup, later large merges keep the last three. Each paired device has a "Sync Continue Watching" switch. PIN-locked profiles do not sync. The sections below are the original design.
+
 
 ### 8.1 Scope v1
 

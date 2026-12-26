@@ -149,6 +149,8 @@ internal object TvLinkProgressRuntime {
 
     fun current(): TvLinkProgressSyncManager? = manager
     fun onSettingChanged(peerId: String) { manager?.onSyncSettingChanged(peerId) }
+    /** A binding was approved/revoked, or the profile changed: running links start or stop at once. */
+    fun onAuthorizationChanged() { manager?.onAuthorizationChanged() }
     fun onPlayerActive(rawEpisodeId: Int?) { manager?.onPlayerActive(rawEpisodeId) }
     fun onPlayerClosed() { manager?.onPlayerClosed() }
     fun onUpstreamRestored() { manager?.onUpstreamRestored() }

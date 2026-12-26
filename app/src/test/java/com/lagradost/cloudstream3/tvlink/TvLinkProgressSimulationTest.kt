@@ -7,6 +7,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -169,6 +170,64 @@ class TvLinkProgressSimulationTest {
             assertNull("finishing synced as a removal", phone.resumes[200])
             assertNotNull(phone.resumes[100])
             assertTrue(f.logMessages.none { it.contains("media.example") || it.contains("Placeholder") })
+        } finally { f.close() }
+    }
+
+    @Test
+    fun approval_starts_sync_at_once_a_profile_switch_stops_it_and_a_new_approval_restarts_it_without_reconnect() = runBlocking<Unit> {
+        val f = TvLinkSimulationFixture(folder.newFolder())
+        try {
+            f.withProgress = true
+            f.bindingGatedProgress = true
+            f.phoneProgressStore.profile = "2"; f.tvProgressStore.profile = "4"
+            val phone = f.phoneProgressStore
+            val tv = f.tvProgressStore
+            phone.headers[100] = header(urlX); tv.headers[900] = header(urlX)
+            phone.resumes[100] = ProgressStoredResume(100, 1002, 2, 1, 4_000L, false)
+            tv.resumes[900] = ProgressStoredResume(900, 5002, 2, 1, 4_000L, false)
+            phone.positions[1002] = ProgressStoredPosition(10_000L, 300_000L)
+            tv.positions[5002] = ProgressStoredPosition(10_000L, 300_000L)
+            f.start()
+            val opens = f.phoneProgressOpened.size
+            suspend fun phoneSaves(ms: Long) {
+                delay(2_200L)
+                phone.positions[1002] = ProgressStoredPosition(ms, 300_000L)
+                f.phoneProgress!!.onLocalPosWriteForTest(1002, ms, 300_000L, System.currentTimeMillis())
+            }
+            suspend fun tvSaves(ms: Long) {
+                delay(2_200L)
+                tv.positions[5002] = ProgressStoredPosition(ms, 300_000L)
+                f.tvProgress!!.onLocalPosWriteForTest(5002, ms, 300_000L, System.currentTimeMillis())
+            }
+            // Paired but not approved: nothing syncs.
+            phoneSaves(20_000L); delay(1_500L)
+            assertEquals(10_000L, tv.positions[5002]?.positionMs)
+            // Approval while the session is already open: sync starts at once, no reconnect.
+            f.seedApprovedPhoneBinding()
+            until(what = "sync after approval") { tv.positions[5002]?.positionMs == 20_000L }
+            // TV -> phone as well.
+            tvSaves(30_000L)
+            until(what = "tv->phone") { phone.positions[1002]?.positionMs == 30_000L }
+            // Profile switch (the binding goes with it): nothing syncs either way.
+            phone.profile = "9"; f.revokeBindings(); delay(500L)
+            phone.positions[1002] = ProgressStoredPosition(55_000L, 300_000L)
+            f.phoneProgress!!.onLocalPosWriteForTest(1002, 55_000L, 300_000L, System.currentTimeMillis())
+            tvSaves(40_000L); delay(1_500L)
+            assertEquals(40_000L, tv.positions[5002]?.positionMs)
+            assertEquals(55_000L, phone.positions[1002]?.positionMs)
+            // Back to the first profile and approve again: sync restarts without a reconnect (phone wins: later).
+            phone.profile = "2"
+            f.seedApprovedPhoneBinding()
+            phoneSaves(70_000L)
+            until(what = "sync after re-approval") { tv.positions[5002]?.positionMs == 70_000L }
+            tvSaves(80_000L)
+            until(what = "tv->phone after re-approval") { phone.positions[1002]?.positionMs == 80_000L }
+            assertEquals("no reconnect was needed", opens, f.phoneProgressOpened.size)
+            // Revoke and decline: stops at once and stays stopped.
+            f.revokeBindings(); delay(500L)
+            assertFalse("a declined approval stores nothing", f.declinedApproval())
+            phoneSaves(90_000L); delay(1_500L)
+            assertEquals(80_000L, tv.positions[5002]?.positionMs)
         } finally { f.close() }
     }
 }
