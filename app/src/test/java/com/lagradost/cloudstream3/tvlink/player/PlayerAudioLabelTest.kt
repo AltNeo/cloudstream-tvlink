@@ -3,6 +3,7 @@ package com.lagradost.cloudstream3.tvlink.player
 import com.lagradost.cloudstream3.ui.player.AudioTrack
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlayerAudioLabelTest {
@@ -77,4 +78,41 @@ class PlayerAudioLabelTest {
         )
         assertEquals("Default audio", PlayerAudioLabel.labelFor(audio()))
     }
+    @Test
+    fun duplicate_audio_labels_get_channel_codec_details_or_numbers() {
+        val detailed = listOf(
+            audio(label = "English", language = "en", mime = "audio/ac3").copy(
+                id = "a1", channelCount = 6,
+            ),
+            audio(label = "English", language = "en", mime = "audio/mp4a-latm").copy(
+                id = "a2", channelCount = 2,
+            ),
+            audio(label = "English", language = "en", mime = "audio/mp4a-latm").copy(
+                id = "a3", channelCount = 2,
+            ),
+        )
+        assertEquals(
+            listOf("English 5.1 AC3", "English Stereo AAC", "English Stereo AAC 2"),
+            PlayerAudioLabel.labelsFor(detailed),
+        )
+
+        val unknown = listOf(
+            audio(language = "en").copy(id = "b1", channelCount = null),
+            audio(language = "en").copy(id = "b2", channelCount = null),
+            audio(language = "en").copy(id = "b3", channelCount = null),
+        )
+        assertEquals(
+            listOf("English", "English 2", "English 3"),
+            PlayerAudioLabel.labelsFor(unknown),
+        )
+        // Unique tracks keep their plain label.
+        assertEquals(listOf("English", "German"), PlayerAudioLabel.labelsFor(listOf(
+            audio(language = "en").copy(id = "u1"),
+            audio(language = "de").copy(id = "u2"),
+        )))
+        // Multichannel layout is visible on the label even before de-duplication.
+        assertEquals("English 5.1", PlayerAudioLabel.labelFor(audio(language = "en").copy(channelCount = 6)))
+        assertTrue(PlayerAudioLabel.labelsFor(detailed).toSet().size == detailed.size)
+    }
+
 }

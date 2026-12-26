@@ -533,6 +533,7 @@ object DataStoreHelper {
     fun deleteAllResumeStateIds() {
         val folder = "$currentAccount/$RESULT_RESUME_WATCHING"
         removeKeys(folder)
+        com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressHooks.onLocalAllResumeRemoved()
     }
 
     fun deleteBookmarkedData(id: Int?) {
@@ -596,6 +597,9 @@ object DataStoreHelper {
                 isFromDownload,
             )
         )
+        com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressHooks.onLocalResumeWrite(
+            parentId, episodeId, episode, season, updateTime,
+        )
     }
 
     private fun removeLastWatchedOld(parentId: Int?) {
@@ -606,6 +610,7 @@ object DataStoreHelper {
     fun removeLastWatched(parentId: Int?) {
         if (parentId == null) return
         removeKey("$currentAccount/$RESULT_RESUME_WATCHING", parentId.toString())
+        com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressHooks.onLocalResumeRemoved(parentId)
     }
 
     fun getLastWatched(id: Int?): DownloadObjects.ResumeWatching? {
@@ -703,6 +708,7 @@ object DataStoreHelper {
         if (id == null) return
         if (dur < 30_000) return // too short
         setKey("$currentAccount/$VIDEO_POS_DUR", id.toString(), PosDur(pos, dur))
+        com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressHooks.onLocalPosWrite(id, pos, dur)
     }
 
     /**

@@ -52,7 +52,10 @@ internal class ReceiverSessionTransport(
     private val closeOnFailure: () -> Unit = {},
     private val authorizeControlCheck: () -> Boolean = { authorizePlayCheck() },
 ) : ReceiverHandoffSession, ProfileBindingTransport {
+    /** Guards withLive actions and the close transition only; never held across a socket write. */
     private val lock = Any()
+    /** Orders sequence numbers with their writes; a stuck socket write blocks other senders, never main callers. */
+    private val sendLock = Any()
     private val sequence = AtomicLong(0L)
     @Volatile
     private var closed = false
@@ -67,7 +70,7 @@ internal class ReceiverSessionTransport(
 
     fun authorizeControl(): Boolean = isLive() && authorizeControlCheck()
 
-    private fun encodeAndSend(build: () -> WireEnvelope): Boolean = synchronized(lock) {
+    private fun encodeAndSend(build: () -> WireEnvelope): Boolean = synchronized(sendLock) {
         if (closed || !liveCheck()) return false
         try {
             sendEnvelope(build())
@@ -107,6 +110,18 @@ internal class ReceiverSessionTransport(
 
     fun sendKeepAlive(): Boolean =
         encodeAndSend { WireCodec.keepAliveEnvelope(sequence.incrementAndGet()) }
+
+    fun sendProgressClock(clock: com.lagradost.cloudstream3.lanlink.wire.ProgressClock): Boolean =
+        encodeAndSend { WireCodec.progressClockEnvelope(clock, sequence.incrementAndGet()) }
+
+    fun sendProgressSummaryPage(page: com.lagradost.cloudstream3.lanlink.wire.ProgressSummaryPage): Boolean =
+        encodeAndSend { WireCodec.progressSummaryPageEnvelope(page, sequence.incrementAndGet()) }
+
+    fun sendProgressRequestPage(page: com.lagradost.cloudstream3.lanlink.wire.ProgressRequestPage): Boolean =
+        encodeAndSend { WireCodec.progressRequestPageEnvelope(page, sequence.incrementAndGet()) }
+
+    fun sendProgressEntryPage(page: com.lagradost.cloudstream3.lanlink.wire.ProgressEntryPage): Boolean =
+        encodeAndSend { WireCodec.progressEntryPageEnvelope(page, sequence.incrementAndGet()) }
 
     /** Returns true only on the first close transition. */
     fun markClosed(): Boolean = synchronized(lock) {

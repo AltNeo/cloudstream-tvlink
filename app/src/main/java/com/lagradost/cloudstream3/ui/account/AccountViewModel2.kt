@@ -94,6 +94,7 @@ class AccountViewModel2(
 
             is AccountAction.DeleteAccount -> {
                 removeKeys(action.accountKeyIndex.toString())
+                com.lagradost.cloudstream3.tvlink.TvLink.onAccountDeleted(action.accountKeyIndex)
 
                 /** If we remove the logged in account,
                  * then we switch to the default account */

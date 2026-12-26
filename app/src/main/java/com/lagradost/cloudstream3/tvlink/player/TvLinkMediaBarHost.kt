@@ -68,6 +68,9 @@ import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
@@ -95,6 +98,8 @@ import com.lagradost.cloudstream3.lanlink.wire.PlayerRemoteSeek
 import com.lagradost.cloudstream4.compose.CloudStreamThemeAppSettings
 import com.lagradost.cloudstream3.tvlink.TvLink
 import com.lagradost.cloudstream3.tvlink.TvLinkLocalPlayer
+import com.lagradost.cloudstream3.tvlink.clearActivityFocusAndKeyboard
+import com.lagradost.cloudstream3.tvlink.findUnderlyingActivity
 import java.lang.ref.WeakReference
 import java.util.Locale
 import java.util.WeakHashMap
@@ -516,17 +521,31 @@ internal fun TvLinkPlayerSheet(
     onSelectOption: (PlayerOptionGroup, Long) -> Unit,
     onEpisodeAction: (PlayerEpisodeAction) -> Unit,
 ) {
+    val context = LocalContext.current
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val activity = remember(context) { context.findUnderlyingActivity() }
+    val dismiss: () -> Unit = {
+        focus.clearFocus(force = true)
+        keyboard?.hide()
+        clearActivityFocusAndKeyboard(activity)
+        onDismiss()
+    }
+    DisposableEffect(activity) {
+        clearActivityFocusAndKeyboard(activity)
+        onDispose { clearActivityFocusAndKeyboard(activity) }
+    }
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = dismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        BackHandler(onBack = onDismiss)
+        BackHandler(onBack = dismiss)
         Box(modifier = Modifier.fillMaxSize()) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(Color.Black.copy(alpha = 0.45f))
-                    .clickable(onClick = onDismiss),
+                    .clickable(onClick = dismiss),
             )
             Surface(
                 modifier = Modifier
@@ -583,7 +602,7 @@ internal fun TvLinkPlayerSheet(
                             )
                         }
                         IconButton(
-                            onClick = onDismiss,
+                            onClick = dismiss,
                             modifier = Modifier
                                 .size(48.dp)
                                 .semantics { contentDescription = PlayerMediaText.CLOSE_REMOTE },

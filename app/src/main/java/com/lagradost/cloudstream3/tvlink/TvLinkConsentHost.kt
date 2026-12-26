@@ -193,10 +193,32 @@ internal class TvLinkReceiverSessionPort(
     private var lastConsent: ProfileBindingConsentUiState = ProfileBindingConsentUiState.Idle
     private var ticker: ScheduledFuture<*>? = null
     @Volatile private var episodeNavHook: TvEpisodeNavTvHook? = null
+    @Volatile private var progressSyncHook: com.lagradost.cloudstream3.tvlink.progress.ProgressSyncTvHook? = null
 
     fun setEpisodeNavHook(hook: TvEpisodeNavTvHook?) {
         episodeNavHook = hook
     }
+
+    fun setProgressSyncHook(hook: com.lagradost.cloudstream3.tvlink.progress.ProgressSyncTvHook?) {
+        progressSyncHook = hook
+    }
+
+    fun sendProgressPayload(peerId: String, token: String, generation: Long, payload: Any): Boolean {
+        val session = cwSessionById(peerId, token, generation) ?: return false
+        return when (payload) {
+            is com.lagradost.cloudstream3.lanlink.wire.ProgressClock -> session.sendProgressClock(payload)
+            is com.lagradost.cloudstream3.lanlink.wire.ProgressSummaryPage -> session.sendProgressSummaryPage(payload)
+            is com.lagradost.cloudstream3.lanlink.wire.ProgressRequestPage -> session.sendProgressRequestPage(payload)
+            is com.lagradost.cloudstream3.lanlink.wire.ProgressEntryPage -> session.sendProgressEntryPage(payload)
+            else -> false
+        }
+    }
+
+    private fun cwSessionById(peerId: String, token: String, generation: Long): ReceiverSessionTransport? =
+        sessionById.values.firstOrNull {
+            it.authenticatedPeerId == peerId && it.sessionToken == token &&
+                it.sessionGeneration == generation && it.isLive()
+        }
 
     init {
         ticker = try {
@@ -312,7 +334,17 @@ internal class TvLinkReceiverSessionPort(
         } catch (error: Throwable) {
             TvLinkFailureLog.log("player-session-open", error)
         }
-        submit { refreshContext(session); publishProjection() }
+        submit {
+            refreshContext(session); publishProjection()
+            // Only now is the session registered, so the first summary can actually go out.
+            try {
+                progressSyncHook?.onProgressSessionOpened(
+                    session.authenticatedPeerId, session.sessionToken, session.sessionGeneration,
+                )
+            } catch (error: Throwable) {
+                TvLinkFailureLog.log("progress-session-open", error)
+            }
+        }
     }
 
     override fun onSessionClosed(session: ReceiverSessionTransport) {
@@ -327,6 +359,14 @@ internal class TvLinkReceiverSessionPort(
             TvLinkFailureLog.log("cw-session-close", error)
         }
         submit {
+            // Same ordered queue as open and payload: close can never overtake open.
+            try {
+                progressSyncHook?.onProgressSessionClosed(
+                    session.authenticatedPeerId, session.sessionToken, session.sessionGeneration,
+                )
+            } catch (error: Throwable) {
+                TvLinkFailureLog.log("progress-session-close", error)
+            }
             val origin = sessionOrigin(session) ?: return@submit
             core.closeSession(origin)
             val active = currentActiveOrigin()
@@ -340,6 +380,25 @@ internal class TvLinkReceiverSessionPort(
     }
 
     override fun onPayload(session: ReceiverSessionTransport, payload: Any): Boolean {
+        if (payload is com.lagradost.cloudstream3.lanlink.wire.ProgressClock ||
+            payload is com.lagradost.cloudstream3.lanlink.wire.ProgressSummaryPage ||
+            payload is com.lagradost.cloudstream3.lanlink.wire.ProgressRequestPage ||
+            payload is com.lagradost.cloudstream3.lanlink.wire.ProgressEntryPage
+        ) {
+            if (!session.isLive()) return true
+            // Ordered behind the submitted open, so early frames are not dropped.
+            submit {
+                try {
+                    progressSyncHook?.onProgressPayload(
+                        session.authenticatedPeerId, session.sessionToken,
+                        session.sessionGeneration, payload,
+                    )
+                } catch (error: Throwable) {
+                    TvLinkFailureLog.log("progress-payload", error)
+                }
+            }
+            return true
+        }
         if (payload is PlayerCommand) {
             if (!session.isLive() || !session.authorizeControl()) {
                 TvLinkLog.log("player-command drop reason=unauthorized")
@@ -836,7 +895,7 @@ internal class TvLinkReceiverSessionPort(
                         if (!correlationOk || !plan.token.tryNavigate()) {
                             TvNavigationOutcome.NOT_RUN
                         } else {
-                            val generator = RemoteLinkGenerator(listOf(mapped.episode), mapped.links, mapped.subtitles, mapped.preferredLink)
+                            val generator = RemoteLinkGenerator(listOf(mapped.episode), mapped.links, mapped.subtitles, mapped.preferredLink, mapped.nextSibling)
                             launcher.actorHostPort.navigateOutcome(finalSnapshot, generator, session) {
                                 acceptedFact.set(true)
                                 try {
@@ -944,6 +1003,7 @@ internal class TvLinkReceiverSessionPort(
                     links = mapped.links,
                     subtitles = mapped.subtitles,
                     preferredLink = mapped.preferredLink,
+                    nextSiblingMeta = mapped.nextSibling,
                 )
                 kotlinx.coroutines.withContext(mainDispatcher) {
                     val localSession = object : TvLaunchSession {

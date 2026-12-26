@@ -224,6 +224,7 @@ internal object TvLinkPlayerBridge : TvEpisodeNavTvHook {
             attachedSource?.let { source ->
                 attachedFragment?.let { TvEpisodeNavGate.unregister(it) }
                 attachedFragment = null
+                com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressRuntime.onPlayerClosed()
                 episodeTracker.onPlayerClosed()
                 attachedSource = null
                 stopSampling()
@@ -417,6 +418,7 @@ internal object TvLinkPlayerBridge : TvEpisodeNavTvHook {
         }
         attachedSource = source
         attachedFragment = fragment
+        com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressRuntime.onPlayerActive(fragment.remoteDisplay().third)
         TvEpisodeNavGate.register(fragment, episodeTracker) { onMain { schedulePeriodic() } }
         refreshEpisodeTracker(source, sourceAttached = true)
         source.attachVolumeMonitor {
@@ -449,6 +451,7 @@ internal object TvLinkPlayerBridge : TvEpisodeNavTvHook {
         attachedSource = null
         attachedFragment?.let { TvEpisodeNavGate.unregister(it) }
         attachedFragment = null
+        com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressRuntime.onPlayerClosed()
         episodeTracker.onPlayerClosed()
         stopSampling()
         source.detachVolumeMonitor()

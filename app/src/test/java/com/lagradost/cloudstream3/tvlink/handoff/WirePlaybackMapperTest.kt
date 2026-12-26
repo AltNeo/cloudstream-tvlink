@@ -228,4 +228,22 @@ class WirePlaybackMapperTest {
             runBlocking { WirePlaybackMapper.map(invalid) }
         }
     }
+
+    @Test
+    fun next_sibling_is_the_nearest_later_one_with_its_own_ids_and_absent_for_the_last_episode() = kotlinx.coroutines.runBlocking {
+        val base = sample()
+        fun sib(index: Int, ep: Int, id: Int) = base.episode.copy(index = index, episode = ep, id = id, data = "d$ep")
+        val withSiblings = base.copy(
+            episode = base.episode.copy(index = 1),
+            siblings = listOf(sib(0, 1, 11), sib(2, 3, 33)),
+        )
+        val next = WirePlaybackMapper.map(withSiblings).nextSibling
+        assertEquals(3, next?.episode)
+        assertEquals(33, next?.id)
+        assertEquals(base.episode.parentId, next?.parentId)
+        assertEquals(base.episode.season, next?.season)
+        val last = base.copy(episode = base.episode.copy(index = 1), siblings = listOf(sib(0, 1, 11)))
+        assertNull(WirePlaybackMapper.map(last).nextSibling)
+        assertNull(WirePlaybackMapper.map(base.copy(siblings = null)).nextSibling)
+    }
 }

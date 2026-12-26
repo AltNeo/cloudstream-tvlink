@@ -591,6 +591,39 @@ class TvLinkSimulationTest {
     }
 
     @Test
+    fun a_phone_sent_player_knows_its_next_sibling_for_the_resume_save_but_not_after_the_last_episode() = runBlocking {
+        val response = cwSeriesResponse()
+        val fixture = TvLinkSimulationFixture(folder.newFolder(), tvPlayerDurationMs = 300_000L)
+        try {
+            installFakeCwProvider(fixture, response)
+            fixture.seedHeader(
+                headerId = response.getId(), url = response.url, name = response.name,
+                type = com.lagradost.cloudstream3.lanlink.wire.WireMediaType.TvSeries,
+            )
+            fixture.start()
+            val ep2 = cwEpisode(response, 1, 2, index = 1)
+            fixture.sendAndAwaitPlaying(
+                ep2, listOf(link()), operationId = "op-nm-1",
+                siblings = listOf(cwEpisode(response, 1, 1, index = 0), cwEpisode(response, 1, 3, index = 2)),
+            )
+            val next = fixture.tvNextMeta() as? ResultEpisode
+            assertNotNull("next sibling reaches the TV resume save", next)
+            assertEquals(3, next!!.episode)
+            assertEquals(1, next.season)
+            assertEquals(ep2.parentId, next.parentId)
+            assertEquals(cwEpisode(response, 1, 3, index = 2).id, next.id)
+            // The last episode has no next: upstream then removes the card, as it should.
+            fixture.sendAndAwaitPlaying(
+                cwEpisode(response, 1, 3, index = 2), listOf(link()), operationId = "op-nm-2",
+                siblings = listOf(cwEpisode(response, 1, 2, index = 0)),
+            )
+            assertNull(fixture.tvNextMeta())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
     fun phone_sent_episode_prefetches_at_90s_counts_down_and_launches_next() = runBlocking {
         val response = cwSeriesResponse()
         val fixture = TvLinkSimulationFixture(folder.newFolder(), tvPlayerDurationMs = 300_000L)

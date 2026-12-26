@@ -20,6 +20,8 @@ class RemoteLinkGenerator(
     links: List<ExtractorLink>,
     subtitles: List<SubtitleData> = emptyList(),
     preferredLink: Int? = null,
+    /** Next episode of the phone's list, for the resume save only (not playable here). */
+    val nextSiblingMeta: ResultEpisode? = null,
 ) : VideoGenerator<ResultEpisode>(episodes.take(1)) {
     private val orderedLinks: List<VideoLink>
     private val urlSubtitles: List<SubtitleData>

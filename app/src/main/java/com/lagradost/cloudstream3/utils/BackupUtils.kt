@@ -191,6 +191,7 @@ object BackupUtils {
             context.restoreMap(backupFile.datastore.float)
             context.restoreMap(backupFile.datastore.long)
             context.restoreMap(backupFile.datastore.stringSet)
+            com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressRuntime.onUpstreamRestored()
         }
 
         // Make sure the library is fresh

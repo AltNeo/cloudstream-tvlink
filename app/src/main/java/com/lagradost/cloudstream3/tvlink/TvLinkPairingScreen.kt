@@ -30,6 +30,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -218,6 +219,19 @@ private fun TvPairingContent(state: TvLinkUiState, dispatch: (TvLinkUiEvent) -> 
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
+                            val syncPref = com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressSettings
+                            var syncEnabled by remember(peer.id) { mutableStateOf(syncPref.isEnabled(peer.id)) }
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text("Sync Continue Watching", style = MaterialTheme.typography.bodySmall)
+                                Switch(
+                                    checked = syncEnabled,
+                                    onCheckedChange = { enabled ->
+                                        syncEnabled = enabled
+                                        syncPref.setEnabled(peer.id, enabled)
+                                        com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressRuntime.onSettingChanged(peer.id)
+                                    },
+                                )
+                            }
                             FocusButton(
                                 text = "Forget",
                                 onClick = { dispatch(TvLinkUiEvent.RequestForget(peer.id)) },
@@ -319,6 +333,19 @@ private fun PhonePairingContent(
         state.peers.forEach { peer ->
             Text(peer.name.ifBlank { "TV" }, style = MaterialTheme.typography.titleSmall)
             Text(tvLinkPeerStatusText(state, peer), style = MaterialTheme.typography.bodyMedium)
+            val syncPref = com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressSettings
+            var syncEnabled by remember(peer.id) { mutableStateOf(syncPref.isEnabled(peer.id)) }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Sync Continue Watching", style = MaterialTheme.typography.bodySmall)
+                Switch(
+                    checked = syncEnabled,
+                    onCheckedChange = { enabled ->
+                        syncEnabled = enabled
+                        syncPref.setEnabled(peer.id, enabled)
+                        com.lagradost.cloudstream3.tvlink.progress.TvLinkProgressRuntime.onSettingChanged(peer.id)
+                    },
+                )
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FocusButton(
                     text = "Reconnect",

@@ -179,6 +179,22 @@ object WireCodec {
             decodeBody(ContinueWatchingResult.serializer(), body, "ContinueWatchingResult")
                 .also(ContinueWatchingValidation::validateResult)
         },
+        "ProgressClock" to { body ->
+            decodeBody(ProgressClock.serializer(), body, "ProgressClock")
+                .also(ProgressSyncValidation::validateClock)
+        },
+        "ProgressSummaryPage" to { body ->
+            decodeBody(ProgressSummaryPage.serializer(), body, "ProgressSummaryPage")
+                .also(ProgressSyncValidation::validateSummaryPage)
+        },
+        "ProgressRequestPage" to { body ->
+            decodeBody(ProgressRequestPage.serializer(), body, "ProgressRequestPage")
+                .also(ProgressSyncValidation::validateRequestPage)
+        },
+        "ProgressEntryPage" to { body ->
+            decodeBody(ProgressEntryPage.serializer(), body, "ProgressEntryPage")
+                .also(ProgressSyncValidation::validateEntryPage)
+        },
     )
 
     fun keepAliveEnvelope(sequence: Long): WireEnvelope =
@@ -368,6 +384,26 @@ object WireCodec {
         return envelope("ContinueWatchingResult", sequence, ContinueWatchingResult.serializer(), value)
     }
 
+    fun progressClockEnvelope(value: ProgressClock, sequence: Long): WireEnvelope {
+        ProgressSyncValidation.validateClock(value)
+        return envelope("ProgressClock", sequence, ProgressClock.serializer(), value)
+    }
+
+    fun progressSummaryPageEnvelope(value: ProgressSummaryPage, sequence: Long): WireEnvelope {
+        ProgressSyncValidation.validateSummaryPage(value)
+        return envelope("ProgressSummaryPage", sequence, ProgressSummaryPage.serializer(), value)
+    }
+
+    fun progressRequestPageEnvelope(value: ProgressRequestPage, sequence: Long): WireEnvelope {
+        ProgressSyncValidation.validateRequestPage(value)
+        return envelope("ProgressRequestPage", sequence, ProgressRequestPage.serializer(), value)
+    }
+
+    fun progressEntryPageEnvelope(value: ProgressEntryPage, sequence: Long): WireEnvelope {
+        ProgressSyncValidation.validateEntryPage(value)
+        return envelope("ProgressEntryPage", sequence, ProgressEntryPage.serializer(), value)
+    }
+
     fun encode(envelope: WireEnvelope): String {
         validateEnvelope(envelope)
         if (envelope.v == ENVELOPE_VERSION) {
@@ -448,6 +484,9 @@ object WireCodec {
             "RemoteStatus" -> RemoteLimits.MAX_STATUS_BODY_UTF8_BYTES
             "ContinueWatchingRequest" -> ContinueWatchingLimits.MAX_REQUEST_BODY_UTF8_BYTES
             "ContinueWatchingCancel", "ContinueWatchingResult" -> ContinueWatchingLimits.MAX_CONTROL_BODY_UTF8_BYTES
+            "ProgressClock" -> ProgressSyncLimits.MAX_CONTROL_BODY_UTF8_BYTES
+            "ProgressSummaryPage", "ProgressRequestPage", "ProgressEntryPage" ->
+                ProgressSyncLimits.MAX_BODY_UTF8_BYTES
             else -> null
         }
         if (bodyLimit != null) {

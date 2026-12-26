@@ -1,5 +1,6 @@
 package com.lagradost.cloudstream3.tvlink.lockscreen
 
+import android.view.KeyEvent
 import com.lagradost.cloudstream3.lanlink.remote.PlayerRemoteView
 import com.lagradost.cloudstream3.lanlink.wire.PlayerVolume
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -104,6 +105,22 @@ internal object LockscreenMediaPolicy {
         } else {
             LockscreenMediaMode(sessionActive = true, remoteVolume = true, mediaCardVisible = true)
         }
+}
+
+/** Maps headset/Bluetooth media key events to the same TV action strings as the session callback. */
+internal object MediaButtonPolicy {
+    fun actionFor(keyCode: Int, action: Int, repeatCount: Int, playing: Boolean): String? {
+        if (action != KeyEvent.ACTION_DOWN || repeatCount != 0) return null
+        return when (keyCode) {
+            KeyEvent.KEYCODE_HEADSETHOOK, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ->
+                if (playing) TvLinkPhoneService.ACTION_PAUSE else TvLinkPhoneService.ACTION_PLAY
+            KeyEvent.KEYCODE_MEDIA_PLAY -> TvLinkPhoneService.ACTION_PLAY
+            KeyEvent.KEYCODE_MEDIA_PAUSE, KeyEvent.KEYCODE_MEDIA_STOP -> TvLinkPhoneService.ACTION_PAUSE
+            KeyEvent.KEYCODE_MEDIA_NEXT -> TvLinkPhoneService.ACTION_NEXT
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> TvLinkPhoneService.ACTION_PREV
+            else -> null
+        }
+    }
 }
 
 /** 1B calls [expectNext] while it searches for the next episode, so the TV-closed gap is extended. */
