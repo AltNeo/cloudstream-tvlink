@@ -1049,7 +1049,7 @@ class ProgressSyncManagerTest {
             if (header == 1) rig.portB.seed()
             if (header == 2) rig.portB.seed(url = "https://media.example/other")
             // position: 0 none, 1 an unmapped stored position, 2 mapped to another episode of another title
-            if (pos == 1) rig.portB.positions[-1001] = ProgressStoredPosition(150_000L, 150_000L)
+            if (pos == 1) rig.portB.positions[-1001] = ProgressStoredPosition(120_000L, 150_000L)
             if (pos == 2) {
                 rig.portB.seed(parentId = -303, api = "Q", url = "https://media.example/third") // the phone A has no extension Q: it never imports this
                 rig.portB.resumes[-303] = ProgressStoredResume(-303, -1001, 1, 1, 100L, false)
@@ -1073,7 +1073,7 @@ class ProgressSyncManagerTest {
             if (shouldWrite) {
                 assertEquals("card reaches the real store ($tag)", -1001, rig.portB.resumes[-202]?.episodeId)
                 // An unmapped stored position is merged as UNDATED: ruling 3 keeps a farther undated place.
-                assertEquals("position in the real store ($tag)", if (pos == 1) 150_000L else 60_000L, rig.portB.positions[-1001]?.positionMs)
+                assertEquals("position in the real store ($tag)", if (pos == 1) 120_000L else 60_000L, rig.portB.positions[-1001]?.positionMs)
                 assertNotNull("header exists next to it ($tag)", rig.portB.headers[-202])
             } else {
                 assertNull("no foreign write of the card ($tag)", rig.portB.resumes[-202])

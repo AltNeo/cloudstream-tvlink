@@ -895,7 +895,7 @@ internal class TvLinkReceiverSessionPort(
                         if (!correlationOk || !plan.token.tryNavigate()) {
                             TvNavigationOutcome.NOT_RUN
                         } else {
-                            val generator = RemoteLinkGenerator(listOf(mapped.episode), mapped.links, mapped.subtitles, mapped.preferredLink)
+                            val generator = RemoteLinkGenerator(listOf(mapped.episode), mapped.links, mapped.subtitles, mapped.preferredLink, mapped.nextSibling)
                             launcher.actorHostPort.navigateOutcome(finalSnapshot, generator, session) {
                                 acceptedFact.set(true)
                                 try {
@@ -1003,6 +1003,7 @@ internal class TvLinkReceiverSessionPort(
                     links = mapped.links,
                     subtitles = mapped.subtitles,
                     preferredLink = mapped.preferredLink,
+                    nextSiblingMeta = mapped.nextSibling,
                 )
                 kotlinx.coroutines.withContext(mainDispatcher) {
                     val localSession = object : TvLaunchSession {

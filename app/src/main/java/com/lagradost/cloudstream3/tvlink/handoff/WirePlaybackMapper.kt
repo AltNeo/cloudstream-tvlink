@@ -26,6 +26,8 @@ data class MappedWirePlayback(
     val links: List<ExtractorLink>,
     val subtitles: List<SubtitleData>,
     val preferredLink: Int?,
+    /** The next sibling of the handoff: only the resume save looks at it, never the generator's videos. */
+    val nextSibling: ResultEpisode? = null,
 ) {
     override fun toString(): String =
         "MappedWirePlayback(handoffIdPresent=${handoffId.isNotBlank()}, " +
@@ -69,6 +71,10 @@ object WirePlaybackMapper {
             links = links,
             subtitles = subtitles,
             preferredLink = handoff.preferredLink,
+            nextSibling = handoff.siblings.orEmpty()
+                .filter { it.index > handoff.episode.index }
+                .minByOrNull { it.index }
+                ?.let { toEpisode(it, handoff.header.poster) },
         )
     }
 

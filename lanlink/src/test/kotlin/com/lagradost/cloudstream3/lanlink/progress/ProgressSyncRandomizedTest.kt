@@ -90,7 +90,8 @@ class ProgressSyncRandomizedTest {
                 return if (farther) incoming else local
             }
             if (!local.dated) {
-                return if (local.positionMs > incoming.positionMs) local else incoming
+                val finished = local.durationMs > 0L && local.positionMs * 100L / local.durationMs >= 90L
+                return if (!finished && local.positionMs > incoming.positionMs) local else incoming
             }
             val diff = incoming.timeMs - local.timeMs
             if (abs(diff) <= 2_000L) {
@@ -520,4 +521,30 @@ class ProgressSyncRandomizedTest {
         assertEquals(30_000L, clean.positions["E"]?.positionMs)
     }
 
+
+    @Test
+    fun a_finished_undated_position_yields_to_any_dated_one_while_an_unfinished_farther_one_is_kept() {
+        // Direct case: watched to the end before sync existed (undated), then rewatched to 1:57 today.
+        val finished = ProgressSyncState().localPosition("E", 694_000L, 694_000L, 0L, dated = false)
+        val after = finished.applyRemote(ProgressRemoteEntry.Position(PositionRecord("E", 117_000L, 694_000L, 5_000L, true)))
+        assertEquals(117_000L, after.positions["E"]?.positionMs)
+        assertTrue(after.positions["E"]!!.dated)
+        val unfinished = ProgressSyncState().localPosition("E", 400_000L, 694_000L, 0L, dated = false)
+        val kept = unfinished.applyRemote(ProgressRemoteEntry.Position(PositionRecord("E", 117_000L, 694_000L, 5_000L, true)))
+        assertEquals(400_000L, kept.positions["E"]?.positionMs)
+        // Random: implementation and reference model agree for every undated-vs-dated pairing.
+        val rng = Random(99)
+        repeat(1_000) {
+            val dur = 100_000L
+            val localPos = rng.nextInt(100_001).toLong()
+            val incPos = rng.nextInt(100_001).toLong()
+            val impl = ProgressSyncState().localPosition("E", localPos, dur, 0L, dated = false)
+                .applyRemote(ProgressRemoteEntry.Position(PositionRecord("E", incPos, dur, 9_000L, true)))
+            val ref = RefDevice(0L)
+            ref.localPosition("E", localPos, dur, 0L, dated = false)
+            ref.applyPos("E", RefPos(incPos, dur, 9_000L, true))
+            assertEquals("local=$localPos incoming=$incPos", ref.positions["E"]!!.positionMs, impl.positions["E"]!!.positionMs)
+            if (localPos * 100L / dur >= 90L) assertEquals(incPos, impl.positions["E"]!!.positionMs)
+        }
+    }
 }

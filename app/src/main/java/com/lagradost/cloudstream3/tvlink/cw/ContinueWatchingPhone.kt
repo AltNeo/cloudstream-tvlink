@@ -275,6 +275,25 @@ internal fun selectAdjacentContinueWatchingEpisode(
     )
 }
 
+/** Prev/next of an exactly started episode (same group and order as the adjacent path), so the TV gets Next. */
+internal fun selectExactContinueWatchingSiblings(
+    response: LoadResponse,
+    rawRequest: ContinueWatchingRequest,
+): List<ResultEpisode> {
+    val request = rawRequest.normalized()
+    val candidates = continueWatchingCandidates(response, request)
+    val current = candidates.firstOrNull { matchesContinueWatchingRequest(it.episode, request) } ?: return emptyList()
+    val sameGroup = candidates
+        .filter { it.group == current.group }
+        .sortedWith { a, b -> TvLinkEpisodeOrder.compare(a.episode, b.episode) }
+    val at = sameGroup.indexOfFirst { matchesContinueWatchingRequest(it.episode, request) }
+    if (at < 0) return emptyList()
+    return buildList {
+        sameGroup.getOrNull(at - 1)?.episode?.let { add(it.copy(index = 0, position = 0L, duration = 0L)) }
+        sameGroup.getOrNull(at + 1)?.episode?.let { add(it.copy(index = 2, position = 0L, duration = 0L)) }
+    }
+}
+
 /** Production phone-side provider/link resolver; no phone UI and no header cache disk writes. */
 internal object ContinueWatchingPhoneBackend {
     fun hasExtension(apiName: String): Boolean = APIHolder.getApiFromNameNull(apiName) != null
@@ -436,7 +455,7 @@ internal class ContinueWatchingPhoneResolver(
                 subtitles = resolved.subs,
                 correlationId = request.requestId,
                 headerOverride = header,
-                siblings = adjacent?.siblings.orEmpty(),
+                siblings = adjacent?.siblings ?: selectExactContinueWatchingSiblings(response, request),
             )
             try {
                 if (direction != null && prefetchHandoff != null) {

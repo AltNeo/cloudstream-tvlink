@@ -230,7 +230,9 @@ data class ProgressSyncState(
             return if (farther) incoming else local
         }
         if (!local.dated) {
-            return if (local.positionMs > incoming.positionMs) local else incoming
+            // A finished undated value (upstream's next-episode threshold) yields to any dated viewing.
+            val finished = local.durationMs > 0L && local.positionMs * 100L / local.durationMs >= FINISHED_PERCENT
+            return if (!finished && local.positionMs > incoming.positionMs) local else incoming
         }
         val diff = incoming.timeMs - local.timeMs
         if (abs(diff) <= EQUAL_WINDOW_MS) {
@@ -258,6 +260,7 @@ data class ProgressSyncState(
 
     companion object {
         const val EQUAL_WINDOW_MS = 2_000L
+        const val FINISHED_PERCENT = 90L // = upstream NEXT_WATCH_EPISODE_PERCENTAGE
     }
 }
 

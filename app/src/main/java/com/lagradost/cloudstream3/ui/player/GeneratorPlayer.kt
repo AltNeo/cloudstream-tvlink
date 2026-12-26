@@ -196,6 +196,7 @@ class GeneratorPlayer : FullScreenPlayer() {
     private var currentSelectedSubtitles: SubtitleData? = null
     private val currentMeta: Any? get() = viewModel.state.generatorState?.meta
     private val nextMeta: Any? get() = viewModel.state.generatorState?.nextMeta
+        ?: (viewModel.generator as? com.lagradost.cloudstream3.tvlink.handoff.RemoteLinkGenerator)?.nextSiblingMeta // TV Link
 
     private var isPlayerActive: AtomicBoolean = AtomicBoolean(false)
     private var isNextEpisode: Boolean = false // this is used to reset the watch time

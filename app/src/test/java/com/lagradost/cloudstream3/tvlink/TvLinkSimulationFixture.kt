@@ -547,10 +547,17 @@ internal class SimTvPlayerBridge(
         }
     }
 
-    fun attachPlayer(episode: ResultEpisode, links: List<VideoLink>): SimTvPlayer = synchronized(lock) {
+    /** The real GeneratorPlayer.nextMeta the TV resume save would see (private getter, read reflectively). */
+    fun currentNextMeta(): Any? = synchronized(lock) {
+        val gen = currentGenerator ?: return@synchronized null
+        val getter = GeneratorPlayer::class.java.getDeclaredMethod("getNextMeta").apply { isAccessible = true }
+        getter.invoke(gen)
+    }
+
+    fun attachPlayer(episode: ResultEpisode, links: List<VideoLink>, nextSibling: ResultEpisode? = null): SimTvPlayer = synchronized(lock) {
         val previousPlayer = currentPlayer
         val player = SimTvPlayer(clock, defaultDurationMs)
-        val generator = buildGeneratorPlayer(episode, links, player, phoneSent = true)
+        val generator = buildGeneratorPlayer(episode, links, player, phoneSent = true, nextSibling = nextSibling)
         val port = generator.remotePort
         val source = SimVolumeSource(port, this)
         currentGenerator?.let { TvEpisodeNavGate.unregister(it) }
@@ -604,6 +611,7 @@ internal class SimTvPlayerBridge(
         phoneSent: Boolean,
         allEpisodes: List<ResultEpisode> = listOf(episode),
         index: Int = 0,
+        nextSibling: ResultEpisode? = null,
     ): GeneratorPlayer {
         val generator = GeneratorPlayer()
         generator.player = fake
@@ -627,6 +635,7 @@ internal class SimTvPlayerBridge(
             RemoteLinkGenerator(
                 episodes = listOf(episode),
                 links = links.mapNotNull { it.first },
+                nextSiblingMeta = nextSibling,
             )
         } else {
             object : VideoGenerator<ResultEpisode>(allEpisodes) {
@@ -1076,6 +1085,7 @@ internal class TvLinkSimulationFixture(
     val phoneView: PlayerRemoteView get() = phoneController.state.value
     val phonePlayerState: kotlinx.coroutines.flow.StateFlow<PlayerRemoteView> get() = phoneController.state
     val tvPlayer: SimTvPlayer? get() = tvBridge?.currentPlayer
+    fun tvNextMeta(): Any? = tvBridge?.currentNextMeta()
     val episodeUi: EpisodeNavUi get() = tvBridge?.episodeUi ?: EpisodeNavUi()
     val episodeStaged: Boolean get() = tvBridge?.episodeStaged == true
     val tvPlatformPort: TvLinkReceiverSessionPort get() = requireNotNull(receiverPort)
@@ -1437,10 +1447,10 @@ internal class TvLinkSimulationFixture(
         when (tvSwapOrder) {
             TvPlayerSwapOrder.DETACH_THEN_ATTACH -> {
                 if (oldSource != null) bridge.detachPlayerSource(oldSource)
-                bridge.attachPlayer(episode, links)
+                bridge.attachPlayer(episode, links, generator.nextSiblingMeta)
             }
             TvPlayerSwapOrder.ATTACH_THEN_DETACH -> {
-                bridge.attachPlayer(episode, links)
+                bridge.attachPlayer(episode, links, generator.nextSiblingMeta)
                 if (oldSource != null) bridge.detachPlayerSource(oldSource)
             }
         }

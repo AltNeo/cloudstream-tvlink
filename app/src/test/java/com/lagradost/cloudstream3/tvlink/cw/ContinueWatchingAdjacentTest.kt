@@ -143,6 +143,32 @@ class ContinueWatchingAdjacentTest {
     }
 
     @Test
+    fun an_exact_request_sends_the_same_siblings_so_the_tv_has_next_and_the_resume_save_sees_it() {
+        val r = response()
+        for ((season, episode, expected) in listOf(
+            Triple(1, 1, listOf("s1e2")),
+            Triple(1, 2, listOf("s1e1", "s2e1")),
+            Triple(2, 2, listOf("s2e1")),
+        )) {
+            val exact = request(r, season, episode, 1, "cw-exact").copy(direction = null)
+            val sent = ArrayList<SendToTvRequest>()
+            val resolver = ContinueWatchingPhoneResolver(
+                sendResult = { _, _ -> true },
+                sendHandoff = { _, req -> sent += req },
+                currentTarget = { target },
+                profileFor = { profile },
+                hasExtension = { true },
+                loadResponse = { _, _ -> r },
+                resolvePlayback = { _, _ -> CwResolvedPlayback(emptyList(), emptyList()) },
+            )
+            resolver.onRequest(CoroutineScope(SupervisorJob() + Dispatchers.Unconfined), target, exact)
+            assertEquals("s$season e$episode", 1, sent.size)
+            assertEquals("s$season e$episode", expected, sent.single().siblings.map { it.data })
+            assertTrue(sent.single().siblings.all { it.position == 0L && it.duration == 0L })
+        }
+    }
+
+    @Test
     fun failed_direct_prefetch_reports_resolve_failed() {
         val r = response()
         val results = ArrayList<ContinueWatchingResult>()
