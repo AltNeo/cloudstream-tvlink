@@ -14,14 +14,16 @@ The two devices talk directly over your home network, and the connection is encr
 
 ## Set it up
 
-1. Install this version on both the phone and the TV, on the same network. There is no ready-made download yet, so [build it](#build) first.
+1. [Download the app](https://github.com/AltNeo/cloudstream-tvlink/releases/latest/download/CloudStream-TVLink.apk) and install it on both the phone and the TV. They need to be on the same network.
 2. On the TV, open **Settings > TV Link** and choose **Show QR code**.
 3. On the phone, open **Settings > TV Link**, choose **Scan QR code** and scan the TV.
 4. Play something on the phone and choose **Play on** your TV. The first time, approve the profile.
 
 ## Build
 
-You need JDK 17 and the Android SDK.
+**On GitHub:** fork this repo and turn on Actions in your fork, then go to **Actions > Build TV Link app > Run workflow**. The app appears on your fork's Releases page.
+
+**On your computer:** you need JDK 17 and the Android SDK.
 
 ```
 ./gradlew assemblePrereleaseDebug
