@@ -316,12 +316,20 @@ internal class TvLinkProgressSyncManager(
     private fun canonicalApi(raw: String): String =
         cleanProgressLabel(raw, 256).ifBlank { "Provider" }
 
+    /**
+     * Title url = opaque id (JSON, relative path, plain id or http url). Same rule as the handoff header /
+     * ContinueWatchingRequest: not blank, <= 8 KiB, no control/format text. Rejected (never edited): editing
+     * would change the key. Null = this one entry cannot sync.
+     */
     private fun canonicalUrl(raw: String): String? {
-        val cleaned = cleanProgressLabel(normalizeProgressUrl(raw), 8192)
-        if (cleaned.isBlank()) return null
+        val key = normalizeProgressUrl(raw)
+        if (key.isEmpty()) return null
         return try {
-            com.lagradost.cloudstream3.lanlink.wire.HandoffValidation.validateUrl("progressUrl", cleaned)
-            cleaned
+            com.lagradost.cloudstream3.lanlink.wire.HandoffValidation.validateText(
+                "progressUrl", key, allowBlank = false,
+                maxBytes = com.lagradost.cloudstream3.lanlink.wire.HandoffLimits.MAX_URL_UTF8_BYTES,
+            )
+            key
         } catch (_: Throwable) {
             null
         }
@@ -1533,9 +1541,30 @@ internal class TvLinkProgressSyncManager(
      * an older build, a header written before the card) are re-run through the same rule. A hand-removed card
      * is a tombstone, not a live card, so it is never brought back.
      */
-    private fun healLocked(start: PersistedProgress): PersistedProgress {
+    /**
+     * Cards whose header an older build could not recognise (opaque title urls) were never mapped: their
+     * positions sat in pendingPositions and never synced. Now that the header is recognised, map them without a
+     * new viewing; the pending position is folded in by resumeWriteLocked and any stored one is ingested.
+     */
+    private fun mapUnrecognisedUpstreamLocked(start: PersistedProgress): PersistedProgress {
         var cur = start
-        for ((cardKey, card) in start.state.cards) {
+        val ids = try { port.readResumeIds() } catch (_: Throwable) { return start }
+        val now = clock()
+        val newEpKeys = ArrayList<String>()
+        for (id in ids) {
+            if (cur.rawParents.containsKey(id) || cur.rawManualRemoved.containsKey(id)) continue
+            val r = try { port.readResume(id) } catch (_: Throwable) { null } ?: continue
+            val next = resumeWriteLocked(cur, id, r.episodeId, r.episode, r.season, r.updateTime, now) ?: continue
+            cur = next
+            cur.state.cards[cur.rawParents[id] ?: continue]?.episodeKey?.let { newEpKeys += it }
+        }
+        if (newEpKeys.isNotEmpty()) cur = reconcileKeysLocked(cur, newEpKeys, emptyList())
+        return cur
+    }
+
+    private fun healLocked(start: PersistedProgress): PersistedProgress {
+        var cur = mapUnrecognisedUpstreamLocked(start)
+        for ((cardKey, card) in cur.state.cards.toMap()) {
             if (card.finishedRemoved) continue
             val epKey = card.episodeKey ?: continue
             val info = cur.cardInfos[cardKey] ?: continue
@@ -1607,7 +1636,7 @@ internal class TvLinkProgressSyncManager(
             timeMs = card.timeMs.coerceAtLeast(0L),
             finishedRemoved = false,
             meta = meta,
-        )
+        ).takeIf { com.lagradost.cloudstream3.lanlink.wire.ProgressWirePager.cardFits(it) } // too long: this entry only
     }
 
     private fun toWirePosition(pos: PositionRecord, data: PersistedProgress): ProgressPositionWire? {
@@ -1628,7 +1657,7 @@ internal class TvLinkProgressSyncManager(
             durationMs = pos.durationMs.coerceAtLeast(0L),
             timeMs = if (pos.dated) pos.timeMs.coerceAtLeast(0L) else 0L,
             dated = pos.dated,
-        )
+        ).takeIf { com.lagradost.cloudstream3.lanlink.wire.ProgressWirePager.positionFits(it) } // too long: this entry only
     }
 
     // ---- upstream mirroring for deferred/restore ----

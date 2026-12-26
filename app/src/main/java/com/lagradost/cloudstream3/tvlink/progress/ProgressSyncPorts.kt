@@ -11,7 +11,18 @@ import com.lagradost.cloudstream3.lanlink.wire.ProgressSummaryPage
 import com.lagradost.cloudstream3.tvlink.TvLinkLog
 import kotlinx.serialization.Serializable
 
-internal fun normalizeProgressUrl(raw: String): String = raw.trim().trimEnd('/')
+/**
+ * A title url is an opaque id: only a real http(s) url is tidied (trailing slashes); anything else (JSON,
+ * relative path, plain id) is compared byte for byte after a trim. Never fetched by sync.
+ */
+internal fun normalizeProgressUrl(raw: String): String {
+    val trimmed = raw.trim()
+    return if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+        trimmed.trimEnd('/')
+    } else {
+        trimmed
+    }
+}
 
 internal fun progressCardKey(apiName: String, url: String): String =
     apiName.trim() + "\u0000" + normalizeProgressUrl(url)

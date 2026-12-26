@@ -182,4 +182,43 @@ class ProgressSyncWireTest {
             WireCodec.encode(WireCodec.progressRequestPageEnvelope(page, i.toLong()))
         }
     }
+
+    private fun cardWith(url: String, poster: String? = null) = ProgressCardWire(
+        "Api", url, null, 1, 2, 1, 1, 1L,
+        meta = ProgressCardMetaWire(WireMediaType.TvSeries, "N", poster, 1L),
+    )
+
+    private fun posWith(url: String) =
+        ProgressPositionWire("Api", url, null, 1, 2, 1, 1, 10L, 100L, 1L)
+
+    private fun entryPage(card: ProgressCardWire, pos: ProgressPositionWire) =
+        ProgressEntryPage("s", 0, false, cards = listOf(card), positions = listOf(pos))
+
+    @Test
+    fun opaque_title_urls_are_accepted_in_both_entry_kinds() {
+        val shapes = listOf(
+            """{"id":61617,"type":"tv"}""",
+            """{"id":61617,"name":"Ünï cödé / a b","path":"x/y//z/"}""",
+            """{"id":1,"pad":"${"x".repeat(3_000)}"}""",
+            "/title/123",
+            "61617",
+        )
+        for (u in shapes) {
+            val page = entryPage(cardWith(u), posWith(u))
+            val decoded = WireCodec.decode(WireCodec.encode(WireCodec.progressEntryPageEnvelope(page, 1L)))
+            assertEquals(page, (decoded as WireMessage.Known).payload)
+        }
+    }
+
+    @Test
+    fun title_urls_still_reject_blank_oversize_and_control_text_but_poster_stays_http() {
+        val bad = listOf("", "  ", "a".repeat(HandoffLimits.MAX_URL_UTF8_BYTES + 1), "a\u0000b", "a\nb", "a\u200Db")
+        for (u in bad) {
+            assertRejects { WireCodec.encode(WireCodec.progressEntryPageEnvelope(entryPage(cardWith(u), posWith("1")), 1L)) }
+            assertRejects { WireCodec.encode(WireCodec.progressEntryPageEnvelope(entryPage(cardWith("1"), posWith(u)), 1L)) }
+        }
+        assertRejects {
+            WireCodec.encode(WireCodec.progressEntryPageEnvelope(entryPage(cardWith("1", poster = "not-a-url"), posWith("1")), 1L))
+        }
+    }
 }

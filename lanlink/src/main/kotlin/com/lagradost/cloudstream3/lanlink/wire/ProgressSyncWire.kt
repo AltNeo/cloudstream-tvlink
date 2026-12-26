@@ -172,6 +172,20 @@ object ProgressSyncValidation {
         value.positions.forEach(::validatePosition)
     }
 
+    /**
+     * A title url is an opaque id (real extensions use JSON, relative paths or plain ids), so it gets exactly the
+     * validation the handoff header / ContinueWatchingRequest gives a title url: not blank, size limit, no
+     * control/format text. It is a key and a header value only; sync never fetches it.
+     */
+    private fun validateTitleUrl(field: String, value: String) {
+        HandoffValidation.validateText(
+            field,
+            value,
+            allowBlank = false,
+            maxBytes = HandoffLimits.MAX_URL_UTF8_BYTES,
+        )
+    }
+
     private fun validateCard(value: ProgressCardWire) {
         HandoffValidation.validateText(
             "ProgressCard.apiName",
@@ -179,7 +193,7 @@ object ProgressSyncValidation {
             allowBlank = false,
             maxBytes = ProgressSyncLimits.MAX_NAME_UTF8_BYTES,
         )
-        HandoffValidation.validateUrl("ProgressCard.url", value.url)
+        validateTitleUrl("ProgressCard.url", value.url)
         value.dubKey?.let {
             HandoffValidation.validateText(
                 "ProgressCard.dubKey",
@@ -227,7 +241,7 @@ object ProgressSyncValidation {
             allowBlank = false,
             maxBytes = ProgressSyncLimits.MAX_NAME_UTF8_BYTES,
         )
-        HandoffValidation.validateUrl("ProgressPosition.url", value.url)
+        validateTitleUrl("ProgressPosition.url", value.url)
         value.dubKey?.let {
             HandoffValidation.validateText(
                 "ProgressPosition.dubKey",
@@ -255,6 +269,13 @@ object ProgressSyncValidation {
 
 /** Packs wire pages without ever exceeding the existing 12k body budget. */
 object ProgressWirePager {
+    /** A single entry that alone exceeds the page body budget cannot be sent: the caller skips that entry only. */
+    fun cardFits(card: ProgressCardWire): Boolean =
+        encodedSize(ProgressEntryPage("s", 0, false, listOf(card), emptyList())) <= ProgressSyncLimits.MAX_BODY_UTF8_BYTES
+
+    fun positionFits(position: ProgressPositionWire): Boolean =
+        encodedSize(ProgressEntryPage("s", 0, false, emptyList(), listOf(position))) <= ProgressSyncLimits.MAX_BODY_UTF8_BYTES
+
     private val json = Json {
         ignoreUnknownKeys = true
         explicitNulls = false

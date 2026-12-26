@@ -152,7 +152,12 @@ class ProgressSyncManagerRandomizedTest {
     private fun episodeId(store: FakeStore, title: Int, season: Int, ep: Int): Int =
         store.rawBase + title * 100 + season * 10 + (if (store.epPermuted) 3 - ep else ep)
     private fun api(title: Int) = "P$title"
-    private fun url(title: Int) = "https://media.example/show$title"
+    // Mixed shapes: an http url, an opaque JSON with spaces/unicode/slashes, and a plain id.
+    private fun url(title: Int) = when (title % 3) {
+        0 -> "https://media.example/show$title"
+        1 -> """{"id":$title,"name":"Ünï / a b","path":"x//y/"}"""
+        else -> "$title"
+    }
 
     private class Device(
         val store: FakeStore,

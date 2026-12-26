@@ -1111,6 +1111,82 @@ class ProgressSyncManagerTest {
         assertEquals("no refresh when nothing was healed", before + 1, rig.homeRefreshesB.get())
     }
 
+    private val opaqueShapes = listOf(
+        """{"id":61617,"type":"tv"}""",
+        """{"id":61617,"name":"Ünï cödé / a b","path":"x/y//z/"}""",
+        """{"id":1,"pad":"${"x".repeat(3_000)}"}""",
+        "/title/123",
+        "61617",
+    )
+
+    private fun playOnSource(rig: Rig, source: FakePort, mgr: TvLinkProgressSyncManager, parent: Int, ep: Int, url: String) {
+        source.seed(parentId = parent, url = url)
+        source.resumes[parent] = ProgressStoredResume(parent, ep, 1, 1, 1_000L, false)
+        source.positions[ep] = ProgressStoredPosition(60_000L, 150_000L)
+        mgr.onLocalResumeWriteForTest(parent, ep, 1, 1, 1_000L)
+        mgr.onLocalPosWriteForTest(ep, 60_000L, 150_000L, 1_100L)
+    }
+
+    @Test
+    fun opaque_title_urls_sync_both_directions_byte_for_byte() {
+        for (url in opaqueShapes) for (phoneToTv in listOf(true, false)) {
+            val rig = Rig(aIsTv = !phoneToTv, bIsTv = phoneToTv)
+            val (src, dst, mgr) = if (phoneToTv) Triple(rig.portA, rig.portB, rig.managerARef) else Triple(rig.portB, rig.portA, rig.managerBRef)
+            playOnSource(rig, src, mgr, -202, -1001, url)
+            rig.connect(); rig.link.pump()
+            val tag = "${url.take(12)} phoneToTv=$phoneToTv"
+            assertEquals("header url ($tag)", url, dst.headers[-202]?.url)
+            assertEquals("resume ($tag)", -1001, dst.resumes[-202]?.episodeId)
+            assertEquals("position ($tag)", 60_000L, dst.positions[-1001]?.positionMs)
+            assertTrue("no url in logs ($tag)", rig.logs.none { it.contains(url.take(10)) })
+        }
+    }
+
+    @Test
+    fun opaque_urls_are_compared_byte_for_byte_while_http_trailing_slashes_are_still_trimmed() {
+        val rig = Rig(bIsTv = true, bExtensions = mutableSetOf())
+        playOnSource(rig, rig.portA, rig.managerARef, -202, -1001, "Id/")
+        playOnSource(rig, rig.portA, rig.managerARef, -203, -1002, "id")
+        playOnSource(rig, rig.portA, rig.managerARef, -204, -1003, "a  b")
+        playOnSource(rig, rig.portA, rig.managerARef, -205, -1004, "https://media.example/x/")
+        rig.connect(); rig.link.pump()
+        assertEquals(4, rig.managerARef.currentState()?.cards?.size)
+        assertEquals(setOf("Id/", "id", "a  b", "https://media.example/x"), rig.portB.headers.values.map { it.url }.toSet())
+    }
+
+    @Test
+    fun a_url_too_long_to_page_is_skipped_alone_and_the_other_entries_still_sync() {
+        val rig = Rig(bIsTv = true, bExtensions = mutableSetOf())
+        val huge = "\"".repeat(8_000) // legal size, but escapes to more than the page budget
+        playOnSource(rig, rig.portA, rig.managerARef, -202, -1001, huge)
+        playOnSource(rig, rig.portA, rig.managerARef, -203, -1002, """{"id":2}""")
+        rig.connect(); rig.link.pump()
+        assertNull(rig.portB.resumes[-202])
+        assertEquals(-1002, rig.portB.resumes[-203]?.episodeId)
+        assertEquals(60_000L, rig.portB.positions[-1002]?.positionMs)
+    }
+
+    @Test
+    fun a_position_pending_for_an_unrecognised_header_is_mapped_and_synced_once_the_header_is_known() {
+        val rig = Rig(bIsTv = true, bExtensions = mutableSetOf())
+        // An older build kept the position pending: the resume exists but no header could be read.
+        rig.portA.resumes[-202] = ProgressStoredResume(-202, -1001, 1, 1, 1_000L, false)
+        rig.portA.positions[-1001] = ProgressStoredPosition(60_000L, 150_000L)
+        rig.managerARef.onLocalPosWriteForTest(-1001, 60_000L, 150_000L, 1_100L)
+        rig.connect(); rig.link.pump()
+        assertEquals(0, rig.managerARef.currentState()?.cards?.size ?: 0)
+        assertNull(rig.portB.resumes[-202])
+        rig.actorA.drain(advanceMs = 3_000L)
+        // The header becomes recognisable (opaque url); the next load or session open maps it, no new viewing.
+        rig.portA.seed(url = """{"id":61617,"type":"tv"}""")
+        rig.managerARef.onProgressSessionClosed("peer", "tok", 1L); rig.managerBRef.onProgressSessionClosed("peer", "tok", 1L)
+        rig.managerARef.onProgressSessionOpened("peer", "tok2", 2L); rig.managerBRef.onProgressSessionOpened("peer", "tok2", 2L)
+        rig.link.pump()
+        assertEquals(1, rig.managerARef.currentState()?.cards?.size)
+        assertEquals("""{"id":61617,"type":"tv"}""", rig.portB.headers[-202]?.url)
+        assertEquals(60_000L, rig.portB.positions[-1001]?.positionMs)
+    }
+
     @Test
     fun a_state_card_that_never_reached_the_store_is_not_mistaken_for_a_hand_removal() {
         // QA 2b: the old build left the card in the sync state only; the next reconcile saw "no resume" and
