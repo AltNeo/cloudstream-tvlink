@@ -34,8 +34,10 @@ jobs:
         env:
           KEYSTORE: ${{ secrets.TVLINK_KEYSTORE_BASE64 }}
         run: |
+          # Runners set XDG_CONFIG_HOME, which would make Gradle look elsewhere for the key.
+          echo "ANDROID_USER_HOME=$HOME/.android" >> "$GITHUB_ENV"
+          mkdir -p ~/.android
           if [ -n "$KEYSTORE" ]; then
-            mkdir -p ~/.android
             printf '%s' "$KEYSTORE" | base64 -d > ~/.android/debug.keystore
           else
             echo "::warning::No signing key set. This build can't update an earlier one."
@@ -50,6 +52,13 @@ jobs:
           ./gradlew --no-configuration-cache assemblePrereleaseDebug
           mkdir -p out
           cp app/build/outputs/apk/prerelease/debug/*.apk out/CloudStream-TVLink.apk
+
+      - name: Check the signature
+        run: |
+          signer=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner
+          want=$(keytool -list -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey | sed -n 's/.*SHA256: //p' | head -1 | tr -d ':' | tr 'A-F' 'a-f')
+          "$signer" verify --print-certs out/CloudStream-TVLink.apk | tee certs.txt
+          grep -q "$want" certs.txt
 
       - uses: actions/upload-artifact@v7
         with:
